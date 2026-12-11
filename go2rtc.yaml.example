@@ -1,0 +1,13 @@
+api:
+  listen: ":1984"
+  origin: "*"
+
+log:
+  level: info
+  streams: info
+
+rtsp:
+  listen: ":8554"
+
+streams:
+  _placeholder: ""

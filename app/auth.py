@@ -1,0 +1,119 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+from typing import Any, Dict, Optional
+
+from fastapi import Cookie, Depends, HTTPException, status
+
+from db import get_db, row_to_dict
+
+SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
+SESSION_COOKIE_NAME = "cctv_session"
+SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+
+
+def create_session_token(user_id: int) -> str:
+    payload = {
+        "uid": user_id,
+        "exp": int(time.time()) + SESSION_TTL_SECONDS,
+    }
+    raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{raw}.{sig}"
+
+
+def verify_session_token(token: Optional[str]) -> Optional[int]:
+    if not token or "." not in token:
+        return None
+    try:
+        raw, sig = token.rsplit(".", 1)
+        expected_sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return int(payload["uid"])
+    except Exception:
+        return None
+
+
+def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
+    uid = verify_session_token(token)
+    if uid is None:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, u.is_active,
+                   u.allow_hd, u.rename_mode, u.created_at,
+                   r.name AS custom_role_name,
+                   r.allow_hd AS role_allow_hd,
+                   r.rename_mode AS role_rename_mode,
+                   r.allow_reorder AS role_allow_reorder,
+                   r.allow_fullscreen AS role_allow_fullscreen
+            FROM users u
+            LEFT JOIN roles r ON r.id = u.custom_role_id
+            WHERE u.id = ?
+            """,
+            (uid,),
+        ).fetchone()
+        user = row_to_dict(row)
+        if not user or not user["is_active"]:
+            return None
+        # Compute effective feature permissions
+        if user["role"] == "admin":
+            user["allow_hd"] = 1
+            user["rename_mode"] = "global"
+            user["allow_reorder"] = 1
+            user["allow_fullscreen"] = 1
+        elif user.get("custom_role_id") and user.get("custom_role_name"):
+            user["allow_hd"] = user["role_allow_hd"]
+            user["rename_mode"] = user["role_rename_mode"]
+            user["allow_reorder"] = user["role_allow_reorder"]
+            user["allow_fullscreen"] = user["role_allow_fullscreen"]
+        else:
+            user["allow_reorder"] = 1
+            user["allow_fullscreen"] = 1
+        for k in ("role_allow_hd", "role_rename_mode", "role_allow_reorder", "role_allow_fullscreen"):
+            user.pop(k, None)
+        return user
+
+
+def get_current_user(
+    cctv_session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> Dict[str, Any]:
+    user = load_user_by_token(cctv_session)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Требуется авторизация")
+    return user
+
+
+def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user["role"] != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав (нужна роль admin)")
+    return user
+
+
+def user_can_view_camera(user: Dict[str, Any], camera_id: int) -> bool:
+    with get_db() as conn:
+        cam = conn.execute("SELECT id, enabled FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+        if not cam or not cam["enabled"]:
+            return False
+        if user["role"] == "admin":
+            return True
+        if user.get("custom_role_id"):
+            rperm = conn.execute(
+                "SELECT 1 FROM role_camera_permissions WHERE role_id = ? AND camera_id = ?",
+                (user["custom_role_id"], camera_id),
+            ).fetchone()
+            if rperm is not None:
+                return True
+        perm = conn.execute(
+            "SELECT 1 FROM user_camera_permissions WHERE user_id = ? AND camera_id = ?",
+            (user["id"], camera_id),
+        ).fetchone()
+        return perm is not None

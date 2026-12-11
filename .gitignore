@@ -1,0 +1,16 @@
+# Secrets & runtime config (never commit!)
+.env
+go2rtc.yaml
+
+# Backups & databases
+*.db
+*.sqlite
+*.sqlite3
+cctv-backup-*.json
+data/
+
+# Python / OS
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

@@ -1,0 +1,2127 @@
+(() => {
+  const state = {
+    user: null,
+    cameras: [],
+    cameraMap: new Map(),
+    // slots: array of { cameraId: number, playing: boolean, quality: 'sub'|'main' } | null
+    slots: [],
+    gridSize: Number(localStorage.getItem("cctv_grid_size")) || 2, // 1..6 (NxN)
+    page: 0,
+    selectedSlot: 0,
+    recorderFilter: "all",
+    players: new Map(), // slotIndex -> CCTVPlayer
+    recorders: new Map(), // slotIndex -> { mr, timer, stop }
+    camStatuses: new Map(), // cameraId -> 'online'|'connecting'|'error'|'stopped'
+    collapsedRecorders: new Set(),
+    tourTimer: null,
+    tourRunning: false,
+    presets: {},
+    adminRecorders: [],
+    adminCameras: [],
+    adminRoles: [],
+    adminUsers: [],
+  };
+
+  // Live date & time clock in topbar
+  function startClock() {
+    const el = document.querySelector("#live-clock");
+    if (!el) return;
+    const tick = () => {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      el.textContent = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    };
+    tick();
+    setInterval(tick, 1000);
+  }
+  startClock();
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (res.status === 401 && !url.startsWith("/api/auth/login")) {
+      showLogin();
+      throw new Error("Требуется авторизация");
+    }
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      throw new Error((data && data.detail) || `Ошибка HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function openModal(title, html, onReady) {
+    $("#modal-title").textContent = title;
+    $("#modal-body").innerHTML = html;
+    $("#modal-backdrop").classList.remove("hidden");
+    if (onReady) onReady($("#modal-body"));
+  }
+
+  function closeModal() {
+    $("#modal-backdrop").classList.add("hidden");
+    $("#modal-body").innerHTML = "";
+  }
+
+  $("#modal-close").addEventListener("click", closeModal);
+  $("#modal-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("#modal-backdrop")) closeModal();
+  });
+
+  // ---------- Persistence for user's slot arrangement ----------
+  function layoutStorageKey() {
+    return `cctv_slots_${state.user ? state.user.username : "anon"}`;
+  }
+
+  function saveLayout() {
+    try {
+      const compact = state.slots.map((s) => (s ? { cameraId: s.cameraId, quality: s.quality } : null));
+      localStorage.setItem(layoutStorageKey(), JSON.stringify(compact));
+      localStorage.setItem("cctv_grid_size", String(state.gridSize));
+    } catch {}
+  }
+
+  function loadLayout() {
+    let saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(layoutStorageKey()) || "null");
+    } catch {}
+
+    const validIds = new Set(state.cameras.map((c) => c.id));
+    if (Array.isArray(saved) && saved.some((s) => s && validIds.has(s.cameraId))) {
+      state.slots = saved.map((s) =>
+        s && validIds.has(s.cameraId)
+          ? { cameraId: s.cameraId, playing: false, quality: s.quality || "sub" }
+          : null
+      );
+    } else {
+      // Initial fill: place all allowed cameras in order (stopped by default until user clicks Play, or auto-start first page if <= 4)
+      state.slots = state.cameras.map((c) => ({
+        cameraId: c.id,
+        playing: false,
+        quality: c.has_sub ? "sub" : "main",
+      }));
+    }
+    ensureSlotCapacity();
+  }
+
+  function cellsPerPage() {
+    return state.gridSize * state.gridSize;
+  }
+
+  function totalPages() {
+    const perPage = cellsPerPage();
+    const minLen = Math.max(state.slots.length, state.cameras.length, perPage);
+    return Math.max(1, Math.ceil(minLen / perPage));
+  }
+
+  function ensureSlotCapacity() {
+    const needed = totalPages() * cellsPerPage();
+    while (state.slots.length < needed) state.slots.push(null);
+    if (state.page >= totalPages()) state.page = totalPages() - 1;
+    if (state.page < 0) state.page = 0;
+  }
+
+  // ---------- Auth & Init ----------
+  function showLogin() {
+    destroyAllPlayers();
+    state.user = null;
+    $("#app-view").classList.add("hidden");
+    $("#login-view").classList.remove("hidden");
+    $("#login-password").value = "";
+    $("#login-username").focus();
+  }
+
+  function canUseHd() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_hd));
+  }
+
+  function canReorder() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_reorder !== 0));
+  }
+
+  function canFullscreen() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_fullscreen !== 0));
+  }
+
+  function getRenameMode() {
+    if (!state.user) return "none";
+    if (state.user.role === "admin") return "global";
+    return state.user.rename_mode || "none";
+  }
+
+  async function showApp(user) {
+    state.user = user;
+    $("#login-view").classList.add("hidden");
+    $("#app-view").classList.remove("hidden");
+    const roleLabel =
+      user.role === "admin" ? "Админ" : user.custom_role_name ? user.custom_role_name : "Пользователь";
+    const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
+    $("#current-user-label").textContent = `${fullName || user.username} (${roleLabel})`;
+    $("#nav-admin-btn").classList.toggle("hidden", user.role !== "admin");
+    $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
+    $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
+    $("#btn-clear-grid").classList.toggle("hidden", !canReorder());
+    switchMainView("live");
+  }
+
+  async function bootstrap() {
+    try {
+      const user = await api("/api/auth/me");
+      await showApp(user);
+    } catch {
+      showLogin();
+    }
+  }
+
+  $("#login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#login-error");
+    errEl.classList.add("hidden");
+    try {
+      const user = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: $("#login-username").value.trim(),
+          password: $("#login-password").value,
+        }),
+      });
+      await showApp(user);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  $("#btn-logout").addEventListener("click", async () => {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch {}
+    showLogin();
+  });
+
+  $("#btn-change-pass").addEventListener("click", () => {
+    openModal(
+      "Смена пароля",
+      `
+      <form id="chg-pass-form">
+        <label>Текущий пароль
+          <input type="password" name="current_password" required />
+        </label>
+        <label>Новый пароль (минимум 4 символа)
+          <input type="password" name="new_password" minlength="4" required />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        body.querySelector("#chg-pass-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            await api("/api/auth/change-password", {
+              method: "POST",
+              body: JSON.stringify({
+                current_password: fd.get("current_password"),
+                new_password: fd.get("new_password"),
+              }),
+            });
+            closeModal();
+            showToast("Пароль обновлён");
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  });
+
+  // ---------- Navigation ----------
+  function switchMainView(view) {
+    $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+    $("#view-live").classList.toggle("hidden", view !== "live");
+    $("#view-admin").classList.toggle("hidden", view !== "admin");
+
+    if (view === "live") {
+      loadLiveCameras();
+    } else if (view === "admin") {
+      stopTour();
+      destroyAllPlayers();
+      loadAdminData();
+    }
+  }
+
+  $$(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchMainView(btn.dataset.view));
+  });
+
+  // ---------- Live View (VMS) ----------
+  function stopAllRecordings() {
+    for (const rec of state.recorders.values()) {
+      try { rec.stop(); } catch {}
+    }
+    state.recorders.clear();
+  }
+
+  function destroyAllPlayers() {
+    stopAllRecordings();
+    for (const player of state.players.values()) player.destroy();
+    state.players.clear();
+  }
+
+  // ---------- Saved Views (Layout Presets) ----------
+  function viewsStorageKey() {
+    return `cctv_views_${state.user ? state.user.username : "anon"}`;
+  }
+
+  function getSavedViews() {
+    try {
+      const data = JSON.parse(localStorage.getItem(viewsStorageKey()) || "{}");
+      return data && typeof data === "object" ? data : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function setSavedViews(views) {
+    try {
+      localStorage.setItem(viewsStorageKey(), JSON.stringify(views));
+    } catch {}
+  }
+
+  function populateViewsSelect(selectedName = "") {
+    const sel = $("#views-select");
+    if (!sel) return;
+    const views = getSavedViews();
+    const names = Object.keys(views);
+    sel.innerHTML = `<option value="">— Виды (${names.length}) —</option>`;
+    for (const name of names) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      if (name === selectedName) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    $("#btn-view-del").classList.toggle("hidden", !sel.value);
+  }
+
+  $("#views-select").addEventListener("change", (e) => {
+    const name = e.target.value;
+    $("#btn-view-del").classList.toggle("hidden", !name);
+    if (!name) return;
+    const views = getSavedViews();
+    const v = views[name];
+    if (!v) return;
+    const validIds = new Set(state.cameras.map((c) => c.id));
+    state.gridSize = Number(v.gridSize) || 2;
+    state.page = Number(v.page) || 0;
+    state.slots = (v.slots || []).map((s) =>
+      s && validIds.has(s.cameraId)
+        ? {
+            cameraId: s.cameraId,
+            playing: true,
+            quality: !canUseHd() ? "sub" : s.quality || "sub",
+          }
+        : null
+    );
+    ensureSlotCapacity();
+    saveLayout();
+    renderAllLive();
+    showToast(`Загружен вид «${name}»`);
+  });
+
+  $("#btn-view-save").addEventListener("click", () => {
+    const name = prompt("Название вида (раскладки):", "");
+    if (!name || !name.trim()) return;
+    const clean = name.trim();
+    const views = getSavedViews();
+    views[clean] = {
+      gridSize: state.gridSize,
+      page: state.page,
+      slots: state.slots.map((s) => (s ? { cameraId: s.cameraId, quality: s.quality } : null)),
+    };
+    setSavedViews(views);
+    populateViewsSelect(clean);
+    showToast(`Вид «${clean}» сохранён`);
+  });
+
+  $("#btn-view-del").addEventListener("click", () => {
+    const sel = $("#views-select");
+    const name = sel.value;
+    if (!name) return;
+    if (!confirm(`Удалить сохранённый вид «${name}»?`)) return;
+    const views = getSavedViews();
+    delete views[name];
+    setSavedViews(views);
+    populateViewsSelect("");
+    showToast(`Вид «${name}» удалён`);
+  });
+
+  // ---------- Carousel / Tour Mode ----------
+  function stopTour() {
+    clearInterval(state.tourTimer);
+    state.tourTimer = null;
+    state.tourRunning = false;
+    const btn = $("#btn-tour-toggle");
+    if (btn) {
+      btn.classList.remove("active");
+      btn.textContent = "Тур";
+    }
+  }
+
+  function startTour() {
+    stopTour();
+    const pages = totalPages();
+    if (pages <= 1) {
+      showToast("Для тура нужно больше 1 страницы (уменьшите сетку, например 2×2 или 3×3)");
+      return;
+    }
+    const sec = Number($("#tour-interval").value) || 20;
+    state.tourRunning = true;
+    const btn = $("#btn-tour-toggle");
+    btn.classList.add("active");
+    btn.textContent = `Тур (${sec}с)`;
+    state.tourTimer = setInterval(() => {
+      const p = totalPages();
+      if (p <= 1) {
+        stopTour();
+        return;
+      }
+      state.page = (state.page + 1) % p;
+      renderGrid();
+      updateGridBar();
+    }, sec * 1000);
+    showToast(`Карусель запущена (каждые ${sec} сек.)`);
+  }
+
+  $("#btn-tour-toggle").addEventListener("click", () => {
+    if (state.tourRunning) {
+      stopTour();
+      showToast("Карусель остановлена");
+    } else {
+      startTour();
+    }
+  });
+
+  $("#tour-interval").addEventListener("change", () => {
+    if (state.tourRunning) startTour();
+  });
+
+  async function loadLiveCameras() {
+    try {
+      state.cameras = await api("/api/cameras");
+      state.cameraMap = new Map(state.cameras.map((c) => [c.id, c]));
+      populateRecorderFilter();
+      populateViewsSelect();
+      loadLayout();
+      renderAllLive();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function populateRecorderFilter() {
+    const sel = $("#filter-recorder");
+    const names = [...new Set(state.cameras.map((c) => c.recorder_name))];
+    const prev = state.recorderFilter;
+    sel.innerHTML = `<option value="all">Все регистраторы (${state.cameras.length})</option>`;
+    for (const name of names) {
+      const cnt = state.cameras.filter((c) => c.recorder_name === name).length;
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = `${name} (${cnt})`;
+      sel.appendChild(opt);
+    }
+    sel.value = names.includes(prev) ? prev : "all";
+    state.recorderFilter = sel.value;
+  }
+
+  $("#filter-recorder").addEventListener("change", (e) => {
+    state.recorderFilter = e.target.value;
+    renderSidebar();
+  });
+
+  // Grid size buttons (1x1 .. 6x6)
+  $$("#grid-selector .btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.gridSize = Number(btn.dataset.size);
+      state.page = 0;
+      ensureSlotCapacity();
+      saveLayout();
+      renderAllLive();
+    });
+  });
+
+  $("#btn-page-prev").addEventListener("click", () => {
+    if (state.page > 0) {
+      state.page--;
+      renderGrid();
+      updateGridBar();
+    }
+  });
+
+  $("#btn-page-next").addEventListener("click", () => {
+    if (state.page < totalPages() - 1) {
+      state.page++;
+      renderGrid();
+      updateGridBar();
+    }
+  });
+
+  $("#btn-clear-grid").addEventListener("click", () => {
+    destroyAllPlayers();
+    state.slots = state.slots.map(() => null);
+    state.camStatuses.clear();
+    saveLayout();
+    renderAllLive();
+    showToast("Сетка очищена");
+  });
+
+  // Bottom sidebar batch buttons
+  function startVisibleOrAll(quality) {
+    const filtered =
+      state.recorderFilter === "all"
+        ? state.cameras
+        : state.cameras.filter((c) => c.recorder_name === state.recorderFilter);
+
+    const filteredIds = new Set(filtered.map((c) => c.id));
+
+    // Place any filtered camera that is not yet in any slot into the first free slot
+    const placedIds = new Set(state.slots.filter((s) => s !== null).map((s) => s.cameraId));
+    for (const cam of filtered) {
+      if (placedIds.has(cam.id)) continue;
+      const freeIdx = state.slots.findIndex((s) => s === null);
+      const entry = {
+        cameraId: cam.id,
+        playing: true,
+        quality: quality === "sub" && cam.has_sub ? "sub" : "main",
+      };
+      if (freeIdx !== -1) {
+        state.slots[freeIdx] = entry;
+      } else {
+        state.slots.push(entry);
+      }
+      placedIds.add(cam.id);
+    }
+
+    // Start all placed cameras that match the current recorder filter
+    for (const s of state.slots) {
+      if (!s || !filteredIds.has(s.cameraId)) continue;
+      const cam = state.cameraMap.get(s.cameraId);
+      if (!cam) continue;
+      s.playing = true;
+      s.quality = quality === "sub" && cam.has_sub ? "sub" : "main";
+    }
+
+    ensureSlotCapacity();
+    saveLayout();
+    renderAllLive();
+    showToast(quality === "sub" ? `Запущено (SD): ${filtered.length} кам.` : `Запущено (HD): ${filtered.length} кам.`);
+  }
+
+  $("#btn-start-all-sub").addEventListener("click", () => startVisibleOrAll("sub"));
+  $("#btn-start-all-main").addEventListener("click", () => startVisibleOrAll("main"));
+
+  $("#btn-toggle-all-quality").addEventListener("click", () => {
+    const activeSlots = state.slots.filter((s) => s && s.playing);
+    if (activeSlots.length === 0) {
+      showToast("Нет активных потоков");
+      return;
+    }
+    const mostlySub = activeSlots.filter((s) => s.quality === "sub").length >= activeSlots.length / 2;
+    const targetQ = mostlySub ? "main" : "sub";
+    for (const s of activeSlots) {
+      const cam = state.cameraMap.get(s.cameraId);
+      s.quality = targetQ === "sub" && cam && cam.has_sub ? "sub" : "main";
+    }
+    saveLayout();
+    renderAllLive();
+    showToast(targetQ === "sub" ? "Переключено на SD (субпоток)" : "Переключено на HD (основной поток)");
+  });
+
+  $("#btn-stop-all").addEventListener("click", () => {
+    destroyAllPlayers();
+    for (const s of state.slots) {
+      if (s) s.playing = false;
+    }
+    state.camStatuses.clear();
+    renderAllLive();
+    showToast("Все потоки остановлены");
+  });
+
+  function findSlotByCameraId(camId) {
+    return state.slots.findIndex((s) => s && s.cameraId === camId);
+  }
+
+  function assignCameraToSlot(camId, slotIndex, autoPlay = true) {
+    const cam = state.cameraMap.get(camId);
+    if (!cam) return;
+    // If camera is already in another slot, move it
+    const existingIdx = findSlotByCameraId(camId);
+    if (existingIdx !== -1 && existingIdx !== slotIndex) {
+      state.slots[existingIdx] = null;
+    }
+    state.slots[slotIndex] = {
+      cameraId: camId,
+      playing: autoPlay,
+      quality: cam.has_sub ? "sub" : "main",
+    };
+    state.selectedSlot = slotIndex;
+    saveLayout();
+    renderAllLive();
+  }
+
+  function toggleCameraFromSidebar(camId) {
+    const idx = findSlotByCameraId(camId);
+    if (idx !== -1) {
+      const slot = state.slots[idx];
+      slot.playing = !slot.playing;
+      if (!slot.playing) state.camStatuses.set(camId, "stopped");
+      // Jump to page containing this slot if turning on
+      if (slot.playing) {
+        state.page = Math.floor(idx / cellsPerPage());
+        state.selectedSlot = idx;
+      }
+      renderAllLive();
+      return;
+    }
+    // Not in grid yet -> put into selected slot (if empty) or first empty slot on current page
+    const start = state.page * cellsPerPage();
+    const end = start + cellsPerPage();
+    let target = state.selectedSlot;
+    if (target < start || target >= end || state.slots[target] !== null) {
+      const emptyOnPage = state.slots.findIndex((s, i) => i >= start && i < end && s === null);
+      if (emptyOnPage !== -1) {
+        target = emptyOnPage;
+      } else {
+        target = Math.max(start, Math.min(end - 1, state.selectedSlot));
+      }
+    }
+    assignCameraToSlot(camId, target, true);
+  }
+
+  function renderAllLive() {
+    updateGridBar();
+    renderSidebar();
+    renderGrid();
+  }
+
+  function updateGridBar() {
+    $$("#grid-selector .btn").forEach((b) =>
+      b.classList.toggle("active", Number(b.dataset.size) === state.gridSize)
+    );
+    const pages = totalPages();
+    $("#page-indicator").textContent = `Стр. ${state.page + 1} / ${pages}`;
+    $("#btn-page-prev").disabled = state.page <= 0;
+    $("#btn-page-next").disabled = state.page >= pages - 1;
+
+    const playingCount = state.slots.filter((s) => s && s.playing).length;
+    $("#active-streams-count").textContent = `Активно: ${playingCount}`;
+  }
+
+  function startRecorderCameras(recName, quality) {
+    const cams = state.cameras.filter((c) => c.recorder_name === recName);
+    if (cams.length === 0) return;
+    const effectiveQuality = !canUseHd() ? "sub" : quality;
+
+    const placedIds = new Set(state.slots.filter((s) => s !== null).map((s) => s.cameraId));
+    const camIds = new Set(cams.map((c) => c.id));
+
+    for (const cam of cams) {
+      if (placedIds.has(cam.id)) continue;
+      const freeIdx = state.slots.findIndex((s) => s === null);
+      const entry = {
+        cameraId: cam.id,
+        playing: true,
+        quality: effectiveQuality === "sub" && cam.has_sub ? "sub" : "main",
+      };
+      if (freeIdx !== -1) state.slots[freeIdx] = entry;
+      else state.slots.push(entry);
+      placedIds.add(cam.id);
+    }
+
+    for (const s of state.slots) {
+      if (!s || !camIds.has(s.cameraId)) continue;
+      const cam = state.cameraMap.get(s.cameraId);
+      if (!cam) continue;
+      s.playing = true;
+      s.quality = effectiveQuality === "sub" && cam.has_sub ? "sub" : "main";
+    }
+
+    ensureSlotCapacity();
+    saveLayout();
+    renderAllLive();
+    showToast(`${recName}: запущено ${cams.length} кам. (${effectiveQuality === "sub" ? "SD" : "HD"})`);
+  }
+
+  function stopRecorderCameras(recName) {
+    const camIds = new Set(state.cameras.filter((c) => c.recorder_name === recName).map((c) => c.id));
+    for (const s of state.slots) {
+      if (s && camIds.has(s.cameraId)) {
+        s.playing = false;
+        state.camStatuses.set(s.cameraId, "stopped");
+      }
+    }
+    renderAllLive();
+    showToast(`${recName}: потоки остановлены`);
+  }
+
+  function startSingleCameraQuality(camId, quality) {
+    const cam = state.cameraMap.get(camId);
+    if (!cam) return;
+    const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : quality === "sub" && cam.has_sub ? "sub" : "main";
+    let idx = findSlotByCameraId(camId);
+
+    // Fast path: camera is already visible on the current page & has an active player -> switch quality in-place without reloading other cameras!
+    if (idx !== -1) {
+      const targetPage = Math.floor(idx / cellsPerPage());
+      const existingPlayer = state.players.get(idx);
+      if (targetPage === state.page && existingPlayer && state.slots[idx].playing) {
+        state.slots[idx].quality = effectiveQ;
+        saveLayout();
+        existingPlayer.setQuality(effectiveQ);
+        const cell = $(`.grid-cell[data-slot-idx="${idx}"]`);
+        if (cell) {
+          const qBtn = cell.querySelector(".btn-q");
+          if (qBtn) qBtn.textContent = effectiveQ === "sub" ? "SD" : "HD";
+        }
+        renderSidebar();
+        return;
+      }
+    }
+
+    if (idx === -1) {
+      const start = state.page * cellsPerPage();
+      const end = start + cellsPerPage();
+      let target = state.selectedSlot;
+      if (target < start || target >= end || state.slots[target] !== null) {
+        const emptyOnPage = state.slots.findIndex((s, i) => i >= start && i < end && s === null);
+        if (emptyOnPage !== -1) target = emptyOnPage;
+        else {
+          const anyEmpty = state.slots.findIndex((s) => s === null);
+          target = anyEmpty !== -1 ? anyEmpty : state.slots.length;
+        }
+      }
+      state.slots[target] = { cameraId: camId, playing: true, quality: effectiveQ };
+      idx = target;
+    } else {
+      state.slots[idx].playing = true;
+      state.slots[idx].quality = effectiveQ;
+    }
+    ensureSlotCapacity();
+    state.page = Math.floor(idx / cellsPerPage());
+    state.selectedSlot = idx;
+    saveLayout();
+    renderAllLive();
+  }
+
+  function stopSingleCamera(camId) {
+    const idx = findSlotByCameraId(camId);
+    if (idx !== -1) {
+      state.slots[idx].playing = false;
+      state.camStatuses.set(camId, "stopped");
+      const existingPlayer = state.players.get(idx);
+      if (existingPlayer) {
+        existingPlayer.destroy();
+        state.players.delete(idx);
+        const cell = $(`.grid-cell[data-slot-idx="${idx}"]`);
+        if (cell) {
+          const dot = cell.querySelector(".status-dot");
+          const ov = cell.querySelector(".cell-overlay");
+          const psBtn = cell.querySelector(".btn-play-stop");
+          if (dot) dot.className = "status-dot";
+          if (ov) { ov.textContent = "Поток остановлен"; ov.classList.remove("hidden"); }
+          if (psBtn) { psBtn.innerHTML = "&#9654;"; psBtn.title = "Запустить поток"; }
+        }
+        updateGridBar();
+        renderSidebar();
+        return;
+      }
+      renderAllLive();
+    }
+  }
+
+  function renderSidebar() {
+    const listEl = $("#sidebar-cam-list");
+    listEl.innerHTML = "";
+
+    const filtered =
+      state.recorderFilter === "all"
+        ? state.cameras
+        : state.cameras.filter((c) => c.recorder_name === state.recorderFilter);
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">Нет доступных камер</div>`;
+      return;
+    }
+
+    const groups = new Map();
+    for (const c of filtered) {
+      if (!groups.has(c.recorder_name)) groups.set(c.recorder_name, []);
+      groups.get(c.recorder_name).push(c);
+    }
+
+    const allowHd = canUseHd();
+    const renameMode = getRenameMode();
+    const canRename = renameMode !== "none";
+    const renameTitle = renameMode === "personal" ? "Переименовать (только для себя)" : "Переименовать (для всех)";
+
+    for (const [recName, cams] of groups.entries()) {
+      const collapsed = state.collapsedRecorders.has(recName);
+      const node = document.createElement("div");
+      node.className = "sidebar-tree-node";
+
+      const recHasSub = cams.some((c) => c.has_sub);
+      const showRecSd = recHasSub;
+      const showRecHd = allowHd || !recHasSub;
+
+      const header = document.createElement("div");
+      header.className = "sidebar-tree-header";
+      header.innerHTML = `
+        <span class="tree-arrow">${collapsed ? "&#9656;" : "&#9662;"}</span>
+        <span class="tree-rec-name" title="${esc(recName)} (${cams.length})">${esc(recName)}</span>
+        <span class="inline-actions">
+          ${showRecSd ? `<button class="mini-act-btn btn-rec-sd" title="Запустить все камеры регистратора (SD)">SD</button>` : ""}
+          ${showRecHd ? `<button class="mini-act-btn btn-rec-hd" title="Запустить все камеры регистратора (HD)">HD</button>` : ""}
+          <button class="mini-act-btn stop-btn btn-rec-stop" title="Остановить все камеры регистратора">&#9632;</button>
+        </span>
+      `;
+      const recSdBtn = header.querySelector(".btn-rec-sd");
+      if (recSdBtn) {
+        recSdBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          startRecorderCameras(recName, "sub");
+        });
+      }
+      const recHdBtn = header.querySelector(".btn-rec-hd");
+      if (recHdBtn) {
+        recHdBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          startRecorderCameras(recName, "main");
+        });
+      }
+      header.querySelector(".btn-rec-stop").addEventListener("click", (e) => {
+        e.stopPropagation();
+        stopRecorderCameras(recName);
+      });
+      header.addEventListener("click", () => {
+        if (state.collapsedRecorders.has(recName)) {
+          state.collapsedRecorders.delete(recName);
+        } else {
+          state.collapsedRecorders.add(recName);
+        }
+        renderSidebar();
+      });
+      node.appendChild(header);
+
+      if (!collapsed) {
+        const children = document.createElement("div");
+        children.className = "sidebar-tree-children";
+
+        for (const cam of cams) {
+          const slotIdx = findSlotByCameraId(cam.id);
+          const slot = slotIdx !== -1 ? state.slots[slotIdx] : null;
+          const isPlaying = Boolean(slot && slot.playing);
+          const curQ = slot ? slot.quality : "sub";
+          const st = isPlaying ? state.camStatuses.get(cam.id) || "connecting" : "";
+
+          const item = document.createElement("div");
+          item.className = `sidebar-cam-item ${isPlaying ? "playing" : ""}`;
+          item.draggable = true;
+          item.dataset.camId = cam.id;
+          item.title = "Клик — вкл/выкл • Перетащите на любую ячейку сетки";
+
+          item.innerHTML = `
+            <span class="status-dot ${st}" id="sb-dot-${cam.id}"></span>
+            <span class="cam-item-name">${esc(cam.name)}</span>
+            <span class="inline-actions">
+              ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${isPlaying && curQ === "sub" ? "is-active" : ""}" title="Субпоток (SD)">SD</button>` : ""}
+              ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${isPlaying && curQ === "main" ? "is-active" : ""}" title="Основной поток (HD)">HD</button>` : ""}
+              <button class="mini-act-btn stop-btn btn-cam-stop" title="Остановить поток">&#9632;</button>
+              ${canRename ? `<button class="mini-act-btn btn-sb-rename" title="${renameTitle}">&#9998;</button>` : ""}
+            </span>
+          `;
+
+          const sdBtn = item.querySelector(".btn-cam-sd");
+          if (sdBtn) {
+            sdBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              startSingleCameraQuality(cam.id, "sub");
+            });
+          }
+          const hdBtn = item.querySelector(".btn-cam-hd");
+          if (hdBtn) {
+            hdBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              startSingleCameraQuality(cam.id, "main");
+            });
+          }
+          item.querySelector(".btn-cam-stop").addEventListener("click", (e) => {
+            e.stopPropagation();
+            stopSingleCamera(cam.id);
+          });
+
+          const renBtn = item.querySelector(".btn-sb-rename");
+          if (renBtn) {
+            renBtn.addEventListener("click", async (e) => {
+              e.stopPropagation();
+              const promptLabel =
+                renameMode === "personal"
+                  ? "Личное название камеры (оставьте пустым, чтобы вернуть общее):"
+                  : "Общее название камеры (для всех):";
+              const nextName = prompt(promptLabel, cam.name);
+              if (nextName === null) return;
+              if (renameMode === "global" && !nextName.trim()) return;
+              try {
+                const res = await api(`/api/cameras/${cam.id}/rename`, {
+                  method: "PATCH",
+                  body: JSON.stringify({ name: nextName.trim() }),
+                });
+                cam.name = res.name;
+                showToast(renameMode === "personal" ? "Личное название сохранено" : "Общее название обновлено");
+                renderSidebar();
+                $$(".cell-title").forEach((el) => {
+                  const cell = el.closest(".grid-cell");
+                  const s = cell ? state.slots[Number(cell.dataset.slotIdx)] : null;
+                  if (s && s.cameraId === cam.id) {
+                    el.textContent = cam.name;
+                    el.title = `${cam.recorder_name} — ${cam.name}`;
+                  }
+                });
+              } catch (err) {
+                alert(err.message);
+              }
+            });
+          }
+
+          item.addEventListener("click", () => toggleCameraFromSidebar(cam.id));
+          item.addEventListener("dragstart", (e) => {
+            e.dataTransfer.setData("text/plain", JSON.stringify({ type: "camera", cameraId: cam.id }));
+          });
+
+          children.appendChild(item);
+        }
+
+        node.appendChild(children);
+      }
+
+      listEl.appendChild(node);
+    }
+  }
+
+  function renderGrid() {
+    destroyAllPlayers();
+    const grid = $("#camera-grid");
+    grid.innerHTML = "";
+    grid.style.gridTemplateColumns = `repeat(${state.gridSize}, minmax(0, 1fr))`;
+    grid.style.gridTemplateRows = `repeat(${state.gridSize}, minmax(0, 1fr))`;
+
+    const perPage = cellsPerPage();
+    const start = state.page * perPage;
+
+    for (let i = 0; i < perPage; i++) {
+      const slotIdx = start + i;
+      const slot = state.slots[slotIdx] || null;
+      const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
+
+      const cell = document.createElement("div");
+      cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
+      cell.dataset.slotIdx = slotIdx;
+
+      cell.addEventListener("click", () => {
+        state.selectedSlot = slotIdx;
+        $$(".grid-cell").forEach((c) => c.classList.toggle("selected", Number(c.dataset.slotIdx) === slotIdx));
+      });
+
+      // Drag-and-drop target on every cell (if reorder allowed)
+      if (canReorder()) {
+        cell.addEventListener("dragover", (e) => {
+          e.preventDefault();
+          cell.classList.add("drag-over");
+        });
+        cell.addEventListener("dragleave", () => cell.classList.remove("drag-over"));
+        cell.addEventListener("drop", (e) => {
+          e.preventDefault();
+          cell.classList.remove("drag-over");
+          try {
+            const payload = JSON.parse(e.dataTransfer.getData("text/plain"));
+            if (payload.type === "camera") {
+              assignCameraToSlot(payload.cameraId, slotIdx, true);
+            } else if (payload.type === "slot" && payload.slotIdx !== slotIdx) {
+              const fromIdx = payload.slotIdx;
+              const tmp = state.slots[slotIdx];
+              state.slots[slotIdx] = state.slots[fromIdx];
+              state.slots[fromIdx] = tmp;
+              state.selectedSlot = slotIdx;
+              saveLayout();
+              renderAllLive();
+            }
+          } catch {}
+        });
+      }
+
+      if (!cam) {
+        cell.innerHTML = `
+          <div class="cell-video-wrap">
+            <div class="cell-placeholder">
+              <span>Ячейка ${slotIdx + 1}</span>
+              <span style="font-size:11px;opacity:0.7">${canReorder() ? "Перетащите камеру слева" : "Пусто"}</span>
+            </div>
+          </div>
+        `;
+        grid.appendChild(cell);
+        continue;
+      }
+
+      if (canReorder()) {
+        cell.draggable = true;
+        cell.addEventListener("dragstart", (e) => {
+          e.dataTransfer.setData("text/plain", JSON.stringify({ type: "slot", slotIdx }));
+        });
+      }
+
+      const isPlaying = slot.playing;
+      const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : slot.quality;
+      slot.quality = effectiveQ;
+      const qLabel = effectiveQ === "sub" ? "SD" : "HD";
+
+      cell.innerHTML = `
+        <div class="cell-video-wrap">
+          <video autoplay muted playsinline></video>
+          <div class="rec-badge hidden">REC 00:00</div>
+          <div class="cell-overlay">${isPlaying ? "Подключение..." : "Поток остановлен"}</div>
+          <div class="cell-hover-bar">
+            <button class="hover-btn btn-h-pause" title="Пауза / Продолжить">&#9208;</button>
+            <button class="hover-btn btn-h-snap" title="Снимок кадра (JPG)">&#128247;</button>
+            <button class="hover-btn btn-h-rec" title="Записать видео на ПК">&#9210;</button>
+            <button class="hover-btn btn-h-mute" title="Включить / выключить звук">&#128263;</button>
+            <button class="hover-btn btn-h-zoom hidden" title="Сбросить цифровой зум (1×)">1×</button>
+          </div>
+        </div>
+        <div class="cell-footer">
+          <div class="cell-title-group">
+            <span class="status-dot ${isPlaying ? "connecting" : ""}"></span>
+            <span class="cell-title" title="${esc(cam.recorder_name)} — ${esc(cam.name)}">${esc(cam.name)}</span>
+          </div>
+          <div class="cell-controls">
+            <button class="cam-ctrl-btn btn-play-stop" title="${isPlaying ? "Остановить поток" : "Запустить поток"}">${isPlaying ? "&#9632;" : "&#9654;"}</button>
+            ${cam.has_sub && canUseHd() ? `<button class="cam-ctrl-btn btn-q" title="Переключить SD/HD">${qLabel}</button>` : ""}
+            <button class="cam-ctrl-btn btn-reload" title="Переподключить">&#x21bb;</button>
+            ${canFullscreen() ? `<button class="cam-ctrl-btn btn-fs" title="Полный экран">&#x26F6;</button>` : ""}
+            ${canReorder() ? `<button class="cam-ctrl-btn danger-mini btn-remove" title="Убрать из ячейки">&times;</button>` : ""}
+          </div>
+        </div>
+      `;
+
+      const videoWrap = cell.querySelector(".cell-video-wrap");
+      const video = cell.querySelector("video");
+      const overlay = cell.querySelector(".cell-overlay");
+      const dot = cell.querySelector(".status-dot");
+      const recBadge = cell.querySelector(".rec-badge");
+      const hoverBar = cell.querySelector(".cell-hover-bar");
+
+      // --- Digital Zoom (mouse wheel) & Pan (drag when zoomed) ---
+      let zoom = 1;
+      let panX = 0;
+      let panY = 0;
+      let panning = false;
+      let panStartX = 0;
+      let panStartY = 0;
+      const zoomBtn = cell.querySelector(".btn-h-zoom");
+
+      const applyTransform = () => {
+        if (zoom <= 1.01) {
+          zoom = 1;
+          panX = 0;
+          panY = 0;
+          video.style.transform = "";
+          videoWrap.classList.remove("zoomed");
+          zoomBtn.classList.add("hidden");
+          if (canReorder()) cell.draggable = true;
+        } else {
+          const maxX = (videoWrap.clientWidth * (zoom - 1)) / (2 * zoom);
+          const maxY = (videoWrap.clientHeight * (zoom - 1)) / (2 * zoom);
+          panX = Math.max(-maxX, Math.min(maxX, panX));
+          panY = Math.max(-maxY, Math.min(maxY, panY));
+          video.style.transform = `scale(${zoom.toFixed(2)}) translate(${panX.toFixed(1)}px, ${panY.toFixed(1)}px)`;
+          videoWrap.classList.add("zoomed");
+          zoomBtn.textContent = `${zoom.toFixed(1)}×`;
+          zoomBtn.classList.remove("hidden");
+          cell.draggable = false; // disable tile drag while panning zoomed image
+        }
+      };
+
+      const isCellFullscreen = () =>
+        document.fullscreenElement === videoWrap || document.fullscreenElement === cell;
+
+      videoWrap.addEventListener(
+        "wheel",
+        (e) => {
+          if (!isCellFullscreen()) return;
+          e.preventDefault();
+          const delta = e.deltaY < 0 ? 0.35 : -0.35;
+          zoom = Math.max(1, Math.min(6, zoom + delta));
+          applyTransform();
+        },
+        { passive: false }
+      );
+
+      videoWrap.addEventListener("fullscreenchange", () => {
+        if (!isCellFullscreen() && zoom !== 1) {
+          zoom = 1;
+          applyTransform();
+        }
+      });
+
+      videoWrap.addEventListener("mousedown", (e) => {
+        if (zoom <= 1 || e.target.closest(".cell-hover-bar")) return;
+        panning = true;
+        panStartX = e.clientX - panX * zoom;
+        panStartY = e.clientY - panY * zoom;
+        e.preventDefault();
+      });
+
+      window.addEventListener("mousemove", (e) => {
+        if (!panning) return;
+        panX = (e.clientX - panStartX) / zoom;
+        panY = (e.clientY - panStartY) / zoom;
+        applyTransform();
+      });
+
+      window.addEventListener("mouseup", () => {
+        panning = false;
+      });
+
+      zoomBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        zoom = 1;
+        applyTransform();
+      });
+
+      // --- Pause / Resume ---
+      const pauseBtn = cell.querySelector(".btn-h-pause");
+      pauseBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!video.src && !video.srcObject) return;
+        if (video.paused) {
+          if (video.buffered && video.buffered.length > 0) {
+            const end = video.buffered.end(video.buffered.length - 1);
+            video.currentTime = Math.max(0, end - 0.2);
+          }
+          video.play().catch(() => {});
+          pauseBtn.innerHTML = "&#9208;";
+          pauseBtn.classList.remove("active-state");
+        } else {
+          video.pause();
+          pauseBtn.innerHTML = "&#9654;";
+          pauseBtn.classList.add("active-state");
+        }
+      });
+
+      // --- Screenshot (Canvas -> JPG) ---
+      const fileStamp = () => {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+      };
+      const safeName = (s) => String(s || "cam").replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, "_");
+
+      cell.querySelector(".btn-h-snap").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!video.videoWidth || !video.videoHeight) {
+          showToast("Нет активного видео для снимка");
+          return;
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `${safeName(cam.name)}_${fileStamp()}.jpg`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 2000);
+            showToast(`Снимок сохранён: ${cam.name}`);
+          },
+          "image/jpeg",
+          0.92
+        );
+      });
+
+      // --- Live Video Recording to PC (MediaRecorder) ---
+      const recBtn = cell.querySelector(".btn-h-rec");
+      recBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const existingRec = state.recorders.get(slotIdx);
+        if (existingRec) {
+          existingRec.stop();
+          return;
+        }
+        const capture = video.captureStream || video.mozCaptureStream;
+        if (!capture || !video.videoWidth) {
+          showToast("Запись недоступна: нет активного потока или браузер не поддерживает captureStream");
+          return;
+        }
+        try {
+          const stream = capture.call(video);
+          const mimeTypes = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"];
+          const chosenMime = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+          const mr = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+          const chunks = [];
+          const startedAt = Date.now();
+
+          mr.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+          };
+          mr.onstop = () => {
+            clearInterval(timer);
+            state.recorders.delete(slotIdx);
+            recBadge.classList.add("hidden");
+            recBtn.classList.remove("active-rec");
+            recBtn.innerHTML = "&#9210;";
+            hoverBar.classList.remove("always-show");
+            if (chunks.length > 0) {
+              const ext = chosenMime.includes("mp4") ? "mp4" : "webm";
+              const blob = new Blob(chunks, { type: chosenMime || "video/webm" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = `${safeName(cam.name)}_${fileStamp()}.${ext}`;
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(url), 3000);
+              showToast(`Видео сохранено: ${cam.name}`);
+            }
+          };
+
+          const timer = setInterval(() => {
+            const sec = Math.floor((Date.now() - startedAt) / 1000);
+            const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+            const ss = String(sec % 60).padStart(2, "0");
+            recBadge.textContent = `REC ${mm}:${ss}`;
+          }, 500);
+
+          mr.start(1000);
+          recBadge.textContent = "REC 00:00";
+          recBadge.classList.remove("hidden");
+          recBtn.classList.add("active-rec");
+          recBtn.innerHTML = "&#9209;";
+          hoverBar.classList.add("always-show");
+
+          state.recorders.set(slotIdx, {
+            mr,
+            timer,
+            stop: () => {
+              if (mr.state !== "inactive") mr.stop();
+            },
+          });
+          showToast(`Запись началась: ${cam.name}`);
+        } catch (err) {
+          showToast("Не удалось начать запись: " + err.message);
+        }
+      });
+
+      // --- Audio Mute / Unmute ---
+      const muteBtn = cell.querySelector(".btn-h-mute");
+      muteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        video.muted = !video.muted;
+        muteBtn.innerHTML = video.muted ? "&#128263;" : "&#128266;";
+        muteBtn.classList.toggle("active-state", !video.muted);
+      });
+
+      const updateStatus = (status, text) => {
+        dot.className = `status-dot ${status}`;
+        state.camStatuses.set(cam.id, status);
+        const sbDot = $(`#sb-dot-${cam.id}`);
+        if (sbDot) sbDot.className = `status-dot ${status}`;
+
+        if (status === "online") {
+          overlay.classList.add("hidden");
+        } else {
+          overlay.textContent = text || "Подключение...";
+          overlay.classList.remove("hidden");
+        }
+      };
+
+      let player = null;
+      if (isPlaying) {
+        player = new window.CCTVPlayer(video, cam.id, slot.quality, updateStatus);
+        state.players.set(slotIdx, player);
+        player.start();
+      }
+
+      cell.querySelector(".btn-play-stop").addEventListener("click", (e) => {
+        e.stopPropagation();
+        slot.playing = !slot.playing;
+        if (!slot.playing) state.camStatuses.set(cam.id, "stopped");
+        renderAllLive();
+      });
+
+      const qBtn = cell.querySelector(".btn-q");
+      if (qBtn) {
+        qBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          slot.quality = slot.quality === "sub" ? "main" : "sub";
+          qBtn.textContent = slot.quality === "sub" ? "SD" : "HD";
+          saveLayout();
+          if (player) player.setQuality(slot.quality);
+        });
+      }
+
+      cell.querySelector(".btn-reload").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!slot.playing) {
+          slot.playing = true;
+          renderAllLive();
+        } else if (player) {
+          player.start();
+        }
+      });
+
+      const toggleFullscreen = () => {
+        const wrap = cell.querySelector(".cell-video-wrap");
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else if (wrap.requestFullscreen) {
+          wrap.requestFullscreen().catch(() => {});
+        } else if (video.webkitEnterFullscreen) {
+          video.webkitEnterFullscreen();
+        }
+      };
+
+      const fsBtn = cell.querySelector(".btn-fs");
+      if (fsBtn) {
+        fsBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleFullscreen();
+        });
+      }
+      if (canFullscreen()) {
+        cell.querySelector(".cell-video-wrap").addEventListener("dblclick", toggleFullscreen);
+      }
+
+      const remBtn = cell.querySelector(".btn-remove");
+      if (remBtn) {
+        remBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (player) player.destroy();
+          state.players.delete(slotIdx);
+          state.camStatuses.delete(cam.id);
+          state.slots[slotIdx] = null;
+          saveLayout();
+          renderAllLive();
+        });
+      }
+
+      grid.appendChild(cell);
+    }
+  }
+
+  // ---------- Admin Panel ----------
+  $$(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.adminTab;
+      $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
+      $$(".admin-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `admin-tab-${tab}`));
+    });
+  });
+
+  $("#btn-force-sync").addEventListener("click", async () => {
+    try {
+      await api("/api/admin/sync", { method: "POST" });
+      showToast("Потоки синхронизированы с go2rtc");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#btn-export-settings").addEventListener("click", () => {
+    window.location.href = "/api/admin/export";
+    showToast("Выгрузка настроек начата");
+  });
+
+  $("#btn-import-settings").addEventListener("click", () => {
+    $("#import-file-input").value = "";
+    $("#import-file-input").click();
+  });
+
+  $("#import-file-input").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (!confirm("Загрузить настройки из файла? Текущие регистраторы, камеры и пользователи будут заменены.")) {
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api("/api/admin/import", {
+        method: "POST",
+        body: JSON.stringify(parsed),
+      });
+      showToast(`Загружено: рег. ${res.recorders}, кам. ${res.cameras}, польз. ${res.users}`);
+      await loadAdminData();
+    } catch (err) {
+      alert("Ошибка импорта: " + err.message);
+    }
+  });
+
+  async function loadAdminData() {
+    try {
+      const [presets, recorders, cameras, roles, users] = await Promise.all([
+        api("/api/admin/presets"),
+        api("/api/admin/recorders"),
+        api("/api/admin/cameras"),
+        api("/api/admin/roles"),
+        api("/api/admin/users"),
+      ]);
+      state.presets = presets;
+      state.adminRecorders = recorders;
+      state.adminCameras = cameras;
+      state.adminRoles = roles;
+      state.adminUsers = users;
+      renderRecorders();
+      renderAdminCameras();
+      renderAdminRoles();
+      renderAdminUsers();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function renderRecorders() {
+    const wrap = $("#recorders-list");
+    wrap.innerHTML = "";
+    if (state.adminRecorders.length === 0) {
+      wrap.innerHTML = `<div class="muted">Регистраторов пока нет. Нажмите «+ Добавить регистратор».</div>`;
+      return;
+    }
+
+    for (const rec of state.adminRecorders) {
+      const presetLabel = (state.presets[rec.vendor_preset] && state.presets[rec.vendor_preset].label) || rec.vendor_preset;
+      const card = document.createElement("div");
+      card.className = "rec-card";
+      card.innerHTML = `
+        <div class="rec-card-top">
+          <h3>${esc(rec.name)}</h3>
+          <span class="badge blue">${rec.camera_count} кан.</span>
+        </div>
+        <div class="rec-meta">
+          <div>Адрес: <b>${esc(rec.host)}:${rec.rtsp_port}</b></div>
+          <div>Логин: <b>${esc(rec.username || "—")}</b> • Пароль: <b>${rec.has_password ? "зашифрован" : "не задан"}</b></div>
+          <div>Протокол: ${esc(presetLabel)}</div>
+        </div>
+        <div class="rec-actions">
+          <button class="btn small primary btn-auto">Автопоиск каналов</button>
+          <button class="btn small btn-gen">Вручную (1..N)</button>
+          <button class="btn small btn-edit">Изменить</button>
+          <button class="btn small danger btn-del">Удалить</button>
+        </div>
+      `;
+
+      card.querySelector(".btn-auto").onclick = async (e) => {
+        const btn = e.currentTarget;
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Поиск...";
+        try {
+          const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, { method: "POST" });
+          showToast(`Найдено каналов: ${res.detected_channels.length} (добавлено новых: ${res.created})`);
+          loadAdminData();
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      };
+      card.querySelector(".btn-gen").onclick = () => openGenerateChannelsModal(rec);
+      card.querySelector(".btn-edit").onclick = () => openRecorderModal(rec);
+      card.querySelector(".btn-del").onclick = async () => {
+        if (!confirm(`Удалить регистратор «${rec.name}» и все его камеры?`)) return;
+        try {
+          await api(`/api/admin/recorders/${rec.id}`, { method: "DELETE" });
+          showToast("Регистратор удалён");
+          loadAdminData();
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+      wrap.appendChild(card);
+    }
+  }
+
+  $("#btn-add-recorder").addEventListener("click", () => openRecorderModal(null));
+
+  function openRecorderModal(rec) {
+    const presetOptions = Object.entries(state.presets)
+      .map(([k, v]) => `<option value="${esc(k)}" ${rec && rec.vendor_preset === k ? "selected" : ""}>${esc(v.label)}</option>`)
+      .join("");
+
+    openModal(
+      rec ? "Редактировать регистратор" : "Добавить регистратор",
+      `
+      <form id="rec-form">
+        <label>Название
+          <input type="text" name="name" value="${esc(rec ? rec.name : "")}" placeholder="Например: Tantos (Склад)" required />
+        </label>
+        <div class="form-row">
+          <label>IP-адрес или хост
+            <input type="text" name="host" value="${esc(rec ? rec.host : "")}" placeholder="192.168.1.100" required />
+          </label>
+          <label>RTSP-порт
+            <input type="number" name="rtsp_port" value="${rec ? rec.rtsp_port : 554}" min="1" max="65535" required />
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Логин регистратора
+            <input type="text" name="username" value="${esc(rec ? rec.username : "admin")}" autocomplete="off" />
+          </label>
+          <label>Пароль регистратора
+            ${
+              rec
+                ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
+                     <input type="password" name="password" id="rec-pass-input" value="" placeholder="Не изменяется" autocomplete="new-password" disabled />
+                   </div>
+                   <label class="perm-item" style="margin-top:6px;font-size:12px;color:var(--muted)">
+                     <input type="checkbox" id="rec-change-pass-cb" />
+                     Изменить пароль
+                   </label>`
+                : `<input type="password" name="password" value="" autocomplete="new-password" />`
+            }
+          </label>
+        </div>
+        <label>Шаблон RTSP (бренд / платформа)
+          <select name="vendor_preset" id="rec-preset-select">${presetOptions}</select>
+        </label>
+        <div id="custom-tpl-box" class="${rec && rec.vendor_preset === "custom" ? "" : "hidden"}">
+          <label>Свой шаблон основного потока ({host}, {port}, {user}, {pass}, {ch}, {ch2})
+            <input type="text" name="custom_main_tpl" value="${esc(rec ? rec.custom_main_tpl : "")}" placeholder="rtsp://{user}:{pass}@{host}:{port}/ch{ch}/main" />
+          </label>
+          <label>Свой шаблон субпотока (опционально)
+            <input type="text" name="custom_sub_tpl" value="${esc(rec ? rec.custom_sub_tpl : "")}" placeholder="rtsp://{user}:{pass}@{host}:{port}/ch{ch}/sub" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const sel = body.querySelector("#rec-preset-select");
+        const customBox = body.querySelector("#custom-tpl-box");
+        sel.onchange = () => customBox.classList.toggle("hidden", sel.value !== "custom");
+
+        const chgPassCb = body.querySelector("#rec-change-pass-cb");
+        const passInput = body.querySelector("#rec-pass-input");
+        if (chgPassCb && passInput) {
+          chgPassCb.onchange = () => {
+            passInput.disabled = !chgPassCb.checked;
+            if (!chgPassCb.checked) passInput.value = "";
+            else passInput.focus();
+          };
+        }
+
+        body.querySelector("#rec-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const payload = {
+            name: fd.get("name"),
+            host: fd.get("host"),
+            rtsp_port: Number(fd.get("rtsp_port")) || 554,
+            username: fd.get("username") || "",
+            password: !rec || (chgPassCb && chgPassCb.checked) ? (fd.get("password") || "") : "",
+            clear_password: Boolean(rec && chgPassCb && chgPassCb.checked && !(fd.get("password") || "")),
+            vendor_preset: fd.get("vendor_preset"),
+            custom_main_tpl: fd.get("custom_main_tpl") || "",
+            custom_sub_tpl: fd.get("custom_sub_tpl") || "",
+          };
+          try {
+            if (rec) {
+              await api(`/api/admin/recorders/${rec.id}?rebuild_urls=true`, {
+                method: "PUT",
+                body: JSON.stringify(payload),
+              });
+              showToast("Регистратор и RTSP-ссылки обновлены");
+            } else {
+              await api("/api/admin/recorders", { method: "POST", body: JSON.stringify(payload) });
+              showToast("Регистратор добавлен");
+            }
+            closeModal();
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  }
+
+  function openGenerateChannelsModal(rec) {
+    openModal(
+      `Создать каналы — ${rec.name}`,
+      `
+      <form id="gen-form">
+        <div class="form-row">
+          <label>Количество каналов
+            <input type="number" name="count" value="8" min="1" max="64" required />
+          </label>
+          <label>Начать с канала №
+            <input type="number" name="start_channel" value="1" min="1" max="64" required />
+          </label>
+        </div>
+        <label class="perm-item" style="margin-top:8px">
+          <input type="checkbox" name="replace_existing" />
+          Удалить старые каналы этого регистратора и создать заново
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Создать каналы</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        body.querySelector("#gen-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            const res = await api(`/api/admin/recorders/${rec.id}/generate-channels`, {
+              method: "POST",
+              body: JSON.stringify({
+                count: Number(fd.get("count")),
+                start_channel: Number(fd.get("start_channel")),
+                replace_existing: fd.get("replace_existing") === "on",
+              }),
+            });
+            closeModal();
+            showToast(`Создано каналов: ${res.created}`);
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  }
+
+  function renderAdminCameras() {
+    const tbody = $("#cameras-tbody");
+    tbody.innerHTML = "";
+    if (state.adminCameras.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">Камер пока нет.</td></tr>`;
+      return;
+    }
+
+    for (const cam of state.adminCameras) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${cam.id}</td>
+        <td>${esc(cam.recorder_name)}</td>
+        <td><b>${esc(cam.name)}</b></td>
+        <td>#${cam.channel}</td>
+        <td>${cam.enabled ? '<span class="badge green">Вкл</span>' : '<span class="badge gray">Выкл</span>'}</td>
+        <td>
+          <button class="btn small btn-edit">Изменить</button>
+          <button class="btn small danger btn-del">Удалить</button>
+        </td>
+      `;
+      tr.querySelector(".btn-edit").onclick = () => openCameraModal(cam);
+      tr.querySelector(".btn-del").onclick = async () => {
+        if (!confirm(`Удалить камеру «${cam.name}»?`)) return;
+        try {
+          await api(`/api/admin/cameras/${cam.id}`, { method: "DELETE" });
+          showToast("Камера удалена");
+          loadAdminData();
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+      tbody.appendChild(tr);
+    }
+  }
+
+  $("#btn-add-camera").addEventListener("click", () => openCameraModal(null));
+
+  function openCameraModal(cam) {
+    const recOpts =
+      `<option value="">— Отдельная камера —</option>` +
+      state.adminRecorders
+        .map((r) => `<option value="${r.id}" ${cam && cam.recorder_id === r.id ? "selected" : ""}>${esc(r.name)}</option>`)
+        .join("");
+
+    openModal(
+      cam ? "Редактировать камеру" : "Добавить камеру",
+      `
+      <form id="cam-form">
+        <div class="form-row">
+          <label>Название камеры
+            <input type="text" name="name" value="${esc(cam ? cam.name : "")}" required />
+          </label>
+          <label>Регистратор
+            <select name="recorder_id">${recOpts}</select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Номер канала
+            <input type="number" name="channel" value="${cam ? cam.channel : 1}" min="1" max="128" required />
+          </label>
+          <label>Порядок сортировки
+            <input type="number" name="sort_order" value="${cam ? cam.sort_order : 0}" />
+          </label>
+        </div>
+        <label>RTSP-ссылка (основной поток HD)
+          <input type="text" name="rtsp_url" value="${esc(cam ? cam.rtsp_url : "")}" required />
+        </label>
+        <label>RTSP-ссылка (субпоток SD, опционально)
+          <input type="text" name="rtsp_sub_url" value="${esc(cam ? cam.rtsp_sub_url : "")}" />
+        </label>
+        <label class="perm-item">
+          <input type="checkbox" name="enabled" ${!cam || cam.enabled ? "checked" : ""} />
+          Камера включена
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        body.querySelector("#cam-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const recVal = fd.get("recorder_id");
+          const payload = {
+            recorder_id: recVal ? Number(recVal) : null,
+            name: fd.get("name"),
+            channel: Number(fd.get("channel")) || 1,
+            sort_order: Number(fd.get("sort_order")) || 0,
+            rtsp_url: fd.get("rtsp_url"),
+            rtsp_sub_url: fd.get("rtsp_sub_url") || "",
+            enabled: fd.get("enabled") === "on",
+          };
+          try {
+            if (cam) {
+              await api(`/api/admin/cameras/${cam.id}`, { method: "PUT", body: JSON.stringify(payload) });
+              showToast("Камера обновлена");
+            } else {
+              await api("/api/admin/cameras", { method: "POST", body: JSON.stringify(payload) });
+              showToast("Камера добавлена");
+            }
+            closeModal();
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  }
+
+  function buildCameraChecklistHtml(selectedIds) {
+    const selectedSet = new Set(selectedIds || []);
+    const groups = new Map();
+    for (const cam of state.adminCameras) {
+      if (!groups.has(cam.recorder_name)) groups.set(cam.recorder_name, []);
+      groups.get(cam.recorder_name).push(cam);
+    }
+    if (state.adminCameras.length === 0) {
+      return `<p class="muted small-text">Сначала добавьте камеры, чтобы назначать права.</p>`;
+    }
+    let html = "";
+    for (const [recName, cams] of groups.entries()) {
+      const items = cams
+        .map(
+          (c) => `
+          <label class="perm-item">
+            <input type="checkbox" class="cam-perm-cb" value="${c.id}" ${selectedSet.has(c.id) ? "checked" : ""} />
+            <span>${esc(c.name)}</span>
+          </label>`
+        )
+        .join("");
+      html += `
+        <div class="perm-group">
+          <div class="perm-group-header">
+            <span>${esc(recName)}</span>
+            <div>
+              <button type="button" class="cam-ctrl-btn btn-sel-all">Все</button>
+              <button type="button" class="cam-ctrl-btn btn-sel-none">Снять</button>
+            </div>
+          </div>
+          <div class="perm-grid">${items}</div>
+        </div>
+      `;
+    }
+    return html;
+  }
+
+  function wireChecklistGroupButtons(container) {
+    container.querySelectorAll(".perm-group").forEach((grp) => {
+      grp.querySelector(".btn-sel-all").onclick = () =>
+        grp.querySelectorAll(".cam-perm-cb").forEach((cb) => (cb.checked = true));
+      grp.querySelector(".btn-sel-none").onclick = () =>
+        grp.querySelectorAll(".cam-perm-cb").forEach((cb) => (cb.checked = false));
+    });
+  }
+
+  // --- Roles (Presets) ---
+  function renderAdminRoles() {
+    const wrap = $("#roles-list");
+    wrap.innerHTML = "";
+    if (state.adminRoles.length === 0) {
+      wrap.innerHTML = `<div class="muted">Ролей-заготовок пока нет. Нажмите «+ Создать роль», чтобы сделать шаблон камер и прав.</div>`;
+      return;
+    }
+
+    for (const r of state.adminRoles) {
+      const renText =
+        r.rename_mode === "global"
+          ? "Имя: общее"
+          : r.rename_mode === "personal"
+          ? "Имя: своё"
+          : "Без переименования";
+      const card = document.createElement("div");
+      card.className = "rec-card";
+      card.innerHTML = `
+        <div class="rec-card-top">
+          <h3>${esc(r.name)}</h3>
+          <span class="badge blue">${r.camera_ids.length} кам. · ${r.user_count} польз.</span>
+        </div>
+        ${r.description ? `<div class="muted small-text">${esc(r.description)}</div>` : ""}
+        <div style="display:flex;gap:5px;flex-wrap:wrap">
+          <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD разрешён" : "Только SD"}</span>
+          <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
+          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Перемещение: да" : "Перемещение: нет"}</span>
+          <span class="badge ${r.allow_fullscreen ? "green" : "gray"}">${r.allow_fullscreen ? "Полный экран: да" : "Полный экран: нет"}</span>
+        </div>
+        <div class="rec-actions">
+          <button class="btn small primary btn-edit">Изменить</button>
+          <button class="btn small danger btn-del">Удалить</button>
+        </div>
+      `;
+      card.querySelector(".btn-edit").onclick = () => openRoleModal(r);
+      card.querySelector(".btn-del").onclick = async () => {
+        if (!confirm(`Удалить роль «${r.name}»? Пользователи с этой ролью перейдут на индивидуальные права.`)) return;
+        try {
+          await api(`/api/admin/roles/${r.id}`, { method: "DELETE" });
+          showToast("Роль удалена");
+          loadAdminData();
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+      wrap.appendChild(card);
+    }
+  }
+
+  $("#btn-add-role").addEventListener("click", () => openRoleModal(null));
+
+  function openRoleModal(r) {
+    const permsHtml = buildCameraChecklistHtml(r ? r.camera_ids : []);
+    openModal(
+      r ? `Редактировать роль: ${r.name}` : "Новая роль (заготовка)",
+      `
+      <form id="role-form">
+        <label>Название роли
+          <input type="text" name="name" value="${esc(r ? r.name : "")}" placeholder="Например: Охрана / Склад / Руководитель" required />
+        </label>
+        <label>Описание (опционально)
+          <input type="text" name="description" value="${esc(r ? r.description : "")}" placeholder="Краткое описание прав" />
+        </label>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">
+          <label class="perm-item">
+            <input type="checkbox" name="allow_hd" ${!r || r.allow_hd ? "checked" : ""} />
+            Разрешить HD-поток и переключение SD ↔ HD
+          </label>
+          <label class="perm-item">
+            <input type="checkbox" name="allow_reorder" ${!r || r.allow_reorder ? "checked" : ""} />
+            Разрешить перетаскивание камер и изменение раскладки сетки
+          </label>
+          <label class="perm-item">
+            <input type="checkbox" name="allow_fullscreen" ${!r || r.allow_fullscreen ? "checked" : ""} />
+            Разрешить полноэкранный режим
+          </label>
+        </div>
+        <label style="margin-bottom:12px">Переименование камер
+          <select name="rename_mode">
+            <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
+            <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
+            <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
+          </select>
+        </label>
+        <div style="font-size:13px;color:var(--muted);margin-bottom:6px">Камеры в этой роли:</div>
+        ${permsHtml}
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить роль</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        wireChecklistGroupButtons(body);
+        body.querySelector("#role-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const camIds = Array.from(body.querySelectorAll(".cam-perm-cb:checked")).map((cb) => Number(cb.value));
+          const payload = {
+            name: fd.get("name"),
+            description: fd.get("description") || "",
+            allow_hd: fd.get("allow_hd") === "on",
+            allow_reorder: fd.get("allow_reorder") === "on",
+            allow_fullscreen: fd.get("allow_fullscreen") === "on",
+            rename_mode: fd.get("rename_mode") || "none",
+            camera_ids: camIds,
+          };
+          try {
+            if (r) {
+              await api(`/api/admin/roles/${r.id}`, { method: "PUT", body: JSON.stringify(payload) });
+              showToast("Роль обновлена");
+            } else {
+              await api("/api/admin/roles", { method: "POST", body: JSON.stringify(payload) });
+              showToast("Роль создана");
+            }
+            closeModal();
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  }
+
+  function renderAdminUsers() {
+    const tbody = $("#users-tbody");
+    tbody.innerHTML = "";
+
+    for (const u of state.adminUsers) {
+      const roleObj = u.custom_role_id ? state.adminRoles.find((r) => r.id === u.custom_role_id) : null;
+      const accessText =
+        u.role === "admin"
+          ? '<span class="badge blue">Все камеры (Админ)</span>'
+          : roleObj
+          ? `<span class="badge blue">Роль: ${roleObj.camera_ids.length} кам.</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} доп.</span>` : ""}`
+          : `<span class="badge gray">${u.camera_ids.length} из ${state.adminCameras.length}</span>`;
+
+      const effHd = u.role === "admin" || (roleObj ? roleObj.allow_hd : u.allow_hd);
+      const effRen = u.role === "admin" ? "global" : roleObj ? roleObj.rename_mode : u.rename_mode;
+
+      const hdBadge = effHd ? '<span class="badge green">HD</span>' : '<span class="badge gray">Только SD</span>';
+      const renBadge =
+        effRen === "global"
+          ? '<span class="badge blue">Имя: общее</span>'
+          : effRen === "personal"
+          ? '<span class="badge green">Имя: своё</span>'
+          : "";
+
+      const roleCell =
+        u.role === "admin"
+          ? '<span class="badge blue">Админ</span>'
+          : roleObj
+          ? `<span class="badge green">${esc(roleObj.name)}</span>`
+          : '<span class="badge gray">Индивидуальные</span>';
+
+      const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><b>${esc(u.username)}</b></td>
+        <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
+        <td>${roleCell}</td>
+        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${renBadge}</td>
+        <td>${accessText}</td>
+        <td>
+          <button class="btn small btn-edit">Права / Изменить</button>
+          ${u.id !== state.user.id ? '<button class="btn small danger btn-del">Удалить</button>' : ""}
+        </td>
+      `;
+      tr.querySelector(".btn-edit").onclick = () => openUserModal(u);
+      const delBtn = tr.querySelector(".btn-del");
+      if (delBtn) {
+        delBtn.onclick = async () => {
+          if (!confirm(`Удалить пользователя «${u.username}»?`)) return;
+          try {
+            await api(`/api/admin/users/${u.id}`, { method: "DELETE" });
+            showToast("Пользователь удалён");
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+      tbody.appendChild(tr);
+    }
+  }
+
+  $("#btn-add-user").addEventListener("click", () => openUserModal(null));
+
+  function openUserModal(u) {
+    const permsHtml = buildCameraChecklistHtml(u ? u.camera_ids : []);
+    const roleOptions =
+      `<option value="">— Индивидуальные права —</option>` +
+      state.adminRoles
+        .map((r) => `<option value="${r.id}" ${u && u.custom_role_id === r.id ? "selected" : ""}>${esc(r.name)} (${r.camera_ids.length} кам.)</option>`)
+        .join("");
+
+    const hasCustomRole = Boolean(u && u.custom_role_id);
+
+    openModal(
+      u ? `Пользователь: ${u.username}` : "Новый пользователь",
+      `
+      <form id="user-form">
+        <div class="form-row">
+          <label>Логин
+            <input type="text" name="username" value="${esc(u ? u.username : "")}" ${u ? "disabled" : "required"} minlength="2" />
+          </label>
+          <label>Тип доступа
+            <select name="role" id="user-role-sel">
+              <option value="user" ${!u || u.role === "user" ? "selected" : ""}>Пользователь</option>
+              <option value="admin" ${u && u.role === "admin" ? "selected" : ""}>Администратор (полный доступ)</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Имя
+            <input type="text" name="first_name" value="${esc(u ? u.first_name || "" : "")}" placeholder="Иван" />
+          </label>
+          <label>Фамилия
+            <input type="text" name="last_name" value="${esc(u ? u.last_name || "" : "")}" placeholder="Иванов" />
+          </label>
+        </div>
+        <label>${u ? "Новый пароль (оставьте пустым, чтобы не менять)" : "Пароль (минимум 4 символа)"}
+          <input type="password" name="password" ${u ? "" : "required"} minlength="4" />
+        </label>
+        <label class="perm-item" style="margin-bottom:10px">
+          <input type="checkbox" name="is_active" ${!u || u.is_active ? "checked" : ""} />
+          Учётная запись активна
+        </label>
+        <div id="user-perms-section" class="${u && u.role === "admin" ? "hidden" : ""}">
+          <label style="margin-bottom:12px">Заготовка роли
+            <select name="custom_role_id" id="user-custom-role-sel">${roleOptions}</select>
+          </label>
+          <div id="user-individual-flags" class="${hasCustomRole ? "hidden" : ""}">
+            <label class="perm-item" style="margin-bottom:10px">
+              <input type="checkbox" name="allow_hd" ${!u || u.allow_hd ? "checked" : ""} />
+              Разрешить HD-поток и переключение SD ↔ HD
+            </label>
+            <label style="margin-bottom:12px">Переименование камер
+              <select name="rename_mode">
+                <option value="none" ${!u || u.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
+                <option value="personal" ${u && u.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
+                <option value="global" ${u && u.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
+              </select>
+            </label>
+          </div>
+          <div id="user-cams-label" style="font-size:13px;color:var(--muted);margin-bottom:6px">
+            ${hasCustomRole ? "Дополнительные камеры (сверх выбранной роли):" : "Доступ к камерам:"}
+          </div>
+          ${permsHtml}
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Сохранить</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const roleSel = body.querySelector("#user-role-sel");
+        const permsSec = body.querySelector("#user-perms-section");
+        const customRoleSel = body.querySelector("#user-custom-role-sel");
+        const indivFlags = body.querySelector("#user-individual-flags");
+        const camsLabel = body.querySelector("#user-cams-label");
+
+        roleSel.onchange = () => permsSec.classList.toggle("hidden", roleSel.value === "admin");
+        customRoleSel.onchange = () => {
+          const picked = Boolean(customRoleSel.value);
+          indivFlags.classList.toggle("hidden", picked);
+          camsLabel.textContent = picked
+            ? "Дополнительные камеры (сверх выбранной роли):"
+            : "Доступ к камерам:";
+        };
+
+        wireChecklistGroupButtons(body);
+
+        body.querySelector("#user-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const camIds = Array.from(body.querySelectorAll(".cam-perm-cb:checked")).map((cb) => Number(cb.value));
+          const pass = fd.get("password") || "";
+          const customRoleVal = fd.get("custom_role_id");
+          try {
+            if (u) {
+              const payload = {
+                first_name: fd.get("first_name") || "",
+                last_name: fd.get("last_name") || "",
+                role: fd.get("role"),
+                custom_role_id: customRoleVal ? Number(customRoleVal) : null,
+                clear_custom_role: !customRoleVal,
+                is_active: fd.get("is_active") === "on",
+                allow_hd: fd.get("allow_hd") === "on",
+                rename_mode: fd.get("rename_mode") || "none",
+                camera_ids: camIds,
+              };
+              if (pass) payload.password = pass;
+              await api(`/api/admin/users/${u.id}`, { method: "PUT", body: JSON.stringify(payload) });
+              showToast("Пользователь обновлён");
+            } else {
+              await api("/api/admin/users", {
+                method: "POST",
+                body: JSON.stringify({
+                  username: fd.get("username"),
+                  first_name: fd.get("first_name") || "",
+                  last_name: fd.get("last_name") || "",
+                  password: pass,
+                  role: fd.get("role"),
+                  custom_role_id: customRoleVal ? Number(customRoleVal) : null,
+                  is_active: fd.get("is_active") === "on",
+                  allow_hd: fd.get("allow_hd") === "on",
+                  rename_mode: fd.get("rename_mode") || "none",
+                  camera_ids: camIds,
+                }),
+              });
+              showToast("Пользователь создан");
+            }
+            closeModal();
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      }
+    );
+  }
+
+  bootstrap();
+})();

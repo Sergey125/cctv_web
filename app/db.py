@@ -1,0 +1,284 @@
+import base64
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+
+from cryptography.fernet import Fernet, InvalidToken
+
+DB_PATH = os.environ.get("DB_PATH", "/data/cctv.db")
+SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
+
+_FERNET_KEY = base64.urlsafe_b64encode(hashlib.sha256(SECRET_KEY.encode("utf-8")).digest())
+_FERNET = Fernet(_FERNET_KEY)
+ENC_PREFIX = "enc::"
+
+
+def encrypt_secret(value: str) -> str:
+    if not value:
+        return ""
+    if value.startswith(ENC_PREFIX):
+        return value
+    return ENC_PREFIX + _FERNET.encrypt(value.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    if not value.startswith(ENC_PREFIX):
+        return value
+    try:
+        return _FERNET.decrypt(value[len(ENC_PREFIX):].encode("ascii")).decode("utf-8")
+    except InvalidToken:
+        return ""
+
+
+def mask_rtsp_url(url: str) -> str:
+    if not url:
+        return ""
+    masked = re.sub(r"(rtsp://[^:/@\s]+:)([^@\s]*)(@)", r"\1***\3", url)
+    masked = re.sub(r"(password=)([^&\s]+)", r"\1***", masked)
+    return masked
+
+VENDOR_PRESETS: Dict[str, Dict[str, str]] = {
+    "tantos_qv": {
+        "label": "Tantos (QV RTSP Server — /mode=real)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/mode=real&idc={ch}&ids=1",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/mode=real&idc={ch}&ids=2",
+    },
+    "altcam": {
+        "label": "AltCam (/{ch}0 — основной поток)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/{ch}0",
+        "sub": "",
+    },
+    "devline": {
+        "label": "Линия / DevLine (порт 9784)",
+        "main": "ffmpeg:rtsp://{user}:{pass}@{host}:{port}/cameras/{ch0}/streaming/main#video=copy",
+        "sub": "ffmpeg:rtsp://{user}:{pass}@{host}:{port}/cameras/{ch0}/streaming/sub#video=copy",
+    },
+    "xm": {
+        "label": "XM / Xiongmai (стандартный)",
+        "main": "rtsp://{host}:{port}/user={user}&password={pass}&channel={ch}&stream=0.sdp?",
+        "sub": "rtsp://{host}:{port}/user={user}&password={pass}&channel={ch}&stream=1.sdp?",
+    },
+    "xm_auth": {
+        "label": "XM / Xiongmai (с логином в URL)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/user={user}&password={pass}&channel={ch}&stream=0.sdp?",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/user={user}&password={pass}&channel={ch}&stream=1.sdp?",
+    },
+    "tvt": {
+        "label": "TVT / Raysharp (Tantos, AltCam)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/chID={ch}&streamType=main",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/chID={ch}&streamType=sub",
+    },
+    "hikvision": {
+        "label": "Hikvision / HiWatch",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}01",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}02",
+    },
+    "dahua": {
+        "label": "Dahua",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=0",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=1",
+    },
+    "custom": {
+        "label": "Свой шаблон RTSP",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/stream{ch}",
+        "sub": "",
+    },
+}
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    if salt is None:
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, expected_hex = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return hmac.compare_digest(dk.hex(), expected_hex)
+
+
+def build_rtsp_url(
+    preset: str,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    channel: int,
+    stream: str = "main",
+    custom_main: str = "",
+    custom_sub: str = "",
+) -> str:
+    if preset == "custom":
+        tpl = custom_main if stream == "main" else custom_sub
+    else:
+        preset_cfg = VENDOR_PRESETS.get(preset, VENDOR_PRESETS["xm"])
+        tpl = preset_cfg.get(stream, "")
+
+    if not tpl:
+        return ""
+
+    # URL-encode credentials for user:pass@ syntax, keep raw for query params if needed
+    u_enc = quote(username or "", safe="")
+    p_enc = quote(password or "", safe="")
+    return (
+        tpl.replace("{host}", host.strip())
+        .replace("{port}", str(port))
+        .replace("{user}", u_enc)
+        .replace("{pass}", p_enc)
+        .replace("{ch2}", f"{channel:02d}")
+        .replace("{ch0}", str(max(0, channel - 1)))
+        .replace("{ch}", str(channel))
+    )
+
+
+@contextmanager
+def get_db():
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS roles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                allow_hd INTEGER NOT NULL DEFAULT 1,
+                rename_mode TEXT NOT NULL DEFAULT 'none',
+                allow_reorder INTEGER NOT NULL DEFAULT 1,
+                allow_fullscreen INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS role_camera_permissions (
+                role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                PRIMARY KEY (role_id, camera_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                first_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
+                custom_role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                allow_hd INTEGER NOT NULL DEFAULT 1,
+                rename_mode TEXT NOT NULL DEFAULT 'none',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS recorders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                rtsp_port INTEGER NOT NULL DEFAULT 554,
+                username TEXT NOT NULL DEFAULT 'admin',
+                password TEXT NOT NULL DEFAULT '',
+                vendor_preset TEXT NOT NULL DEFAULT 'xm',
+                custom_main_tpl TEXT NOT NULL DEFAULT '',
+                custom_sub_tpl TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS cameras (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorder_id INTEGER REFERENCES recorders(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                channel INTEGER NOT NULL DEFAULT 1,
+                rtsp_url TEXT NOT NULL,
+                rtsp_sub_url TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS user_camera_permissions (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                PRIMARY KEY (user_id, camera_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_camera_aliases (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                alias TEXT NOT NULL,
+                PRIMARY KEY (user_id, camera_id)
+            );
+            """
+        )
+
+        # Migrations on existing DB
+        user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "allow_hd" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN allow_hd INTEGER NOT NULL DEFAULT 1")
+        if "rename_mode" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN rename_mode TEXT NOT NULL DEFAULT 'none'")
+        if "custom_role_id" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN custom_role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL")
+        if "first_name" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN first_name TEXT NOT NULL DEFAULT ''")
+        if "last_name" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_name TEXT NOT NULL DEFAULT ''")
+
+        # Seed default admin if no users exist
+        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if user_count == 0:
+            admin_user = os.environ.get("ADMIN_USERNAME", "admin")
+            admin_pass = os.environ.get("ADMIN_PASSWORD", "admin123")
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, is_active) VALUES (?, ?, 'admin', 1)",
+                (admin_user, hash_password(admin_pass)),
+            )
+
+        # Encrypt any existing plaintext recorder passwords and camera RTSP URLs
+        for r in conn.execute("SELECT id, password FROM recorders").fetchall():
+            if r["password"] and not r["password"].startswith(ENC_PREFIX):
+                conn.execute(
+                    "UPDATE recorders SET password = ? WHERE id = ?",
+                    (encrypt_secret(r["password"]), r["id"]),
+                )
+        for c in conn.execute("SELECT id, rtsp_url, rtsp_sub_url FROM cameras").fetchall():
+            u1 = encrypt_secret(c["rtsp_url"]) if c["rtsp_url"] and not c["rtsp_url"].startswith(ENC_PREFIX) else c["rtsp_url"]
+            u2 = encrypt_secret(c["rtsp_sub_url"]) if c["rtsp_sub_url"] and not c["rtsp_sub_url"].startswith(ENC_PREFIX) else c["rtsp_sub_url"]
+            if u1 != c["rtsp_url"] or u2 != c["rtsp_sub_url"]:
+                conn.execute("UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?", (u1, u2, c["id"]))
+
+
+def row_to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    return dict(row)
+
+
+def rows_to_list(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+    return [dict(r) for r in rows]

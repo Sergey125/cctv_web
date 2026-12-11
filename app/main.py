@@ -1,0 +1,1300 @@
+import asyncio
+import base64
+import hashlib
+import logging
+import os
+import re
+import socket
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+import httpx
+import websockets
+from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    create_session_token,
+    get_current_user,
+    load_user_by_token,
+    require_admin,
+    user_can_view_camera,
+)
+from db import (
+    VENDOR_PRESETS,
+    build_rtsp_url,
+    decrypt_secret,
+    encrypt_secret,
+    get_db,
+    hash_password,
+    init_db,
+    mask_rtsp_url,
+    row_to_dict,
+    rows_to_list,
+    verify_password,
+)
+from go2rtc import GO2RTC_URL, go2rtc_ws_url, stream_name_for, sync_all_streams
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("cctv.app")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    # Sync streams to go2rtc in background with retries on startup
+    asyncio.create_task(sync_all_streams(retries=15))
+    yield
+
+
+app = FastAPI(title="CCTV Web Viewer", lifespan=lifespan)
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+# ---------- Pydantic Schemas ----------
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=4)
+
+
+class RecorderIn(BaseModel):
+    name: str = Field(min_length=1)
+    host: str = Field(min_length=1)
+    rtsp_port: int = Field(default=554, ge=1, le=65535)
+    username: str = "admin"
+    password: str = ""
+    clear_password: bool = False
+    vendor_preset: str = "xm"
+    custom_main_tpl: str = ""
+    custom_sub_tpl: str = ""
+
+
+class GenerateChannelsRequest(BaseModel):
+    count: int = Field(ge=1, le=64)
+    start_channel: int = Field(default=1, ge=1, le=64)
+    replace_existing: bool = False
+
+
+class CameraIn(BaseModel):
+    recorder_id: Optional[int] = None
+    name: str = Field(min_length=1)
+    channel: int = Field(default=1, ge=1, le=128)
+    rtsp_url: str = Field(min_length=1)
+    rtsp_sub_url: str = ""
+    enabled: bool = True
+    sort_order: int = 0
+
+
+class RoleIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=256)
+    allow_hd: bool = True
+    rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
+    allow_reorder: bool = True
+    allow_fullscreen: bool = True
+    camera_ids: List[int] = []
+
+
+class UserCreate(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    first_name: str = Field(default="", max_length=64)
+    last_name: str = Field(default="", max_length=64)
+    password: str = Field(min_length=4, max_length=128)
+    role: str = Field(default="user", pattern="^(admin|user)$")
+    custom_role_id: Optional[int] = None
+    is_active: bool = True
+    allow_hd: bool = True
+    rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
+    camera_ids: List[int] = []
+
+
+class UserUpdate(BaseModel):
+    first_name: Optional[str] = Field(default=None, max_length=64)
+    last_name: Optional[str] = Field(default=None, max_length=64)
+    password: Optional[str] = Field(default=None, min_length=4, max_length=128)
+    role: Optional[str] = Field(default=None, pattern="^(admin|user)$")
+    custom_role_id: Optional[int] = None
+    clear_custom_role: bool = False
+    is_active: Optional[bool] = None
+    allow_hd: Optional[bool] = None
+    rename_mode: Optional[str] = Field(default=None, pattern="^(none|personal|global)$")
+    camera_ids: Optional[List[int]] = None
+
+
+# ---------- Pages ----------
+
+@app.get("/", include_in_schema=False)
+def index_page():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+# ---------- Auth Endpoints ----------
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest, response: Response):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash, role, is_active, allow_hd, rename_mode FROM users WHERE username = ?",
+            (body.username.strip(),),
+        ).fetchone()
+    if not row or not verify_password(body.password, row["password_hash"]):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
+    if not row["is_active"]:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Пользователь отключён")
+
+    token = create_session_token(row["id"])
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    resolved = load_user_by_token(token)
+    return resolved or {
+        "id": row["id"],
+        "username": row["username"],
+        "role": row["role"],
+        "allow_hd": row["allow_hd"],
+        "rename_mode": row["rename_mode"],
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user=Depends(get_current_user)):
+    return user
+
+
+@app.post("/api/auth/change-password")
+def change_password(body: ChangePasswordRequest, user=Depends(get_current_user)):
+    with get_db() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if not row or not verify_password(body.current_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="Текущий пароль указан неверно")
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(body.new_password), user["id"]),
+        )
+    return {"ok": True}
+
+
+# ---------- Viewer Endpoints (Any authenticated user) ----------
+
+@app.get("/api/cameras")
+def list_my_cameras(user=Depends(get_current_user)):
+    with get_db() as conn:
+        if user["role"] == "admin":
+            rows = conn.execute(
+                """
+                SELECT c.id, c.recorder_id,
+                       COALESCE(NULLIF(a.alias, ''), c.name) AS name,
+                       c.name AS global_name,
+                       c.channel, c.enabled, c.sort_order,
+                       CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
+                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+                FROM cameras c
+                LEFT JOIN recorders r ON r.id = c.recorder_id
+                LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
+                WHERE c.enabled = 1
+                ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
+                """,
+                (user["id"],),
+            ).fetchall()
+        else:
+            custom_role_id = user.get("custom_role_id")
+            rows = conn.execute(
+                """
+                SELECT DISTINCT c.id, c.recorder_id,
+                       COALESCE(NULLIF(a.alias, ''), c.name) AS name,
+                       c.name AS global_name,
+                       c.channel, c.enabled, c.sort_order,
+                       CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
+                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+                FROM cameras c
+                LEFT JOIN recorders r ON r.id = c.recorder_id
+                LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
+                WHERE c.enabled = 1 AND (
+                    EXISTS (SELECT 1 FROM user_camera_permissions p WHERE p.user_id = ? AND p.camera_id = c.id)
+                    OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM role_camera_permissions rp WHERE rp.role_id = ? AND rp.camera_id = c.id))
+                )
+                ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
+                """,
+                (user["id"], user["id"], custom_role_id, custom_role_id),
+            ).fetchall()
+    return rows_to_list(rows)
+
+
+class UserCameraRename(BaseModel):
+    name: str = Field(max_length=128)
+
+
+@app.patch("/api/cameras/{camera_id}/rename")
+def user_rename_camera(camera_id: int, body: UserCameraRename, user=Depends(get_current_user)):
+    if not user_can_view_camera(user, camera_id):
+        raise HTTPException(status_code=403, detail="Нет доступа к камере")
+
+    mode = "global" if user["role"] == "admin" else (user.get("rename_mode") or "none")
+    if mode == "none":
+        raise HTTPException(status_code=403, detail="У вас нет прав на переименование камер")
+
+    new_name = body.name.strip()
+    with get_db() as conn:
+        cam = conn.execute("SELECT id, name FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+        if not cam:
+            raise HTTPException(status_code=404, detail="Камера не найдена")
+
+        if mode == "global":
+            if not new_name:
+                raise HTTPException(status_code=400, detail="Название не может быть пустым")
+            conn.execute("UPDATE cameras SET name = ? WHERE id = ?", (new_name, camera_id))
+            return {"ok": True, "mode": "global", "name": new_name}
+        else:
+            # personal alias only
+            if not new_name or new_name == cam["name"]:
+                conn.execute(
+                    "DELETE FROM user_camera_aliases WHERE user_id = ? AND camera_id = ?",
+                    (user["id"], camera_id),
+                )
+                return {"ok": True, "mode": "personal", "name": cam["name"]}
+            conn.execute(
+                """
+                INSERT INTO user_camera_aliases (user_id, camera_id, alias)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id, camera_id) DO UPDATE SET alias = excluded.alias
+                """,
+                (user["id"], camera_id, new_name),
+            )
+            return {"ok": True, "mode": "personal", "name": new_name}
+
+
+# ---------- Authenticated Stream Proxy (WebSocket + Snapshot) ----------
+
+@app.websocket("/api/ws/{camera_id}")
+async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Query(default="sub")):
+    token = websocket.cookies.get(SESSION_COOKIE_NAME)
+    user = load_user_by_token(token)
+    if not user or not user_can_view_camera(user, camera_id):
+        await websocket.close(code=4403, reason="Forbidden")
+        return
+
+    with get_db() as conn:
+        cam = conn.execute(
+            "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE id = ? AND enabled = 1",
+            (camera_id,),
+        ).fetchone()
+    if not cam:
+        await websocket.close(code=4404, reason="Camera not found")
+        return
+
+    # Enforce allow_hd permission on server side
+    can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
+    effective_quality = quality if can_hd else "sub"
+    use_quality = "sub" if (effective_quality == "sub" and cam["rtsp_sub_url"]) else "main"
+    sname = stream_name_for(camera_id, use_quality)
+    upstream_url = go2rtc_ws_url(sname)
+
+    await websocket.accept()
+
+    try:
+        async with websockets.connect(upstream_url, max_size=16 * 1024 * 1024) as upstream:
+            async def client_to_upstream():
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg["type"] == "websocket.disconnect":
+                            break
+                        if msg.get("text") is not None:
+                            await upstream.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream.send(msg["bytes"])
+                except WebSocketDisconnect:
+                    pass
+
+            async def upstream_to_client():
+                try:
+                    async for msg in upstream:
+                        if isinstance(msg, bytes):
+                            await websocket.send_bytes(msg)
+                        else:
+                            await websocket.send_text(msg)
+                except Exception:
+                    pass
+
+            t1 = asyncio.create_task(client_to_upstream())
+            t2 = asyncio.create_task(upstream_to_client())
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+    except Exception as exc:
+        logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/snapshot/{camera_id}")
+async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), user=Depends(get_current_user)):
+    if not user_can_view_camera(user, camera_id):
+        raise HTTPException(status_code=403, detail="Нет доступа к камере")
+    with get_db() as conn:
+        cam = conn.execute("SELECT rtsp_sub_url FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+    can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
+    effective_quality = quality if can_hd else "sub"
+    use_quality = "sub" if (effective_quality == "sub" and cam and cam["rtsp_sub_url"]) else "main"
+    sname = stream_name_for(camera_id, use_quality)
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname})
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
+            return Response(content=r.content, media_type="image/jpeg")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=502, detail="go2rtc недоступен")
+
+
+# ---------- Admin: Presets ----------
+
+@app.get("/api/admin/presets")
+def get_presets(_=Depends(require_admin)):
+    return VENDOR_PRESETS
+
+
+def _sanitize_recorder(rec: dict) -> dict:
+    out = dict(rec)
+    out["has_password"] = bool(decrypt_secret(out.get("password")))
+    out["password"] = ""
+    return out
+
+
+def _sanitize_camera(cam: dict) -> dict:
+    out = dict(cam)
+    out["rtsp_url"] = mask_rtsp_url(decrypt_secret(out.get("rtsp_url")))
+    out["rtsp_sub_url"] = mask_rtsp_url(decrypt_secret(out.get("rtsp_sub_url")))
+    return out
+
+
+# ---------- Admin: Recorders ----------
+
+@app.get("/api/admin/recorders")
+def list_recorders(_=Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.*, COUNT(c.id) AS camera_count
+            FROM recorders r
+            LEFT JOIN cameras c ON c.recorder_id = r.id
+            GROUP BY r.id
+            ORDER BY r.id
+            """
+        ).fetchall()
+    return [_sanitize_recorder(dict(r)) for r in rows]
+
+
+@app.post("/api/admin/recorders")
+def create_recorder(body: RecorderIn, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO recorders (name, host, rtsp_port, username, password, vendor_preset, custom_main_tpl, custom_sub_tpl)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.name.strip(),
+                body.host.strip(),
+                body.rtsp_port,
+                body.username,
+                encrypt_secret(body.password),
+                body.vendor_preset,
+                body.custom_main_tpl,
+                body.custom_sub_tpl,
+            ),
+        )
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _sanitize_recorder(dict(rec))
+
+
+@app.put("/api/admin/recorders/{recorder_id}")
+async def update_recorder(
+    recorder_id: int,
+    body: RecorderIn,
+    rebuild_urls: bool = Query(default=True),
+    _=Depends(require_admin),
+):
+    with get_db() as conn:
+        existing = conn.execute("SELECT id, password FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Регистратор не найден")
+
+        # Keep existing encrypted password unless explicitly changed or cleared
+        if body.clear_password:
+            plain_pass = ""
+        elif body.password:
+            plain_pass = body.password
+        else:
+            plain_pass = decrypt_secret(existing["password"])
+        enc_pass = encrypt_secret(plain_pass)
+
+        conn.execute(
+            """
+            UPDATE recorders
+            SET name = ?, host = ?, rtsp_port = ?, username = ?, password = ?,
+                vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?
+            WHERE id = ?
+            """,
+            (
+                body.name.strip(),
+                body.host.strip(),
+                body.rtsp_port,
+                body.username,
+                enc_pass,
+                body.vendor_preset,
+                body.custom_main_tpl,
+                body.custom_sub_tpl,
+                recorder_id,
+            ),
+        )
+
+        if rebuild_urls:
+            cams = conn.execute(
+                "SELECT id, channel FROM cameras WHERE recorder_id = ?", (recorder_id,)
+            ).fetchall()
+            for cam in cams:
+                main_u = build_rtsp_url(
+                    body.vendor_preset,
+                    body.host,
+                    body.rtsp_port,
+                    body.username,
+                    plain_pass,
+                    cam["channel"],
+                    "main",
+                    body.custom_main_tpl,
+                    body.custom_sub_tpl,
+                )
+                sub_u = build_rtsp_url(
+                    body.vendor_preset,
+                    body.host,
+                    body.rtsp_port,
+                    body.username,
+                    plain_pass,
+                    cam["channel"],
+                    "sub",
+                    body.custom_main_tpl,
+                    body.custom_sub_tpl,
+                )
+                conn.execute(
+                    "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
+                    (encrypt_secret(main_u), encrypt_secret(sub_u), cam["id"]),
+                )
+
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+
+    await sync_all_streams()
+    return _sanitize_recorder(dict(rec))
+
+
+@app.delete("/api/admin/recorders/{recorder_id}")
+async def delete_recorder(recorder_id: int, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM recorders WHERE id = ?", (recorder_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Регистратор не найден")
+    await sync_all_streams()
+    return {"ok": True}
+
+
+@app.post("/api/admin/recorders/{recorder_id}/generate-channels")
+async def generate_channels(recorder_id: int, body: GenerateChannelsRequest, _=Depends(require_admin)):
+    with get_db() as conn:
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Регистратор не найден")
+
+        target_channels = set(range(body.start_channel, body.start_channel + body.count))
+        existing_map = {
+            r["channel"]: r["id"]
+            for r in conn.execute(
+                "SELECT id, channel FROM cameras WHERE recorder_id = ?", (recorder_id,)
+            ).fetchall()
+        }
+
+        if body.replace_existing:
+            # Remove only channels outside the new range, preserving names/IDs/permissions of kept channels
+            for ch, cid in list(existing_map.items()):
+                if ch not in target_channels:
+                    conn.execute("DELETE FROM cameras WHERE id = ?", (cid,))
+                    del existing_map[ch]
+
+        rec_pass = decrypt_secret(rec["password"])
+        created = 0
+        updated = 0
+        for ch in range(body.start_channel, body.start_channel + body.count):
+            main_u = build_rtsp_url(
+                rec["vendor_preset"],
+                rec["host"],
+                rec["rtsp_port"],
+                rec["username"],
+                rec_pass,
+                ch,
+                "main",
+                rec["custom_main_tpl"],
+                rec["custom_sub_tpl"],
+            )
+            sub_u = build_rtsp_url(
+                rec["vendor_preset"],
+                rec["host"],
+                rec["rtsp_port"],
+                rec["username"],
+                rec_pass,
+                ch,
+                "sub",
+                rec["custom_main_tpl"],
+                rec["custom_sub_tpl"],
+            )
+            if ch in existing_map:
+                # Never overwrite custom camera names — only refresh RTSP URLs
+                if body.replace_existing:
+                    conn.execute(
+                        "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
+                        (encrypt_secret(main_u), encrypt_secret(sub_u), existing_map[ch]),
+                    )
+                    updated += 1
+                continue
+            conn.execute(
+                """
+                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (recorder_id, f"Канал {ch}", ch, encrypt_secret(main_u), encrypt_secret(sub_u), ch),
+            )
+            created += 1
+
+    await sync_all_streams()
+    return {"ok": True, "created": created, "updated": updated}
+
+
+def _probe_rtsp_describe(rtsp_url: str, username: str, password: str, timeout: float = 2.5):
+    """Return (status_code, content_base) or (0, '') on network error."""
+    raw = rtsp_url
+    if raw.startswith("ffmpeg:"):
+        raw = raw[len("ffmpeg:"):]
+    if "#" in raw:
+        raw = raw.split("#", 1)[0]
+    parsed = urlparse(raw)
+    host = parsed.hostname
+    port = parsed.port or 554
+    if not host:
+        return 0, ""
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+    clean_url = f"rtsp://{host}:{port}{path}"
+
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.settimeout(timeout)
+        try:
+            req1 = f"DESCRIBE {clean_url} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: CCTVWeb\r\nAccept: application/sdp\r\n\r\n"
+            s.sendall(req1.encode())
+            data = s.recv(4096).decode(errors="replace")
+            first = data.splitlines()[0] if data else ""
+            m = re.search(r"RTSP/\d\.\d\s+(\d{3})", first)
+            code = int(m.group(1)) if m else 0
+            resp_data = data
+
+            if code == 401:
+                auth_header = ""
+                if "Digest" in data:
+                    realm_m = re.search(r'realm="([^"]+)"', data)
+                    nonce_m = re.search(r'nonce="([^"]+)"', data)
+                    if realm_m and nonce_m:
+                        realm, nonce = realm_m.group(1), nonce_m.group(1)
+                        ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+                        ha2 = hashlib.md5(f"DESCRIBE:{clean_url}".encode()).hexdigest()
+                        resp_h = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+                        auth_header = (
+                            f'Digest username="{username}", realm="{realm}", '
+                            f'nonce="{nonce}", uri="{clean_url}", response="{resp_h}"'
+                        )
+                elif "Basic" in data:
+                    b64 = base64.b64encode(f"{username}:{password}".encode()).decode()
+                    auth_header = f"Basic {b64}"
+
+                if auth_header:
+                    req2 = (
+                        f"DESCRIBE {clean_url} RTSP/1.0\r\nCSeq: 2\r\nUser-Agent: CCTVWeb\r\n"
+                        f"Accept: application/sdp\r\nAuthorization: {auth_header}\r\n\r\n"
+                    )
+                    s.sendall(req2.encode())
+                    data2 = s.recv(4096).decode(errors="replace")
+                    first2 = data2.splitlines()[0] if data2 else ""
+                    m2 = re.search(r"RTSP/\d\.\d\s+(\d{3})", first2)
+                    code = int(m2.group(1)) if m2 else code
+                    resp_data = data2
+
+            cb_m = re.search(r"(?i)^Content-Base:\s*(.+)$", resp_data, re.MULTILINE)
+            content_base = cb_m.group(1).strip() if cb_m else ""
+            return code, content_base
+        finally:
+            s.close()
+    except Exception:
+        return 0, ""
+
+
+@app.post("/api/admin/recorders/{recorder_id}/auto-detect")
+async def auto_detect_channels(recorder_id: int, max_channels: int = Query(default=32, ge=1, le=64), _=Depends(require_admin)):
+    with get_db() as conn:
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Регистратор не найден")
+        rec_dict = dict(rec)
+
+    rec_pass = decrypt_secret(rec_dict["password"])
+    detected: List[int] = []
+    seen_bases = set()
+    auth_failed = False
+    consecutive_misses = 0
+
+    for ch in range(1, max_channels + 1):
+        url = build_rtsp_url(
+            rec_dict["vendor_preset"],
+            rec_dict["host"],
+            rec_dict["rtsp_port"],
+            rec_dict["username"],
+            rec_pass,
+            ch,
+            "main",
+            rec_dict["custom_main_tpl"],
+            rec_dict["custom_sub_tpl"],
+        )
+        code, cbase = await asyncio.to_thread(_probe_rtsp_describe, url, rec_dict["username"], rec_pass)
+        if code == 200:
+            # Guard against NVRs that ignore channel number and return the same Content-Base for every path
+            # (AltCam legitimately returns Content-Base /0 for stream 0 on each channel, and 551 for empty channels)
+            if rec_dict["vendor_preset"] != "altcam":
+                if cbase and cbase in seen_bases:
+                    break
+                if cbase:
+                    seen_bases.add(cbase)
+            detected.append(ch)
+            consecutive_misses = 0
+        elif code == 401 and ch == 1:
+            auth_failed = True
+            break
+        elif code == 0 and ch == 1:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Не удалось подключиться к {rec_dict['host']}:{rec_dict['rtsp_port']} — проверьте IP и доступность порта",
+            )
+        else:
+            consecutive_misses += 1
+            if ch >= 4 and consecutive_misses >= 4:
+                break
+
+    if auth_failed:
+        raise HTTPException(
+            status_code=400,
+            detail="Регистратор отклонил логин/пароль (401 Unauthorized). Проверьте учётные данные регистратора.",
+        )
+
+    if not detected:
+        raise HTTPException(
+            status_code=404,
+            detail="Активные каналы не найдены. Попробуйте выбрать другой шаблон RTSP в настройках регистратора.",
+        )
+
+    # For DevLine, optionally pull real camera names for newly discovered channels only
+    devline_names: Dict[int, str] = {}
+    if rec_dict["vendor_preset"] == "devline":
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                r = await client.get(
+                    f"http://{rec_dict['host']}:9786/cameras",
+                    auth=(rec_dict["username"], rec_pass),
+                    headers={"Accept": "application/json"},
+                )
+                if r.status_code == 200:
+                    for item in r.json():
+                        if isinstance(item, dict) and item.get("uri") and item.get("name"):
+                            m = re.search(r"/cameras/(\d+)$", str(item["uri"]))
+                            if m:
+                                devline_names[int(m.group(1)) + 1] = str(item["name"])
+        except Exception:
+            pass
+
+    created = 0
+    with get_db() as conn:
+        existing_map = {
+            r["channel"]: r["id"]
+            for r in conn.execute("SELECT id, channel FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
+        }
+        for ch in detected:
+            main_u = build_rtsp_url(
+                rec_dict["vendor_preset"],
+                rec_dict["host"],
+                rec_dict["rtsp_port"],
+                rec_dict["username"],
+                rec_pass,
+                ch,
+                "main",
+                rec_dict["custom_main_tpl"],
+                rec_dict["custom_sub_tpl"],
+            )
+            sub_u = build_rtsp_url(
+                rec_dict["vendor_preset"],
+                rec_dict["host"],
+                rec_dict["rtsp_port"],
+                rec_dict["username"],
+                rec_pass,
+                ch,
+                "sub",
+                rec_dict["custom_main_tpl"],
+                rec_dict["custom_sub_tpl"],
+            )
+            if ch in existing_map:
+                # Preserve existing camera name, permissions, and aliases — only refresh RTSP URLs
+                conn.execute(
+                    "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
+                    (encrypt_secret(main_u), encrypt_secret(sub_u), existing_map[ch]),
+                )
+                continue
+            cname = devline_names.get(ch, f"Канал {ch}")
+            conn.execute(
+                """
+                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (recorder_id, cname, ch, encrypt_secret(main_u), encrypt_secret(sub_u), ch),
+            )
+            created += 1
+
+    await sync_all_streams()
+    return {"ok": True, "detected_channels": detected, "created": created}
+
+
+# ---------- Admin: Cameras ----------
+
+@app.get("/api/admin/cameras")
+def admin_list_cameras(_=Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.*, COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+            FROM cameras c
+            LEFT JOIN recorders r ON r.id = c.recorder_id
+            ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
+            """
+        ).fetchall()
+    return [_sanitize_camera(dict(r)) for r in rows]
+
+
+@app.post("/api/admin/cameras")
+async def admin_create_camera(body: CameraIn, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.recorder_id,
+                body.name.strip(),
+                body.channel,
+                encrypt_secret(body.rtsp_url.strip()),
+                encrypt_secret(body.rtsp_sub_url.strip()),
+                1 if body.enabled else 0,
+                body.sort_order,
+            ),
+        )
+        cam = conn.execute("SELECT * FROM cameras WHERE id = ?", (cur.lastrowid,)).fetchone()
+    await sync_all_streams()
+    return _sanitize_camera(dict(cam))
+
+
+@app.put("/api/admin/cameras/{camera_id}")
+async def admin_update_camera(camera_id: int, body: CameraIn, _=Depends(require_admin)):
+    with get_db() as conn:
+        existing = conn.execute("SELECT rtsp_url, rtsp_sub_url FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Камера не найдена")
+
+        # If admin left masked '***' URL unchanged, keep the original encrypted URL
+        new_main = existing["rtsp_url"] if "***" in body.rtsp_url else encrypt_secret(body.rtsp_url.strip())
+        new_sub = existing["rtsp_sub_url"] if "***" in body.rtsp_sub_url else encrypt_secret(body.rtsp_sub_url.strip())
+
+        conn.execute(
+            """
+            UPDATE cameras
+            SET recorder_id = ?, name = ?, channel = ?, rtsp_url = ?, rtsp_sub_url = ?, enabled = ?, sort_order = ?
+            WHERE id = ?
+            """,
+            (
+                body.recorder_id,
+                body.name.strip(),
+                body.channel,
+                new_main,
+                new_sub,
+                1 if body.enabled else 0,
+                body.sort_order,
+                camera_id,
+            ),
+        )
+        cam = conn.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+    await sync_all_streams()
+    return _sanitize_camera(dict(cam))
+
+
+class CameraRename(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+
+
+@app.patch("/api/admin/cameras/{camera_id}/rename")
+def admin_rename_camera(camera_id: int, body: CameraRename, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute("UPDATE cameras SET name = ? WHERE id = ?", (body.name.strip(), camera_id))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Камера не найдена")
+    return {"ok": True, "id": camera_id, "name": body.name.strip()}
+
+
+@app.delete("/api/admin/cameras/{camera_id}")
+async def admin_delete_camera(camera_id: int, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Камера не найдена")
+    await sync_all_streams()
+    return {"ok": True}
+
+
+@app.post("/api/admin/sync")
+async def admin_sync_streams(_=Depends(require_admin)):
+    await sync_all_streams()
+    return {"ok": True}
+
+
+# ---------- Admin: Roles (Presets) ----------
+
+@app.get("/api/admin/roles")
+def admin_list_roles(_=Depends(require_admin)):
+    with get_db() as conn:
+        roles = rows_to_list(
+            conn.execute(
+                """
+                SELECT r.*, COUNT(DISTINCT u.id) AS user_count
+                FROM roles r
+                LEFT JOIN users u ON u.custom_role_id = r.id
+                GROUP BY r.id
+                ORDER BY r.id
+                """
+            ).fetchall()
+        )
+        perms = conn.execute("SELECT role_id, camera_id FROM role_camera_permissions").fetchall()
+    perm_map: Dict[int, List[int]] = {}
+    for p in perms:
+        perm_map.setdefault(p["role_id"], []).append(p["camera_id"])
+    for r in roles:
+        r["camera_ids"] = perm_map.get(r["id"], [])
+    return roles
+
+
+@app.post("/api/admin/roles")
+def admin_create_role(body: RoleIn, _=Depends(require_admin)):
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM roles WHERE name = ?", (body.name.strip(),)).fetchone()
+        if existing:
+            raise HTTPException(status_code=400, detail="Роль с таким названием уже существует")
+        cur = conn.execute(
+            """
+            INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.name.strip(),
+                body.description.strip(),
+                1 if body.allow_hd else 0,
+                body.rename_mode,
+                1 if body.allow_reorder else 0,
+                1 if body.allow_fullscreen else 0,
+            ),
+        )
+        rid = cur.lastrowid
+        for cid in set(body.camera_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
+                (rid, cid),
+            )
+    return {"id": rid, "name": body.name.strip()}
+
+
+@app.put("/api/admin/roles/{role_id}")
+def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM roles WHERE id = ?", (role_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Роль не найдена")
+        dup = conn.execute(
+            "SELECT id FROM roles WHERE name = ? AND id != ?", (body.name.strip(), role_id)
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=400, detail="Роль с таким названием уже существует")
+        conn.execute(
+            """
+            UPDATE roles
+            SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?
+            WHERE id = ?
+            """,
+            (
+                body.name.strip(),
+                body.description.strip(),
+                1 if body.allow_hd else 0,
+                body.rename_mode,
+                1 if body.allow_reorder else 0,
+                1 if body.allow_fullscreen else 0,
+                role_id,
+            ),
+        )
+        conn.execute("DELETE FROM role_camera_permissions WHERE role_id = ?", (role_id,))
+        for cid in set(body.camera_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
+                (role_id, cid),
+            )
+    return {"ok": True}
+
+
+@app.delete("/api/admin/roles/{role_id}")
+def admin_delete_role(role_id: int, _=Depends(require_admin)):
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM roles WHERE id = ?", (role_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Роль не найдена")
+    return {"ok": True}
+
+
+# ---------- Admin: Users & Permissions ----------
+
+@app.get("/api/admin/users")
+def admin_list_users(_=Depends(require_admin)):
+    with get_db() as conn:
+        users = rows_to_list(
+            conn.execute(
+                """
+                SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
+                       u.is_active, u.allow_hd, u.rename_mode, u.created_at
+                FROM users u
+                LEFT JOIN roles r ON r.id = u.custom_role_id
+                ORDER BY u.id
+                """
+            ).fetchall()
+        )
+        perms = conn.execute("SELECT user_id, camera_id FROM user_camera_permissions").fetchall()
+    perm_map = {}
+    for p in perms:
+        perm_map.setdefault(p["user_id"], []).append(p["camera_id"])
+    for u in users:
+        u["camera_ids"] = perm_map.get(u["id"], [])
+    return users
+
+
+@app.post("/api/admin/users")
+def admin_create_user(body: UserCreate, _=Depends(require_admin)):
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM users WHERE username = ?", (body.username.strip(),)
+        ).fetchone()
+        if existing:
+            raise HTTPException(status_code=400, detail="Пользователь с таким логином уже существует")
+        eff_rename = "global" if body.role == "admin" else body.rename_mode
+        custom_rid = None if body.role == "admin" else body.custom_role_id
+        cur = conn.execute(
+            """
+            INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                body.username.strip(),
+                body.first_name.strip(),
+                body.last_name.strip(),
+                hash_password(body.password),
+                body.role,
+                custom_rid,
+                1 if body.is_active else 0,
+                1 if (body.role == "admin" or body.allow_hd) else 0,
+                eff_rename,
+            ),
+        )
+        uid = cur.lastrowid
+        for cid in set(body.camera_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
+                (uid, cid),
+            )
+    return {"id": uid, "username": body.username.strip(), "role": body.role}
+
+
+@app.put("/api/admin/users/{user_id}")
+def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(require_admin)):
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        # Prevent admin from locking themselves out
+        if user_id == current_admin["id"]:
+            if body.is_active is False:
+                raise HTTPException(status_code=400, detail="Нельзя отключить самого себя")
+            if body.role is not None and body.role != "admin":
+                raise HTTPException(status_code=400, detail="Нельзя снять права admin с самого себя")
+
+        if body.first_name is not None:
+            conn.execute("UPDATE users SET first_name = ? WHERE id = ?", (body.first_name.strip(), user_id))
+        if body.last_name is not None:
+            conn.execute("UPDATE users SET last_name = ? WHERE id = ?", (body.last_name.strip(), user_id))
+        if body.password:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(body.password), user_id),
+            )
+        if body.role is not None:
+            conn.execute("UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
+            if body.role == "admin":
+                conn.execute("UPDATE users SET custom_role_id = NULL WHERE id = ?", (user_id,))
+        if body.clear_custom_role:
+            conn.execute("UPDATE users SET custom_role_id = NULL WHERE id = ?", (user_id,))
+        elif body.custom_role_id is not None:
+            conn.execute("UPDATE users SET custom_role_id = ? WHERE id = ?", (body.custom_role_id, user_id))
+        if body.is_active is not None:
+            conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
+        if body.allow_hd is not None:
+            conn.execute("UPDATE users SET allow_hd = ? WHERE id = ?", (1 if body.allow_hd else 0, user_id))
+        if body.rename_mode is not None:
+            conn.execute("UPDATE users SET rename_mode = ? WHERE id = ?", (body.rename_mode, user_id))
+        if body.camera_ids is not None:
+            conn.execute("DELETE FROM user_camera_permissions WHERE user_id = ?", (user_id,))
+            for cid in set(body.camera_ids):
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
+                    (user_id, cid),
+                )
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, current_admin=Depends(require_admin)):
+    if user_id == current_admin["id"]:
+        raise HTTPException(status_code=400, detail="Нельзя удалить самого себя")
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+    return {"ok": True}
+
+
+# ---------- Admin: Backup Export & Import ----------
+
+@app.get("/api/admin/export")
+def admin_export_settings(_=Depends(require_admin)):
+    with get_db() as conn:
+        # Keep passwords and RTSP URLs encrypted (enc::...) in backup file — zero plaintext secrets
+        recorders = rows_to_list(conn.execute("SELECT * FROM recorders ORDER BY id").fetchall())
+        cameras = rows_to_list(conn.execute("SELECT * FROM cameras ORDER BY id").fetchall())
+        roles = rows_to_list(conn.execute("SELECT * FROM roles ORDER BY id").fetchall())
+        role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id FROM role_camera_permissions").fetchall())
+        users = rows_to_list(conn.execute("SELECT * FROM users ORDER BY id").fetchall())
+        permissions = rows_to_list(conn.execute("SELECT user_id, camera_id FROM user_camera_permissions").fetchall())
+        aliases = rows_to_list(conn.execute("SELECT user_id, camera_id, alias FROM user_camera_aliases").fetchall())
+
+    payload = {
+        "version": 2,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "recorders": recorders,
+        "cameras": cameras,
+        "roles": roles,
+        "role_permissions": role_permissions,
+        "users": users,
+        "permissions": permissions,
+        "aliases": aliases,
+    }
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    return JSONResponse(
+        content=payload,
+        headers={"Content-Disposition": f'attachment; filename="cctv-backup-{date_str}.json"'},
+    )
+
+
+class BackupImportPayload(BaseModel):
+    version: int = 1
+    recorders: List[Dict[str, Any]] = []
+    cameras: List[Dict[str, Any]] = []
+    roles: List[Dict[str, Any]] = []
+    role_permissions: List[Dict[str, Any]] = []
+    users: List[Dict[str, Any]] = []
+    permissions: List[Dict[str, Any]] = []
+    aliases: List[Dict[str, Any]] = []
+
+
+@app.post("/api/admin/import")
+async def admin_import_settings(body: BackupImportPayload, _=Depends(require_admin)):
+    active_admins = [u for u in body.users if u.get("role") == "admin" and u.get("is_active", 1)]
+    if not active_admins:
+        raise HTTPException(
+            status_code=400,
+            detail="В файле настроек должен быть хотя бы один активный администратор",
+        )
+
+    with get_db() as conn:
+        conn.execute("DELETE FROM user_camera_aliases")
+        conn.execute("DELETE FROM user_camera_permissions")
+        conn.execute("DELETE FROM role_camera_permissions")
+        conn.execute("DELETE FROM users")
+        conn.execute("DELETE FROM roles")
+        conn.execute("DELETE FROM cameras")
+        conn.execute("DELETE FROM recorders")
+
+        rec_id_map: Dict[int, int] = {}
+        for r in body.recorders:
+            cur = conn.execute(
+                """
+                INSERT INTO recorders (name, host, rtsp_port, username, password, vendor_preset, custom_main_tpl, custom_sub_tpl)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r.get("name", "Регистратор"),
+                    r.get("host", ""),
+                    int(r.get("rtsp_port", 554)),
+                    r.get("username", "admin"),
+                    encrypt_secret(r.get("password", "")),
+                    r.get("vendor_preset", "xm"),
+                    r.get("custom_main_tpl", ""),
+                    r.get("custom_sub_tpl", ""),
+                ),
+            )
+            if r.get("id") is not None:
+                rec_id_map[int(r["id"])] = cur.lastrowid
+
+        cam_id_map: Dict[int, int] = {}
+        for c in body.cameras:
+            old_rec_id = c.get("recorder_id")
+            new_rec_id = rec_id_map.get(int(old_rec_id)) if old_rec_id is not None else None
+            cur = conn.execute(
+                """
+                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_rec_id,
+                    c.get("name", "Камера"),
+                    int(c.get("channel", 1)),
+                    encrypt_secret(c.get("rtsp_url", "")),
+                    encrypt_secret(c.get("rtsp_sub_url", "")),
+                    1 if c.get("enabled", 1) else 0,
+                    int(c.get("sort_order", 0)),
+                ),
+            )
+            if c.get("id") is not None:
+                cam_id_map[int(c["id"])] = cur.lastrowid
+
+        role_id_map: Dict[int, int] = {}
+        for rl in body.roles:
+            cur = conn.execute(
+                """
+                INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rl["name"],
+                    rl.get("description", ""),
+                    1 if rl.get("allow_hd", 1) else 0,
+                    rl.get("rename_mode", "none"),
+                    1 if rl.get("allow_reorder", 1) else 0,
+                    1 if rl.get("allow_fullscreen", 1) else 0,
+                ),
+            )
+            if rl.get("id") is not None:
+                role_id_map[int(rl["id"])] = cur.lastrowid
+
+        for rp in body.role_permissions:
+            nr = role_id_map.get(int(rp["role_id"])) if rp.get("role_id") is not None else None
+            nc = cam_id_map.get(int(rp["camera_id"])) if rp.get("camera_id") is not None else None
+            if nr and nc:
+                conn.execute(
+                    "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
+                    (nr, nc),
+                )
+
+        user_id_map: Dict[int, int] = {}
+        for u in body.users:
+            old_rid = u.get("custom_role_id")
+            new_rid = role_id_map.get(int(old_rid)) if old_rid is not None else None
+            cur = conn.execute(
+                """
+                INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    u["username"],
+                    u.get("first_name", ""),
+                    u.get("last_name", ""),
+                    u["password_hash"],
+                    u.get("role", "user"),
+                    new_rid,
+                    1 if u.get("is_active", 1) else 0,
+                    1 if u.get("allow_hd", 1) else 0,
+                    u.get("rename_mode", "none"),
+                ),
+            )
+            if u.get("id") is not None:
+                user_id_map[int(u["id"])] = cur.lastrowid
+
+        for p in body.permissions:
+            nu = user_id_map.get(int(p["user_id"])) if p.get("user_id") is not None else None
+            nc = cam_id_map.get(int(p["camera_id"])) if p.get("camera_id") is not None else None
+            if nu and nc:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
+                    (nu, nc),
+                )
+
+        for a in body.aliases:
+            nu = user_id_map.get(int(a["user_id"])) if a.get("user_id") is not None else None
+            nc = cam_id_map.get(int(a["camera_id"])) if a.get("camera_id") is not None else None
+            if nu and nc and a.get("alias"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO user_camera_aliases (user_id, camera_id, alias) VALUES (?, ?, ?)",
+                    (nu, nc, str(a["alias"])),
+                )
+
+    await sync_all_streams()
+    return {
+        "ok": True,
+        "recorders": len(rec_id_map),
+        "cameras": len(cam_id_map),
+        "roles": len(role_id_map),
+        "users": len(user_id_map),
+    }
