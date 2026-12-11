@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -218,6 +219,52 @@ def change_password(body: ChangePasswordRequest, user=Depends(get_current_user))
         conn.execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
             (hash_password(body.new_password), user["id"]),
+        )
+    return {"ok": True}
+
+
+class UserLayoutPayload(BaseModel):
+    grid_size: int = Field(default=2, ge=1, le=6)
+    slots: List[Optional[Dict[str, Any]]] = []
+    views: Dict[str, Any] = {}
+
+
+@app.get("/api/me/layout")
+def get_my_layout(user=Depends(get_current_user)):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT grid_size, slots_json, views_json FROM user_layouts WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()
+    if not row:
+        return {"exists": False, "grid_size": 2, "slots": [], "views": {}}
+    try:
+        slots = json.loads(row["slots_json"]) if row["slots_json"] else []
+    except Exception:
+        slots = []
+    try:
+        views = json.loads(row["views_json"]) if row["views_json"] else {}
+    except Exception:
+        views = {}
+    return {"exists": True, "grid_size": row["grid_size"], "slots": slots, "views": views}
+
+
+@app.put("/api/me/layout")
+def save_my_layout(body: UserLayoutPayload, user=Depends(get_current_user)):
+    slots_str = json.dumps(body.slots, ensure_ascii=False, separators=(",", ":"))
+    views_str = json.dumps(body.views, ensure_ascii=False, separators=(",", ":"))
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_layouts (user_id, grid_size, slots_json, views_json, updated_at)
+            VALUES (?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(user_id) DO UPDATE SET
+                grid_size = excluded.grid_size,
+                slots_json = excluded.slots_json,
+                views_json = excluded.views_json,
+                updated_at = datetime('now')
+            """,
+            (user["id"], body.grid_size, slots_str, views_str),
         )
     return {"ok": True}
 
@@ -1211,9 +1258,12 @@ def _build_export_response(passphrase: str = "") -> JSONResponse:
         users = rows_to_list(conn.execute("SELECT * FROM users ORDER BY id").fetchall())
         permissions = rows_to_list(conn.execute("SELECT user_id, camera_id FROM user_camera_permissions").fetchall())
         aliases = rows_to_list(conn.execute("SELECT user_id, camera_id, alias FROM user_camera_aliases").fetchall())
+        user_layouts = rows_to_list(
+            conn.execute("SELECT user_id, grid_size, slots_json, views_json FROM user_layouts").fetchall()
+        )
 
     payload = {
-        "version": 3,
+        "version": 4,
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "encrypted_with_passphrase": use_pass,
         "backup_key": backup_key,
@@ -1226,6 +1276,7 @@ def _build_export_response(passphrase: str = "") -> JSONResponse:
         "users": users,
         "permissions": permissions,
         "aliases": aliases,
+        "user_layouts": user_layouts,
     }
     date_str = datetime.now().strftime("%Y-%m-%d")
     suffix = "-protected" if use_pass else ""
@@ -1259,6 +1310,7 @@ class BackupImportPayload(BaseModel):
     users: List[Dict[str, Any]] = []
     permissions: List[Dict[str, Any]] = []
     aliases: List[Dict[str, Any]] = []
+    user_layouts: List[Dict[str, Any]] = []
 
 
 @app.post("/api/admin/import")
@@ -1289,6 +1341,7 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
             bf = None
 
     with get_db() as conn:
+        conn.execute("DELETE FROM user_layouts")
         conn.execute("DELETE FROM user_camera_aliases")
         conn.execute("DELETE FROM user_camera_permissions")
         conn.execute("DELETE FROM role_camera_permissions")
@@ -1414,6 +1467,55 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
                     "INSERT OR REPLACE INTO user_camera_aliases (user_id, camera_id, alias) VALUES (?, ?, ?)",
                     (nu, nc, str(a["alias"])),
                 )
+
+        def _remap_slots(slots_list):
+            if not isinstance(slots_list, list):
+                return []
+            out = []
+            for s in slots_list:
+                if isinstance(s, dict) and s.get("cameraId") is not None:
+                    new_cid = cam_id_map.get(int(s["cameraId"]))
+                    if new_cid:
+                        out.append({"cameraId": new_cid, "quality": s.get("quality", "sub")})
+                    else:
+                        out.append(None)
+                else:
+                    out.append(None)
+            return out
+
+        for ul in body.user_layouts:
+            nu = user_id_map.get(int(ul["user_id"])) if ul.get("user_id") is not None else None
+            if not nu:
+                continue
+            try:
+                raw_slots = json.loads(ul.get("slots_json") or "[]")
+            except Exception:
+                raw_slots = []
+            try:
+                raw_views = json.loads(ul.get("views_json") or "{}")
+            except Exception:
+                raw_views = {}
+            remapped_views = {}
+            if isinstance(raw_views, dict):
+                for vname, vobj in raw_views.items():
+                    if isinstance(vobj, dict):
+                        remapped_views[vname] = {
+                            "gridSize": int(vobj.get("gridSize", 2)),
+                            "page": int(vobj.get("page", 0)),
+                            "slots": _remap_slots(vobj.get("slots", [])),
+                        }
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO user_layouts (user_id, grid_size, slots_json, views_json, updated_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                """,
+                (
+                    nu,
+                    int(ul.get("grid_size", 2)),
+                    json.dumps(_remap_slots(raw_slots), ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(remapped_views, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
 
     await sync_all_streams()
     return {

@@ -236,6 +236,14 @@ def init_db():
                 alias TEXT NOT NULL,
                 PRIMARY KEY (user_id, camera_id)
             );
+
+            CREATE TABLE IF NOT EXISTS user_layouts (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                grid_size INTEGER NOT NULL DEFAULT 2,
+                slots_json TEXT NOT NULL DEFAULT '[]',
+                views_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
             """
         )
 

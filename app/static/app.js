@@ -15,6 +15,8 @@
     collapsedRecorders: new Set(),
     tourTimer: null,
     tourRunning: false,
+    savedViews: {},
+    layoutSaveTimer: null,
     presets: {},
     adminRecorders: [],
     adminCameras: [],
@@ -91,9 +93,29 @@
     if (e.target === $("#modal-backdrop")) closeModal();
   });
 
-  // ---------- Persistence for user's slot arrangement ----------
+  // ---------- Persistence for user's slot arrangement & views (Server SQLite + localStorage mirror) ----------
   function layoutStorageKey() {
     return `cctv_slots_${state.user ? state.user.username : "anon"}`;
+  }
+
+  function pushLayoutToServerNow() {
+    if (!state.user) return;
+    const compact = state.slots.map((s) => (s ? { cameraId: s.cameraId, quality: s.quality } : null));
+    fetch("/api/me/layout", {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        grid_size: state.gridSize,
+        slots: compact,
+        views: state.savedViews || {},
+      }),
+    }).catch(() => {});
+  }
+
+  function scheduleServerLayoutSave() {
+    clearTimeout(state.layoutSaveTimer);
+    state.layoutSaveTimer = setTimeout(pushLayoutToServerNow, 300);
   }
 
   function saveLayout() {
@@ -102,13 +124,28 @@
       localStorage.setItem(layoutStorageKey(), JSON.stringify(compact));
       localStorage.setItem("cctv_grid_size", String(state.gridSize));
     } catch {}
+    scheduleServerLayoutSave();
   }
 
-  function loadLayout() {
+  function loadLayout(serverLayout) {
     let saved = null;
-    try {
-      saved = JSON.parse(localStorage.getItem(layoutStorageKey()) || "null");
-    } catch {}
+    let shouldMigrateToServer = false;
+
+    if (serverLayout && serverLayout.exists) {
+      state.gridSize = Number(serverLayout.grid_size) || 2;
+      saved = Array.isArray(serverLayout.slots) ? serverLayout.slots : null;
+      state.savedViews = serverLayout.views && typeof serverLayout.views === "object" ? serverLayout.views : {};
+    } else {
+      // First load after upgrade: migrate existing localStorage grid & views to server automatically
+      try {
+        saved = JSON.parse(localStorage.getItem(layoutStorageKey()) || "null");
+        const localViews = JSON.parse(localStorage.getItem(viewsStorageKey()) || "{}");
+        state.savedViews = localViews && typeof localViews === "object" ? localViews : {};
+        shouldMigrateToServer = true;
+      } catch {
+        state.savedViews = {};
+      }
+    }
 
     const validIds = new Set(state.cameras.map((c) => c.id));
     if (Array.isArray(saved) && saved.some((s) => s && validIds.has(s.cameraId))) {
@@ -118,7 +155,6 @@
           : null
       );
     } else {
-      // Initial fill: place all allowed cameras in order (stopped by default until user clicks Play, or auto-start first page if <= 4)
       state.slots = state.cameras.map((c) => ({
         cameraId: c.id,
         playing: false,
@@ -126,6 +162,9 @@
       }));
     }
     ensureSlotCapacity();
+    if (shouldMigrateToServer) {
+      pushLayoutToServerNow();
+    }
   }
 
   function cellsPerPage() {
@@ -305,18 +344,15 @@
   }
 
   function getSavedViews() {
-    try {
-      const data = JSON.parse(localStorage.getItem(viewsStorageKey()) || "{}");
-      return data && typeof data === "object" ? data : {};
-    } catch {
-      return {};
-    }
+    return state.savedViews && typeof state.savedViews === "object" ? state.savedViews : {};
   }
 
   function setSavedViews(views) {
+    state.savedViews = views && typeof views === "object" ? views : {};
     try {
-      localStorage.setItem(viewsStorageKey(), JSON.stringify(views));
+      localStorage.setItem(viewsStorageKey(), JSON.stringify(state.savedViews));
     } catch {}
+    pushLayoutToServerNow();
   }
 
   function populateViewsSelect(selectedName = "") {
@@ -439,11 +475,15 @@
 
   async function loadLiveCameras() {
     try {
-      state.cameras = await api("/api/cameras");
+      const [cameras, serverLayout] = await Promise.all([
+        api("/api/cameras"),
+        api("/api/me/layout").catch(() => null),
+      ]);
+      state.cameras = cameras;
       state.cameraMap = new Map(state.cameras.map((c) => [c.id, c]));
       populateRecorderFilter();
+      loadLayout(serverLayout);
       populateViewsSelect();
-      loadLayout();
       renderAllLive();
     } catch (err) {
       showToast(err.message);
