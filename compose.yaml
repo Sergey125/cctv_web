@@ -16,6 +16,7 @@ services:
 
   web:
     image: ghcr.io/sergey125/cctv_web:latest
+    pull_policy: always
     container_name: cctv-web
     restart: unless-stopped
     depends_on:
