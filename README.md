@@ -49,6 +49,8 @@ services:
     image: containrrr/watchtower:latest
     container_name: cctv-watchtower
     restart: unless-stopped
+    environment:
+      - DOCKER_API_VERSION=1.44
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     command: --label-enable --cleanup --interval 300
