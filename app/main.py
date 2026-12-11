@@ -952,7 +952,43 @@ def admin_list_cameras(_=Depends(require_admin)):
             ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
             """
         ).fetchall()
-    return [_sanitize_camera(dict(r)) for r in rows]
+        alias_rows = conn.execute(
+            """
+            SELECT a.camera_id, a.user_id, a.alias, u.username, u.first_name, u.last_name
+            FROM user_camera_aliases a
+            INNER JOIN users u ON u.id = a.user_id
+            ORDER BY u.username
+            """
+        ).fetchall()
+
+    alias_map: Dict[int, List[Dict[str, Any]]] = {}
+    for a in alias_rows:
+        full_name = " ".join(p for p in (a["first_name"], a["last_name"]) if p).strip()
+        alias_map.setdefault(a["camera_id"], []).append(
+            {
+                "user_id": a["user_id"],
+                "username": a["username"],
+                "full_name": full_name,
+                "alias": a["alias"],
+            }
+        )
+
+    result = []
+    for r in rows:
+        item = _sanitize_camera(dict(r))
+        item["aliases"] = alias_map.get(item["id"], [])
+        result.append(item)
+    return result
+
+
+@app.delete("/api/admin/cameras/{camera_id}/aliases/{user_id}")
+def admin_delete_camera_alias(camera_id: int, user_id: int, _=Depends(require_admin)):
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM user_camera_aliases WHERE camera_id = ? AND user_id = ?",
+            (camera_id, user_id),
+        )
+    return {"ok": True}
 
 
 @app.post("/api/admin/cameras")

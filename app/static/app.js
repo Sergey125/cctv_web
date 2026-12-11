@@ -1829,16 +1829,33 @@
     const tbody = $("#cameras-tbody");
     tbody.innerHTML = "";
     if (state.adminCameras.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="muted">Камер пока нет.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">Камер пока нет.</td></tr>`;
       return;
     }
 
     for (const cam of state.adminCameras) {
+      const aliases = Array.isArray(cam.aliases) ? cam.aliases : [];
+      const aliasesHtml =
+        aliases.length === 0
+          ? '<span class="muted">—</span>'
+          : `<div style="display:flex;flex-wrap:wrap;gap:4px">` +
+            aliases
+              .map((a) => {
+                const who = a.full_name ? `${a.full_name} (${a.username})` : a.username;
+                return `<span class="badge gray" style="display:inline-flex;align-items:center;gap:5px" title="${esc(who)}">
+                  <span><b>${esc(a.full_name || a.username)}:</b> ${esc(a.alias)}</span>
+                  <button type="button" class="cam-ctrl-btn danger-mini btn-del-alias" data-uid="${a.user_id}" title="Сбросить личное название пользователя">&times;</button>
+                </span>`;
+              })
+              .join("") +
+            `</div>`;
+
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td>${cam.id}</td>
         <td>${esc(cam.recorder_name)}</td>
         <td><b>${esc(cam.name)}</b></td>
+        <td>${aliasesHtml}</td>
         <td>#${cam.channel}</td>
         <td>${cam.enabled ? '<span class="badge green">Вкл</span>' : '<span class="badge gray">Выкл</span>'}</td>
         <td>
@@ -1846,6 +1863,19 @@
           <button class="btn small danger btn-del">Удалить</button>
         </td>
       `;
+      tr.querySelectorAll(".btn-del-alias").forEach((btn) => {
+        btn.onclick = async () => {
+          const uid = Number(btn.dataset.uid);
+          if (!confirm("Сбросить личное название этой камеры для пользователя?")) return;
+          try {
+            await api(`/api/admin/cameras/${cam.id}/aliases/${uid}`, { method: "DELETE" });
+            showToast("Личное название сброшено");
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          }
+        };
+      });
       tr.querySelector(".btn-edit").onclick = () => openCameraModal(cam);
       tr.querySelector(".btn-del").onclick = async () => {
         if (!confirm(`Удалить камеру «${cam.name}»?`)) return;
