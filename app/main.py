@@ -20,11 +20,11 @@ from pydantic import BaseModel, Field
 
 from auth import (
     SESSION_COOKIE_NAME,
-    SESSION_TTL_SECONDS,
     create_session_token,
     get_current_user,
     load_user_by_token,
     require_admin,
+    resolve_user_ttl_seconds,
     user_can_view_camera,
 )
 from db import (
@@ -115,6 +115,7 @@ class RoleIn(BaseModel):
     rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
     allow_reorder: bool = True
     allow_fullscreen: bool = True
+    session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
 
 
@@ -128,6 +129,7 @@ class UserCreate(BaseModel):
     is_active: bool = True
     allow_hd: bool = True
     rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
+    session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
 
 
@@ -141,6 +143,7 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
     allow_hd: Optional[bool] = None
     rename_mode: Optional[str] = Field(default=None, pattern="^(none|personal|global)$")
+    session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
     camera_ids: Optional[List[int]] = None
 
 
@@ -175,13 +178,14 @@ def login(body: LoginRequest, response: Response):
     if not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Пользователь отключён")
 
-    token = create_session_token(row["id"])
+    ttl_sec = resolve_user_ttl_seconds(row["id"])
+    token = create_session_token(row["id"], ttl_seconds=ttl_sec)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
-        max_age=SESSION_TTL_SECONDS,
+        max_age=ttl_sec,
         path="/",
     )
     resolved = load_user_by_token(token)
@@ -949,8 +953,8 @@ def admin_create_role(body: RoleIn, _=Depends(require_admin)):
             raise HTTPException(status_code=400, detail="Роль с таким названием уже существует")
         cur = conn.execute(
             """
-            INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen, session_ttl_minutes)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.name.strip(),
@@ -959,6 +963,7 @@ def admin_create_role(body: RoleIn, _=Depends(require_admin)):
                 body.rename_mode,
                 1 if body.allow_reorder else 0,
                 1 if body.allow_fullscreen else 0,
+                body.session_ttl_minutes,
             ),
         )
         rid = cur.lastrowid
@@ -984,7 +989,7 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
         conn.execute(
             """
             UPDATE roles
-            SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?
+            SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?, session_ttl_minutes = ?
             WHERE id = ?
             """,
             (
@@ -994,6 +999,7 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
                 body.rename_mode,
                 1 if body.allow_reorder else 0,
                 1 if body.allow_fullscreen else 0,
+                body.session_ttl_minutes,
                 role_id,
             ),
         )
@@ -1024,7 +1030,7 @@ def admin_list_users(_=Depends(require_admin)):
             conn.execute(
                 """
                 SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
-                       u.is_active, u.allow_hd, u.rename_mode, u.created_at
+                       u.is_active, u.allow_hd, u.rename_mode, u.session_ttl_minutes, u.created_at
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.custom_role_id
                 ORDER BY u.id
@@ -1052,8 +1058,8 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
         custom_rid = None if body.role == "admin" else body.custom_role_id
         cur = conn.execute(
             """
-            INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode, session_ttl_minutes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.username.strip(),
@@ -1065,6 +1071,7 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
                 1 if body.is_active else 0,
                 1 if (body.role == "admin" or body.allow_hd) else 0,
                 eff_rename,
+                body.session_ttl_minutes,
             ),
         )
         uid = cur.lastrowid
@@ -1113,6 +1120,11 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
             conn.execute("UPDATE users SET allow_hd = ? WHERE id = ?", (1 if body.allow_hd else 0, user_id))
         if body.rename_mode is not None:
             conn.execute("UPDATE users SET rename_mode = ? WHERE id = ?", (body.rename_mode, user_id))
+        if body.session_ttl_minutes is not None:
+            conn.execute(
+                "UPDATE users SET session_ttl_minutes = ? WHERE id = ?",
+                (body.session_ttl_minutes, user_id),
+            )
         if body.camera_ids is not None:
             conn.execute("DELETE FROM user_camera_permissions WHERE user_id = ?", (user_id,))
             for cid in set(body.camera_ids):
@@ -1335,8 +1347,8 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
         for rl in body.roles:
             cur = conn.execute(
                 """
-                INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen, session_ttl_minutes)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rl["name"],
@@ -1345,6 +1357,7 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
                     rl.get("rename_mode", "none"),
                     1 if rl.get("allow_reorder", 1) else 0,
                     1 if rl.get("allow_fullscreen", 1) else 0,
+                    int(rl.get("session_ttl_minutes", 10080)),
                 ),
             )
             if rl.get("id") is not None:
@@ -1365,8 +1378,8 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
             new_rid = role_id_map.get(int(old_rid)) if old_rid is not None else None
             cur = conn.execute(
                 """
-                INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode, session_ttl_minutes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     u["username"],
@@ -1378,6 +1391,7 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
                     1 if u.get("is_active", 1) else 0,
                     1 if u.get("allow_hd", 1) else 0,
                     u.get("rename_mode", "none"),
+                    int(u.get("session_ttl_minutes", 10080)),
                 ),
             )
             if u.get("id") is not None:

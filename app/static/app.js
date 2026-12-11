@@ -1868,6 +1868,32 @@
     });
   }
 
+  const SESSION_TTL_OPTIONS = [
+    [15, "15 минут"],
+    [30, "30 минут"],
+    [60, "1 час"],
+    [240, "4 часа"],
+    [480, "8 часов"],
+    [720, "12 часов (смена)"],
+    [1440, "24 часа"],
+    [10080, "7 дней"],
+    [43200, "30 дней"],
+    [0, "Бессрочно (365 дней)"],
+  ];
+
+  function formatTtlLabel(mins) {
+    const val = mins === undefined || mins === null ? 10080 : Number(mins);
+    const found = SESSION_TTL_OPTIONS.find(([m]) => m === val);
+    return found ? found[1] : `${val} мин.`;
+  }
+
+  function buildTtlOptionsHtml(selectedMins) {
+    const val = selectedMins === undefined || selectedMins === null ? 10080 : Number(selectedMins);
+    return SESSION_TTL_OPTIONS.map(
+      ([m, lbl]) => `<option value="${m}" ${m === val ? "selected" : ""}>${lbl}</option>`
+    ).join("");
+  }
+
   // --- Roles (Presets) ---
   function renderAdminRoles() {
     const wrap = $("#roles-list");
@@ -1897,6 +1923,7 @@
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
           <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Перемещение: да" : "Перемещение: нет"}</span>
           <span class="badge ${r.allow_fullscreen ? "green" : "gray"}">${r.allow_fullscreen ? "Полный экран: да" : "Полный экран: нет"}</span>
+          <span class="badge gray">Сессия: ${formatTtlLabel(r.session_ttl_minutes)}</span>
         </div>
         <div class="rec-actions">
           <button class="btn small primary btn-edit">Изменить</button>
@@ -1946,13 +1973,18 @@
             Разрешить полноэкранный режим
           </label>
         </div>
-        <label style="margin-bottom:12px">Переименование камер
-          <select name="rename_mode">
-            <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
-            <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
-            <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
-          </select>
-        </label>
+        <div class="form-row">
+          <label style="margin-bottom:12px">Переименование камер
+            <select name="rename_mode">
+              <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
+              <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
+              <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
+            </select>
+          </label>
+          <label style="margin-bottom:12px">Время сессии
+            <select name="session_ttl_minutes">${buildTtlOptionsHtml(r ? r.session_ttl_minutes : 10080)}</select>
+          </label>
+        </div>
         <div style="font-size:13px;color:var(--muted);margin-bottom:6px">Камеры в этой роли:</div>
         ${permsHtml}
         <div class="modal-actions">
@@ -1975,6 +2007,7 @@
             allow_reorder: fd.get("allow_reorder") === "on",
             allow_fullscreen: fd.get("allow_fullscreen") === "on",
             rename_mode: fd.get("rename_mode") || "none",
+            session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
             camera_ids: camIds,
           };
           try {
@@ -2026,13 +2059,16 @@
           ? `<span class="badge green">${esc(roleObj.name)}</span>`
           : '<span class="badge gray">Индивидуальные</span>';
 
+      const effTtl = u.role !== "admin" && roleObj ? roleObj.session_ttl_minutes : u.session_ttl_minutes;
+      const ttlBadge = `<span class="badge gray">${formatTtlLabel(effTtl)}</span>`;
+
       const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td><b>${esc(u.username)}</b></td>
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
-        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${renBadge}</td>
+        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
           <button class="btn small btn-edit">Права / Изменить</button>
@@ -2092,9 +2128,14 @@
             <input type="text" name="last_name" value="${esc(u ? u.last_name || "" : "")}" placeholder="Иванов" />
           </label>
         </div>
-        <label>${u ? "Новый пароль (оставьте пустым, чтобы не менять)" : "Пароль (минимум 4 символа)"}
-          <input type="password" name="password" ${u ? "" : "required"} minlength="4" />
-        </label>
+        <div class="form-row">
+          <label>${u ? "Новый пароль (пусто — не менять)" : "Пароль (мин. 4 символа)"}
+            <input type="password" name="password" ${u ? "" : "required"} minlength="4" autocomplete="new-password" />
+          </label>
+          <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">Время сессии
+            <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
+          </label>
+        </div>
         <label class="perm-item" style="margin-bottom:10px">
           <input type="checkbox" name="is_active" ${!u || u.is_active ? "checked" : ""} />
           Учётная запись активна
@@ -2134,15 +2175,21 @@
         const customRoleSel = body.querySelector("#user-custom-role-sel");
         const indivFlags = body.querySelector("#user-individual-flags");
         const camsLabel = body.querySelector("#user-cams-label");
+        const ttlWrap = body.querySelector("#user-ttl-wrap");
 
-        roleSel.onchange = () => permsSec.classList.toggle("hidden", roleSel.value === "admin");
-        customRoleSel.onchange = () => {
+        const syncUserRoleVisibility = () => {
+          const isAdminRole = roleSel.value === "admin";
           const picked = Boolean(customRoleSel.value);
+          permsSec.classList.toggle("hidden", isAdminRole);
           indivFlags.classList.toggle("hidden", picked);
+          ttlWrap.classList.toggle("hidden", !isAdminRole && picked);
           camsLabel.textContent = picked
             ? "Дополнительные камеры (сверх выбранной роли):"
             : "Доступ к камерам:";
         };
+
+        roleSel.onchange = syncUserRoleVisibility;
+        customRoleSel.onchange = syncUserRoleVisibility;
 
         wireChecklistGroupButtons(body);
 
@@ -2163,6 +2210,7 @@
                 is_active: fd.get("is_active") === "on",
                 allow_hd: fd.get("allow_hd") === "on",
                 rename_mode: fd.get("rename_mode") || "none",
+                session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                 camera_ids: camIds,
               };
               if (pass) payload.password = pass;
@@ -2181,6 +2229,7 @@
                   is_active: fd.get("is_active") === "on",
                   allow_hd: fd.get("allow_hd") === "on",
                   rename_mode: fd.get("rename_mode") || "none",
+                  session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                   camera_ids: camIds,
                 }),
               });

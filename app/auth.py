@@ -15,14 +15,38 @@ SESSION_COOKIE_NAME = "cctv_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 
-def create_session_token(user_id: int) -> str:
+def create_session_token(user_id: int, ttl_seconds: Optional[int] = None) -> str:
+    ttl = SESSION_TTL_SECONDS if ttl_seconds is None else max(60, int(ttl_seconds))
     payload = {
         "uid": user_id,
-        "exp": int(time.time()) + SESSION_TTL_SECONDS,
+        "exp": int(time.time()) + ttl,
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{raw}.{sig}"
+
+
+def resolve_user_ttl_seconds(user_id: int) -> int:
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT u.role, u.custom_role_id, u.session_ttl_minutes,
+                   r.session_ttl_minutes AS role_ttl
+            FROM users u
+            LEFT JOIN roles r ON r.id = u.custom_role_id
+            WHERE u.id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return SESSION_TTL_SECONDS
+    if row["role"] != "admin" and row["custom_role_id"] and row["role_ttl"] is not None:
+        mins = int(row["role_ttl"])
+    else:
+        mins = int(row["session_ttl_minutes"] if row["session_ttl_minutes"] is not None else 10080)
+    if mins <= 0:
+        return 60 * 60 * 24 * 365  # 365 days ("unlimited")
+    return max(60, mins * 60)
 
 
 def verify_session_token(token: Optional[str]) -> Optional[int]:
@@ -49,12 +73,13 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, u.is_active,
-                   u.allow_hd, u.rename_mode, u.created_at,
+                   u.allow_hd, u.rename_mode, u.session_ttl_minutes, u.created_at,
                    r.name AS custom_role_name,
                    r.allow_hd AS role_allow_hd,
                    r.rename_mode AS role_rename_mode,
                    r.allow_reorder AS role_allow_reorder,
-                   r.allow_fullscreen AS role_allow_fullscreen
+                   r.allow_fullscreen AS role_allow_fullscreen,
+                   r.session_ttl_minutes AS role_session_ttl_minutes
             FROM users u
             LEFT JOIN roles r ON r.id = u.custom_role_id
             WHERE u.id = ?
@@ -75,10 +100,17 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["rename_mode"] = user["role_rename_mode"]
             user["allow_reorder"] = user["role_allow_reorder"]
             user["allow_fullscreen"] = user["role_allow_fullscreen"]
+            user["session_ttl_minutes"] = user["role_session_ttl_minutes"]
         else:
             user["allow_reorder"] = 1
             user["allow_fullscreen"] = 1
-        for k in ("role_allow_hd", "role_rename_mode", "role_allow_reorder", "role_allow_fullscreen"):
+        for k in (
+            "role_allow_hd",
+            "role_rename_mode",
+            "role_allow_reorder",
+            "role_allow_fullscreen",
+            "role_session_ttl_minutes",
+        ):
             user.pop(k, None)
         return user
 

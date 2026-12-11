@@ -174,6 +174,7 @@ def init_db():
                 rename_mode TEXT NOT NULL DEFAULT 'none',
                 allow_reorder INTEGER NOT NULL DEFAULT 1,
                 allow_fullscreen INTEGER NOT NULL DEFAULT 1,
+                session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -194,6 +195,7 @@ def init_db():
                 is_active INTEGER NOT NULL DEFAULT 1,
                 allow_hd INTEGER NOT NULL DEFAULT 1,
                 rename_mode TEXT NOT NULL DEFAULT 'none',
+                session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -249,6 +251,12 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN first_name TEXT NOT NULL DEFAULT ''")
         if "last_name" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN last_name TEXT NOT NULL DEFAULT ''")
+        if "session_ttl_minutes" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN session_ttl_minutes INTEGER NOT NULL DEFAULT 10080")
+
+        role_cols = {r[1] for r in conn.execute("PRAGMA table_info(roles)").fetchall()}
+        if "session_ttl_minutes" not in role_cols:
+            conn.execute("ALTER TABLE roles ADD COLUMN session_ttl_minutes INTEGER NOT NULL DEFAULT 10080")
 
         # Seed default admin if no users exist
         user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
