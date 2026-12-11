@@ -3,8 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0f1117" />
   <title>CCTV Web — Мониторинг</title>
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="icon" href="/favicon.ico?v=16" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
+  <link rel="manifest" href="/static/manifest.json?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
   <!-- Login View -->
@@ -29,7 +34,10 @@
   <div id="app-view" class="app-shell hidden">
     <header class="topbar">
       <div class="topbar-left">
-        <span class="brand">CCTV Web <span id="app-version-badge" class="small-text muted" style="font-weight:500"></span></span>
+        <span class="brand" style="display:inline-flex;align-items:center;gap:8px">
+          <img src="/static/favicon-32.png?v=16" alt="" width="22" height="22" style="border-radius:5px" />
+          CCTV Web <span id="app-version-badge" class="small-text muted" style="font-weight:500"></span>
+        </span>
         <nav class="nav-tabs">
           <button class="nav-btn active" data-view="live">Мониторинг</button>
           <button class="nav-btn hidden" id="nav-admin-btn" data-view="admin">Настройки</button>

@@ -150,6 +150,11 @@ def index_page():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return FileResponse(os.path.join(STATIC_DIR, "favicon.ico"), media_type="image/x-icon")
+
+
 @app.get("/api/version")
 def get_version():
     return {"version": APP_VERSION}
