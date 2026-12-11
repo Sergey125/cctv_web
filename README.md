@@ -33,11 +33,9 @@ services:
     ports:
       - "${APP_PORT:-8080}:8080"
     environment:
-      - SECRET_KEY=${SECRET_KEY:-change-this-secret-key-in-production}
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
       - GO2RTC_URL=http://go2rtc:1984
       - DB_PATH=/data/cctv.db
+      - SECRET_KEY=${SECRET_KEY:-}
     volumes:
       - cctv_data:/data
     labels:
@@ -64,16 +62,8 @@ networks:
     driver: bridge
 ```
 
-3. В блок **`.env`** в Dockge добавьте свои значения:
-
-```env
-APP_PORT=8080
-SECRET_KEY=придумайте-длинную-случайную-строку
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=ваш-надёжный-пароль
-```
-
-4. Нажмите **Deploy** — откройте `http://<IP-сервера>:8080`.  
+3. Нажмите **Deploy** (блок `.env` можно оставить пустым — `SECRET_KEY` сгенерируется автоматически в volume `cctv_data`, а при желании можно указать только `APP_PORT=8080`).
+4. Откройте `http://<IP-сервера>:8080` — при первом запуске откроется **мастер первичной настройки**, где вы сами придумаете логин и пароль администратора.  
    Контейнер `watchtower` будет сам проверять и устанавливать новые версии из `ghcr.io/sergey125/cctv_web:latest` каждые 5 минут.
 
 ---

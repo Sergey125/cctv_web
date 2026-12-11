@@ -8,9 +8,8 @@ from typing import Any, Dict, Optional
 
 from fastapi import Cookie, Depends, HTTPException, status
 
-from db import get_db, row_to_dict
+from db import SECRET_KEY, get_db, row_to_dict
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
 SESSION_COOKIE_NAME = "cctv_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 

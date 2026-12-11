@@ -12,6 +12,41 @@
   <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
+  <!-- First-run Setup View -->
+  <div id="setup-view" class="login-wrapper hidden">
+    <div class="login-card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+        <img src="/static/favicon-32.png?v=20" alt="" width="28" height="28" style="border-radius:6px" />
+        <h1 style="margin:0">Первичная настройка</h1>
+      </div>
+      <p class="muted">Создайте учётную запись администратора для первого входа</p>
+      <form id="setup-form">
+        <label>Логин администратора
+          <input type="text" id="setup-username" value="admin" minlength="2" maxlength="64" autocomplete="username" required />
+        </label>
+        <div class="form-row">
+          <label>Имя (опционально)
+            <input type="text" id="setup-first-name" placeholder="Иван" />
+          </label>
+          <label>Фамилия (опционально)
+            <input type="text" id="setup-last-name" placeholder="Иванов" />
+          </label>
+        </div>
+        <label>Пароль (минимум 4 символа)
+          <input type="password" id="setup-password" minlength="4" maxlength="128" autocomplete="new-password" required />
+        </label>
+        <label>Повторите пароль
+          <input type="password" id="setup-password2" minlength="4" maxlength="128" autocomplete="new-password" required />
+        </label>
+        <div id="setup-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn primary full">Создать администратора и войти</button>
+      </form>
+      <div style="text-align:center;margin:14px 0 10px;font-size:12px" class="muted">или</div>
+      <button type="button" class="btn full" id="btn-setup-import">Восстановить из файла бэкапа (.json)</button>
+      <input type="file" id="setup-import-file" accept=".json,application/json" class="hidden" />
+    </div>
+  </div>
+
   <!-- Login View -->
   <div id="login-view" class="login-wrapper hidden">
     <div class="login-card">
@@ -216,7 +251,7 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/player.js?v=19"></script>
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/player.js?v=20"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

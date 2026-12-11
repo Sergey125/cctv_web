@@ -76,6 +76,30 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class InitialSetupRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=4, max_length=128)
+    first_name: str = Field(default="", max_length=64)
+    last_name: str = Field(default="", max_length=64)
+
+
+class BackupImportPayload(BaseModel):
+    version: int = 1
+    encrypted_with_passphrase: bool = False
+    backup_key: Optional[str] = None
+    backup_salt: Optional[str] = None
+    backup_check: Optional[str] = None
+    backup_password: Optional[str] = None
+    recorders: List[Dict[str, Any]] = []
+    cameras: List[Dict[str, Any]] = []
+    roles: List[Dict[str, Any]] = []
+    role_permissions: List[Dict[str, Any]] = []
+    users: List[Dict[str, Any]] = []
+    permissions: List[Dict[str, Any]] = []
+    aliases: List[Dict[str, Any]] = []
+    user_layouts: List[Dict[str, Any]] = []
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(min_length=4)
@@ -166,6 +190,55 @@ def get_version():
 
 
 # ---------- Auth Endpoints ----------
+
+@app.get("/api/auth/setup-status")
+def setup_status():
+    with get_db() as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    return {"needs_setup": cnt == 0}
+
+
+@app.post("/api/auth/setup")
+def initial_setup(body: InitialSetupRequest, response: Response):
+    with get_db() as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if cnt > 0:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Первичная настройка уже выполнена")
+        cur = conn.execute(
+            """
+            INSERT INTO users (username, first_name, last_name, password_hash, role, is_active, allow_hd, rename_mode, session_ttl_minutes)
+            VALUES (?, ?, ?, ?, 'admin', 1, 1, 'global', 10080)
+            """,
+            (
+                body.username.strip(),
+                body.first_name.strip(),
+                body.last_name.strip(),
+                hash_password(body.password),
+            ),
+        )
+        uid = cur.lastrowid
+
+    ttl_sec = resolve_user_ttl_seconds(uid)
+    token = create_session_token(uid, ttl_seconds=ttl_sec)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=ttl_sec,
+        path="/",
+    )
+    return load_user_by_token(token)
+
+
+@app.post("/api/auth/setup-import")
+async def initial_setup_import(body: BackupImportPayload):
+    with get_db() as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if cnt > 0:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Первичная настройка уже выполнена")
+    return await _perform_backup_import(body)
+
 
 @app.post("/api/auth/login")
 def login(body: LoginRequest, response: Response):
@@ -1296,25 +1369,12 @@ def admin_export_settings_post(body: BackupExportRequest, _=Depends(require_admi
     return _build_export_response(body.password)
 
 
-class BackupImportPayload(BaseModel):
-    version: int = 1
-    encrypted_with_passphrase: bool = False
-    backup_key: Optional[str] = None
-    backup_salt: Optional[str] = None
-    backup_check: Optional[str] = None
-    backup_password: Optional[str] = None
-    recorders: List[Dict[str, Any]] = []
-    cameras: List[Dict[str, Any]] = []
-    roles: List[Dict[str, Any]] = []
-    role_permissions: List[Dict[str, Any]] = []
-    users: List[Dict[str, Any]] = []
-    permissions: List[Dict[str, Any]] = []
-    aliases: List[Dict[str, Any]] = []
-    user_layouts: List[Dict[str, Any]] = []
-
-
 @app.post("/api/admin/import")
 async def admin_import_settings(body: BackupImportPayload, _=Depends(require_admin)):
+    return await _perform_backup_import(body)
+
+
+async def _perform_backup_import(body: BackupImportPayload):
     active_admins = [u for u in body.users if u.get("role") == "admin" and u.get("is_active", 1)]
     if not active_admins:
         raise HTTPException(

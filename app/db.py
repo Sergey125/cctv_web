@@ -12,7 +12,31 @@ from urllib.parse import quote
 from cryptography.fernet import Fernet, InvalidToken
 
 DB_PATH = os.environ.get("DB_PATH", "/data/cctv.db")
-SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
+
+
+def _load_or_create_secret_key() -> str:
+    env_key = os.environ.get("SECRET_KEY", "").strip()
+    if env_key and env_key != "change-this-secret-key-in-production":
+        return env_key
+    data_dir = os.path.dirname(DB_PATH) or "/data"
+    os.makedirs(data_dir, exist_ok=True)
+    key_file = os.path.join(data_dir, ".secret_key")
+    if os.path.exists(key_file):
+        with open(key_file, "r", encoding="utf-8") as f:
+            saved = f.read().strip()
+            if saved:
+                return saved
+    generated = secrets.token_hex(32)
+    with open(key_file, "w", encoding="utf-8") as f:
+        f.write(generated)
+    try:
+        os.chmod(key_file, 0o600)
+    except Exception:
+        pass
+    return generated
+
+
+SECRET_KEY = _load_or_create_secret_key()
 
 _FERNET_KEY = base64.urlsafe_b64encode(hashlib.sha256(SECRET_KEY.encode("utf-8")).digest())
 _FERNET = Fernet(_FERNET_KEY)
@@ -266,15 +290,8 @@ def init_db():
         if "session_ttl_minutes" not in role_cols:
             conn.execute("ALTER TABLE roles ADD COLUMN session_ttl_minutes INTEGER NOT NULL DEFAULT 10080")
 
-        # Seed default admin if no users exist
-        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        if user_count == 0:
-            admin_user = os.environ.get("ADMIN_USERNAME", "admin")
-            admin_pass = os.environ.get("ADMIN_PASSWORD", "admin123")
-            conn.execute(
-                "INSERT INTO users (username, password_hash, role, is_active) VALUES (?, ?, 'admin', 1)",
-                (admin_user, hash_password(admin_pass)),
-            )
+        # Note: No default admin is auto-seeded anymore.
+        # On a fresh database (0 users), the web UI opens the first-run setup wizard.
 
         # Encrypt any existing plaintext recorder passwords and camera RTSP URLs
         for r in conn.execute("SELECT id, password FROM recorders").fetchall():

@@ -185,10 +185,20 @@
   }
 
   // ---------- Auth & Init ----------
+  function showSetup() {
+    destroyAllPlayers();
+    state.user = null;
+    $("#app-view").classList.add("hidden");
+    $("#login-view").classList.add("hidden");
+    $("#setup-view").classList.remove("hidden");
+    $("#setup-username").focus();
+  }
+
   function showLogin() {
     destroyAllPlayers();
     state.user = null;
     $("#app-view").classList.add("hidden");
+    $("#setup-view").classList.add("hidden");
     $("#login-view").classList.remove("hidden");
     $("#login-password").value = "";
     $("#login-username").focus();
@@ -215,6 +225,7 @@
   async function showApp(user) {
     state.user = user;
     $("#login-view").classList.add("hidden");
+    $("#setup-view").classList.add("hidden");
     $("#app-view").classList.remove("hidden");
     const roleLabel =
       user.role === "admin" ? "Админ" : user.custom_role_name ? user.custom_role_name : "Пользователь";
@@ -234,12 +245,78 @@
       if (badge && v && v.version) badge.textContent = `v${v.version}`;
     } catch {}
     try {
+      const st = await fetch("/api/auth/setup-status").then((r) => r.json());
+      if (st && st.needs_setup) {
+        showSetup();
+        return;
+      }
+    } catch {}
+    try {
       const user = await api("/api/auth/me");
       await showApp(user);
     } catch {
       showLogin();
     }
   }
+
+  $("#setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = $("#setup-error");
+    errEl.classList.add("hidden");
+    const pwd = $("#setup-password").value;
+    const pwd2 = $("#setup-password2").value;
+    if (pwd !== pwd2) {
+      errEl.textContent = "Пароли не совпадают";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    try {
+      const user = await api("/api/auth/setup", {
+        method: "POST",
+        body: JSON.stringify({
+          username: $("#setup-username").value.trim(),
+          first_name: $("#setup-first-name").value.trim(),
+          last_name: $("#setup-last-name").value.trim(),
+          password: pwd,
+        }),
+      });
+      await showApp(user);
+      showToast("Администратор создан");
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  $("#btn-setup-import").addEventListener("click", () => {
+    $("#setup-import-file").value = "";
+    $("#setup-import-file").click();
+  });
+
+  $("#setup-import-file").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const errEl = $("#setup-error");
+    errEl.classList.add("hidden");
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (parsed.encrypted_with_passphrase) {
+        const pwd = prompt("Этот файл бэкапа защищён паролем. Введите пароль:");
+        if (pwd === null) return;
+        parsed.backup_password = pwd;
+      }
+      const res = await api("/api/auth/setup-import", {
+        method: "POST",
+        body: JSON.stringify(parsed),
+      });
+      showLogin();
+      showToast(`Бэкап восстановлен (рег. ${res.recorders}, кам. ${res.cameras}, польз. ${res.users}). Войдите под своей учётной записью.`);
+    } catch (err) {
+      errEl.textContent = "Ошибка восстановления: " + err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
 
   $("#login-form").addEventListener("submit", async (e) => {
     e.preventDefault();

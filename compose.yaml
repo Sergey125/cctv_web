@@ -23,11 +23,10 @@ services:
     ports:
       - "${APP_PORT:-8080}:8080"
     environment:
-      - SECRET_KEY=${SECRET_KEY:-change-this-secret-key-in-production}
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
       - GO2RTC_URL=http://go2rtc:1984
       - DB_PATH=/data/cctv.db
+      # SECRET_KEY генерируется автоматически в /data/.secret_key (при желании можно задать вручную)
+      - SECRET_KEY=${SECRET_KEY:-}
     volumes:
       - cctv_data:/data
     labels:
