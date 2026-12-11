@@ -30,20 +30,8 @@ services:
       - SECRET_KEY=${SECRET_KEY:-}
     volumes:
       - cctv_data:/data
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
     networks:
       - cctv_net
-
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: cctv-watchtower
-    restart: unless-stopped
-    environment:
-      - DOCKER_API_VERSION=1.44
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    command: --label-enable --cleanup --interval 300
 
 volumes:
   cctv_data:

@@ -39,20 +39,8 @@ services:
       - SECRET_KEY=${SECRET_KEY:-}
     volumes:
       - cctv_data:/data
-    labels:
-      - "com.centurylinklabs.watchtower.enable=true"
     networks:
       - cctv_net
-
-  watchtower:
-    image: containrrr/watchtower:latest
-    container_name: cctv-watchtower
-    restart: unless-stopped
-    environment:
-      - DOCKER_API_VERSION=1.44
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-    command: --label-enable --cleanup --interval 300
 
 volumes:
   cctv_data:
@@ -64,8 +52,7 @@ networks:
 ```
 
 3. Нажмите **Deploy** (блок `.env` можно оставить пустым — `SECRET_KEY` сгенерируется автоматически в volume `cctv_data`, а при желании можно указать только `APP_PORT=8080`).
-4. Откройте `http://<IP-сервера>:8080` — при первом запуске откроется **мастер первичной настройки**, где вы сами придумаете логин и пароль администратора.  
-   Контейнер `watchtower` будет сам проверять и устанавливать новые версии из `ghcr.io/sergey125/cctv_web:latest` каждые 5 минут.
+4. Откройте `http://<IP-сервера>:8080` — при первом запуске откроется **мастер первичной настройки**, где вы сами придумаете логин и пароль администратора (или сразу восстановите настройки из файла бэкапа).
 
 ---
 
@@ -99,5 +86,7 @@ networks:
 
 ---
 
-## Обновление
-Любые изменения, отправленные в ветку `main`, автоматически пересобираются через GitHub Actions в образ `ghcr.io/sergey125/cctv_web:latest`, а Watchtower сам обновляет контейнеры на серверах в течение 5 минут. Менять номер в `app/VERSION` необязательно — это нужно только если вы хотите обновить отображаемый номер версии в шапке сайта.
+## Обновление (вручную)
+При отправке изменений в ветку `main` GitHub Actions автоматически собирает новый образ `ghcr.io/sergey125/cctv_web:latest`. Чтобы обновить работающий сервер вручную:
+* **В Dockge:** откройте стек `cctv-web` и нажмите **«Update»**.
+* **Через терминал:** `docker compose pull && docker compose up -d`.
