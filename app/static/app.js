@@ -1370,8 +1370,71 @@
   });
 
   $("#btn-export-settings").addEventListener("click", () => {
-    window.location.href = "/api/admin/export";
-    showToast("Выгрузка настроек начата");
+    openModal(
+      "Выгрузить настройки (бэкап)",
+      `
+      <form id="export-form">
+        <label class="perm-item" style="margin-bottom:10px">
+          <input type="radio" name="exp_mode" value="nopass" checked />
+          <span><b>Без пароля</b> — переносимый файл (ключ встроен, восстановление в 1 клик на любом сервере)</span>
+        </label>
+        <label class="perm-item" style="margin-bottom:12px">
+          <input type="radio" name="exp_mode" value="pass" />
+          <span><b>Защитить паролем</b> — ключ не сохраняется в файле, при восстановлении потребуется этот пароль</span>
+        </label>
+        <div id="export-pass-wrap" class="hidden">
+          <label>Пароль для шифрования бэкапа
+            <input type="password" name="backup_pass" id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="Минимум 4 символа" />
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">Скачать бэкап</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const passWrap = body.querySelector("#export-pass-wrap");
+        const passInput = body.querySelector("#export-pass-input");
+        body.querySelectorAll('input[name="exp_mode"]').forEach((r) => {
+          r.onchange = () => {
+            const isPass = r.value === "pass" && r.checked;
+            passWrap.classList.toggle("hidden", !isPass);
+            passInput.required = isPass;
+            if (isPass) passInput.focus();
+          };
+        });
+        body.querySelector("#export-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const mode = body.querySelector('input[name="exp_mode"]:checked').value;
+          const pwd = mode === "pass" ? passInput.value : "";
+          try {
+            const res = await fetch("/api/admin/export", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ password: pwd }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const blob = await res.blob();
+            const disp = res.headers.get("Content-Disposition") || "";
+            const m = disp.match(/filename="([^"]+)"/);
+            const fname = m ? m[1] : "cctv-backup.json";
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = fname;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 2000);
+            closeModal();
+            showToast(mode === "pass" ? "Защищённый бэкап скачан" : "Переносимый бэкап скачан");
+          } catch (err) {
+            alert("Ошибка выгрузки: " + err.message);
+          }
+        };
+      }
+    );
   });
 
   $("#btn-import-settings").addEventListener("click", () => {
@@ -1388,6 +1451,11 @@
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
+      if (parsed.encrypted_with_passphrase) {
+        const pwd = prompt("Этот файл бэкапа защищён паролем. Введите пароль:");
+        if (pwd === null) return;
+        parsed.backup_password = pwd;
+      }
       const res = await api("/api/admin/import", {
         method: "POST",
         body: JSON.stringify(parsed),

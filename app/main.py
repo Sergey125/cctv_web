@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 import websockets
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -1135,12 +1136,64 @@ def admin_delete_user(user_id: int, current_admin=Depends(require_admin)):
 
 # ---------- Admin: Backup Export & Import ----------
 
-@app.get("/api/admin/export")
-def admin_export_settings(_=Depends(require_admin)):
+BENC_PREFIX = "benc::"
+BACKUP_CHECK_MAGIC = "cctv-backup-ok"
+
+
+def _derive_backup_fernet(passphrase: str, salt_hex: str) -> Fernet:
+    dk = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), bytes.fromhex(salt_hex), 120_000)
+    return Fernet(base64.urlsafe_b64encode(dk))
+
+
+def _backup_encrypt(f: Fernet, plain: str) -> str:
+    if not plain:
+        return ""
+    return BENC_PREFIX + f.encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def _backup_decrypt(f: Optional[Fernet], value: str) -> str:
+    if not value:
+        return ""
+    if value.startswith(BENC_PREFIX) and f is not None:
+        try:
+            return f.decrypt(value[len(BENC_PREFIX):].encode("ascii")).decode("utf-8")
+        except InvalidToken:
+            return ""
+    # Backwards-compatibility with old enc:: backups
+    return decrypt_secret(value)
+
+
+class BackupExportRequest(BaseModel):
+    password: str = ""
+
+
+def _build_export_response(passphrase: str = "") -> JSONResponse:
+    use_pass = bool(passphrase)
+    if use_pass:
+        backup_salt = os.urandom(16).hex()
+        bf = _derive_backup_fernet(passphrase, backup_salt)
+        backup_key = None
+        backup_check = _backup_encrypt(bf, BACKUP_CHECK_MAGIC)
+    else:
+        backup_salt = None
+        backup_key = Fernet.generate_key().decode("ascii")
+        bf = Fernet(backup_key.encode("ascii"))
+        backup_check = None
+
     with get_db() as conn:
-        # Keep passwords and RTSP URLs encrypted (enc::...) in backup file — zero plaintext secrets
-        recorders = rows_to_list(conn.execute("SELECT * FROM recorders ORDER BY id").fetchall())
-        cameras = rows_to_list(conn.execute("SELECT * FROM cameras ORDER BY id").fetchall())
+        recorders = []
+        for r in conn.execute("SELECT * FROM recorders ORDER BY id").fetchall():
+            d = dict(r)
+            d["password"] = _backup_encrypt(bf, decrypt_secret(d.get("password")))
+            recorders.append(d)
+
+        cameras = []
+        for c in conn.execute("SELECT * FROM cameras ORDER BY id").fetchall():
+            d = dict(c)
+            d["rtsp_url"] = _backup_encrypt(bf, decrypt_secret(d.get("rtsp_url")))
+            d["rtsp_sub_url"] = _backup_encrypt(bf, decrypt_secret(d.get("rtsp_sub_url")))
+            cameras.append(d)
+
         roles = rows_to_list(conn.execute("SELECT * FROM roles ORDER BY id").fetchall())
         role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id FROM role_camera_permissions").fetchall())
         users = rows_to_list(conn.execute("SELECT * FROM users ORDER BY id").fetchall())
@@ -1148,8 +1201,12 @@ def admin_export_settings(_=Depends(require_admin)):
         aliases = rows_to_list(conn.execute("SELECT user_id, camera_id, alias FROM user_camera_aliases").fetchall())
 
     payload = {
-        "version": 2,
+        "version": 3,
         "exported_at": datetime.now(timezone.utc).isoformat(),
+        "encrypted_with_passphrase": use_pass,
+        "backup_key": backup_key,
+        "backup_salt": backup_salt,
+        "backup_check": backup_check,
         "recorders": recorders,
         "cameras": cameras,
         "roles": roles,
@@ -1159,14 +1216,30 @@ def admin_export_settings(_=Depends(require_admin)):
         "aliases": aliases,
     }
     date_str = datetime.now().strftime("%Y-%m-%d")
+    suffix = "-protected" if use_pass else ""
     return JSONResponse(
         content=payload,
-        headers={"Content-Disposition": f'attachment; filename="cctv-backup-{date_str}.json"'},
+        headers={"Content-Disposition": f'attachment; filename="cctv-backup-{date_str}{suffix}.json"'},
     )
+
+
+@app.get("/api/admin/export")
+def admin_export_settings_get(_=Depends(require_admin)):
+    return _build_export_response("")
+
+
+@app.post("/api/admin/export")
+def admin_export_settings_post(body: BackupExportRequest, _=Depends(require_admin)):
+    return _build_export_response(body.password)
 
 
 class BackupImportPayload(BaseModel):
     version: int = 1
+    encrypted_with_passphrase: bool = False
+    backup_key: Optional[str] = None
+    backup_salt: Optional[str] = None
+    backup_check: Optional[str] = None
+    backup_password: Optional[str] = None
     recorders: List[Dict[str, Any]] = []
     cameras: List[Dict[str, Any]] = []
     roles: List[Dict[str, Any]] = []
@@ -1185,6 +1258,24 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
             detail="В файле настроек должен быть хотя бы один активный администратор",
         )
 
+    bf: Optional[Fernet] = None
+    if body.encrypted_with_passphrase:
+        if not body.backup_password or not body.backup_salt:
+            raise HTTPException(status_code=400, detail="Этот бэкап защищён паролем — введите пароль")
+        try:
+            bf = _derive_backup_fernet(body.backup_password, body.backup_salt)
+            if body.backup_check and _backup_decrypt(bf, body.backup_check) != BACKUP_CHECK_MAGIC:
+                raise HTTPException(status_code=400, detail="Неверный пароль от файла бэкапа")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="Неверный пароль от файла бэкапа")
+    elif body.backup_key:
+        try:
+            bf = Fernet(body.backup_key.encode("ascii"))
+        except Exception:
+            bf = None
+
     with get_db() as conn:
         conn.execute("DELETE FROM user_camera_aliases")
         conn.execute("DELETE FROM user_camera_permissions")
@@ -1196,6 +1287,7 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
 
         rec_id_map: Dict[int, int] = {}
         for r in body.recorders:
+            plain_pwd = _backup_decrypt(bf, r.get("password", ""))
             cur = conn.execute(
                 """
                 INSERT INTO recorders (name, host, rtsp_port, username, password, vendor_preset, custom_main_tpl, custom_sub_tpl)
@@ -1206,7 +1298,7 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
                     r.get("host", ""),
                     int(r.get("rtsp_port", 554)),
                     r.get("username", "admin"),
-                    encrypt_secret(r.get("password", "")),
+                    encrypt_secret(plain_pwd),
                     r.get("vendor_preset", "xm"),
                     r.get("custom_main_tpl", ""),
                     r.get("custom_sub_tpl", ""),
@@ -1219,6 +1311,8 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
         for c in body.cameras:
             old_rec_id = c.get("recorder_id")
             new_rec_id = rec_id_map.get(int(old_rec_id)) if old_rec_id is not None else None
+            plain_main = _backup_decrypt(bf, c.get("rtsp_url", ""))
+            plain_sub = _backup_decrypt(bf, c.get("rtsp_sub_url", ""))
             cur = conn.execute(
                 """
                 INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
@@ -1228,8 +1322,8 @@ async def admin_import_settings(body: BackupImportPayload, _=Depends(require_adm
                     new_rec_id,
                     c.get("name", "Камера"),
                     int(c.get("channel", 1)),
-                    encrypt_secret(c.get("rtsp_url", "")),
-                    encrypt_secret(c.get("rtsp_sub_url", "")),
+                    encrypt_secret(plain_main),
+                    encrypt_secret(plain_sub),
                     1 if c.get("enabled", 1) else 0,
                     int(c.get("sort_order", 0)),
                 ),
