@@ -190,6 +190,11 @@
 
   async function bootstrap() {
     try {
+      const v = await fetch("/api/version").then((r) => r.json());
+      const badge = $("#app-version-badge");
+      if (badge && v && v.version) badge.textContent = `v${v.version}`;
+    } catch {}
+    try {
       const user = await api("/api/auth/me");
       await showApp(user);
     } catch {

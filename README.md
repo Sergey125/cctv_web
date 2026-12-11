@@ -15,7 +15,7 @@
 
 1. Клонируйте репозиторий и создайте рабочие конфиги из шаблонов:
    ```bash
-   git clone <URL-вашего-репозитория> cctv-web
+   git clone https://github.com/Sergey125/cctv_web.git cctv-web
    cd cctv-web
    cp .env.example .env
    cp go2rtc.yaml.example go2rtc.yaml
@@ -29,8 +29,14 @@
 
 3. Запустите контейнеры:
    ```bash
-   docker compose up -d --build
+   docker compose up -d
    ```
+   *(Контейнер `web` скачает готовый образ `ghcr.io/sergey125/cctv_web:latest`, а `watchtower` будет автоматически проверять и устанавливать обновления каждые 5 минут. Для локальной сборки из исходников используйте `docker compose up -d --build` или `./update.sh`.)*
+
+## Выпуск новой версии
+1. Обновите номер версии в `app/VERSION` (например, `1.0.1`) и опишите изменения в `CHANGELOG.md`.
+2. Сделайте `git commit` и `git push` в ветку `main` (опционально поставьте тег `v1.0.1`).
+3. GitHub Actions автоматически соберёт новый образ `ghcr.io/sergey125/cctv_web:latest` и `:1.0.1`, а Watchtower на всех серверах обновит контейнер в течение 5 минут.
 
 4. Откройте в браузере: `http://<IP-сервера>:8080`  
    Войдите под учётной записью из `.env`, перейдите в **Настройки → Регистраторы**, добавьте регистраторы и нажмите **«Автопоиск каналов»**.

@@ -59,6 +59,13 @@ STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 if os.path.isdir(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+VERSION_FILE = os.path.join(os.path.dirname(__file__), "VERSION")
+try:
+    with open(VERSION_FILE, "r", encoding="utf-8") as _vf:
+        APP_VERSION = _vf.read().strip() or "1.0.0"
+except Exception:
+    APP_VERSION = "1.0.0"
+
 
 # ---------- Pydantic Schemas ----------
 
@@ -141,6 +148,11 @@ class UserUpdate(BaseModel):
 @app.get("/", include_in_schema=False)
 def index_page():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+@app.get("/api/version")
+def get_version():
+    return {"version": APP_VERSION}
 
 
 # ---------- Auth Endpoints ----------
