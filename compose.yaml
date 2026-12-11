@@ -4,17 +4,18 @@ services:
     container_name: cctv-go2rtc
     restart: unless-stopped
     volumes:
-      - ./go2rtc.yaml:/config/go2rtc.yaml
-    # go2rtc is intentionally NOT published on host ports —
-    # all streams are proxied through the authenticated web app.
+      - go2rtc_data:/config
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        [ -f /config/go2rtc.yaml ] || printf 'api:\n  listen: ":1984"\n  origin: "*"\nrtsp:\n  listen: ":8554"\nstreams:\n  _placeholder: ""\n' > /config/go2rtc.yaml
+        exec go2rtc -config /config/go2rtc.yaml
     networks:
       - cctv_net
 
   web:
     image: ghcr.io/sergey125/cctv_web:latest
-    build:
-      context: ./app
-      dockerfile: Dockerfile
     container_name: cctv-web
     restart: unless-stopped
     depends_on:
@@ -44,6 +45,7 @@ services:
 
 volumes:
   cctv_data:
+  go2rtc_data:
 
 networks:
   cctv_net:
