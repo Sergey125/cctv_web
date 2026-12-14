@@ -670,17 +670,29 @@ async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)
                 _tcp_open(ip, 34567, 0.5),
                 _tcp_open(ip, 37777, 0.5),
             )
-            bl = banner.lower()
+            bl = banner.lower().strip()
             if "qv rtsp" in bl or "qualvision" in bl:
                 preset, brand = "tantos_qv", "Tantos (QV RTSP)"
+            elif bl == "rtsp server":
+                preset, brand = "altcam", "AltCam"
             elif "dahua" in bl or p37777:
-                preset, brand = "dahua", "Dahua"
+                preset, brand = "dahua", "Dahua / RVi"
             elif "hikvision" in bl or "hiwatch" in bl:
                 preset, brand = "hikvision", "Hikvision / HiWatch"
+            elif "uniview" in bl or "unv" in bl:
+                preset, brand = "uniview", "Uniview (UNV)"
+            elif "axis" in bl:
+                preset, brand = "axis", "Axis"
+            elif "reolink" in bl:
+                preset, brand = "reolink", "Reolink"
+            elif "wisenet" in bl or "hanwha" in bl or "samsung" in bl:
+                preset, brand = "wisenet", "Hanwha / Wisenet"
+            elif "tp-link" in bl or "tapo" in bl or "vigi" in bl:
+                preset, brand = "tplink", "TP-Link Tapo / VIGI"
+            elif "tiandy" in bl:
+                preset, brand = "tiandy", "Tiandy"
             elif p34567:
                 preset, brand = "xm", "XM / Xiongmai"
-            elif bl.strip() == "rtsp server":
-                preset, brand = "altcam", "AltCam"
             else:
                 preset, brand = "xm", f"RTSP ({banner})" if banner else "RTSP-устройство"
 

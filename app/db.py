@@ -90,8 +90,23 @@ VENDOR_PRESETS: Dict[str, Dict[str, str]] = {
         "main": "ffmpeg:rtsp://{user}:{pass}@{host}:{port}/cameras/{ch0}/streaming/main#video=copy",
         "sub": "ffmpeg:rtsp://{user}:{pass}@{host}:{port}/cameras/{ch0}/streaming/sub#video=copy",
     },
+    "hikvision": {
+        "label": "Hikvision / HiWatch / Ezviz",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}01",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}02",
+    },
+    "dahua": {
+        "label": "Dahua / RVi / IMOU",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=0",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=1",
+    },
+    "uniview": {
+        "label": "Uniview (UNV) / Space Technology",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/unicast/c{ch}/s0/live",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/unicast/c{ch}/s1/live",
+    },
     "xm": {
-        "label": "XM / Xiongmai (стандартный)",
+        "label": "XM / Xiongmai / XMEye (стандартный)",
         "main": "rtsp://{host}:{port}/user={user}&password={pass}&channel={ch}&stream=0.sdp?",
         "sub": "rtsp://{host}:{port}/user={user}&password={pass}&channel={ch}&stream=1.sdp?",
     },
@@ -101,19 +116,49 @@ VENDOR_PRESETS: Dict[str, Dict[str, str]] = {
         "sub": "rtsp://{user}:{pass}@{host}:{port}/user={user}&password={pass}&channel={ch}&stream=1.sdp?",
     },
     "tvt": {
-        "label": "TVT / Raysharp (Tantos, AltCam)",
+        "label": "TVT / Raysharp / Polyvision",
         "main": "rtsp://{user}:{pass}@{host}:{port}/chID={ch}&streamType=main",
         "sub": "rtsp://{user}:{pass}@{host}:{port}/chID={ch}&streamType=sub",
     },
-    "hikvision": {
-        "label": "Hikvision / HiWatch",
-        "main": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}01",
-        "sub": "rtsp://{user}:{pass}@{host}:{port}/Streaming/Channels/{ch}02",
+    "trassir": {
+        "label": "TRASSIR / ActiveCam (IP-камера)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/live/main",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/live/sub",
     },
-    "dahua": {
-        "label": "Dahua",
-        "main": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=0",
-        "sub": "rtsp://{user}:{pass}@{host}:{port}/cam/realmonitor?channel={ch}&subtype=1",
+    "reolink": {
+        "label": "Reolink (NVR / IP-камера)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/h264Preview_{ch2}_main",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/h264Preview_{ch2}_sub",
+    },
+    "tplink": {
+        "label": "TP-Link Tapo / VIGI",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/stream1",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/stream2",
+    },
+    "axis": {
+        "label": "Axis Communications",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/axis-media/media.amp?camera={ch}",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/axis-media/media.amp?camera={ch}&resolution=640x360",
+    },
+    "wisenet": {
+        "label": "Hanwha / Wisenet / Samsung",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/profile2/media.smp",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/profile3/media.smp",
+    },
+    "tiandy": {
+        "label": "Tiandy",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/video1",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/video2",
+    },
+    "novicam": {
+        "label": "Beward / Novicam / Optimus (/ch01/0)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/ch{ch2}/0",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/ch{ch2}/1",
+    },
+    "generic_h264": {
+        "label": "Generic H.264 (/h264/ch1/main/av_stream)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/h264/ch{ch}/main/av_stream",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/h264/ch{ch}/sub/av_stream",
     },
     "custom": {
         "label": "Свой шаблон RTSP",
