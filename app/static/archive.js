@@ -1,0 +1,902 @@
+(() => {
+  const MONTH_NAMES = [
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+  ];
+
+  const pad = (n) => String(Math.floor(n)).padStart(2, "0");
+
+  function fmtDateISO(d) {
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function fmtDateRu(dateStr) {
+    const [y, m, d] = String(dateStr || "").split("-");
+    return y && m && d ? `${d}.${m}.${y}` : "--.--.----";
+  }
+
+  function secToHMS(sec) {
+    sec = Math.max(0, Math.min(86399, Math.floor(sec)));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return `${pad(h)}:${pad(m)}:${pad(s)}`;
+  }
+
+  function hmsToSec(str) {
+    const parts = String(str || "").split(":").map(Number);
+    if (parts.length < 2 || parts.some(Number.isNaN)) return null;
+    const h = parts[0] || 0;
+    const m = parts[1] || 0;
+    const s = parts[2] || 0;
+    return Math.max(0, Math.min(86399, h * 3600 + m * 60 + s));
+  }
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  const arch = {
+    user: null,
+    cameras: [],
+    selectedCamId: null,
+    calYear: new Date().getFullYear(),
+    calMonth: new Date().getMonth() + 1, // 1..12
+    selectedDate: fmtDateISO(new Date()),
+    daysCache: new Map(), // "camId:YYYY-M" -> Set<number>
+    segments: [], // [{start, end, type}]
+    zoom: 1, // 1 (24h), 4 (6h), 12 (2h)
+    quality: "sub",
+    speed: 1,
+    segmentDuration: 300, // 5 min per stream chunk
+    playStartSec: null, // seconds from midnight where current <video> stream begins
+    currentSec: null,
+    draggingTl: false,
+    // Digital zoom in fullscreen
+    dz: 1,
+    panX: 0,
+    panY: 0,
+    panning: false,
+    panStartX: 0,
+    panStartY: 0,
+    helpers: null,
+    initialized: false,
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function toast(msg) {
+    if (arch.helpers && arch.helpers.showToast) arch.helpers.showToast(msg);
+  }
+
+  async function api(url, opts) {
+    if (arch.helpers && arch.helpers.api) return arch.helpers.api(url, opts);
+    const res = await fetch(url, { credentials: "same-origin", ...opts });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.detail) || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function canHd() {
+    return Boolean(arch.user && (arch.user.role === "admin" || arch.user.allow_hd));
+  }
+
+  function canDownload() {
+    return Boolean(arch.user && (arch.user.role === "admin" || arch.user.allow_archive_download));
+  }
+
+  function getSelectedCam() {
+    return arch.cameras.find((c) => c.id === arch.selectedCamId) || null;
+  }
+
+  function setOverlay(msg) {
+    const el = $("#archive-overlay");
+    if (!el) return;
+    if (!msg) {
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function stopVideo() {
+    const video = $("#archive-video");
+    if (!video) return;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    arch.playStartSec = null;
+    updatePlayBtn();
+  }
+
+  function updatePlayBtn() {
+    const video = $("#archive-video");
+    const btn = $("#arch-btn-play");
+    if (!btn || !video) return;
+    btn.textContent = video.paused ? "▶" : "⏸";
+  }
+
+  function updateClockDisplay(sec) {
+    const el = $("#archive-current-ts");
+    const jump = $("#arch-jump-time");
+    if (sec === null || sec === undefined) {
+      if (el) el.textContent = `${fmtDateRu(arch.selectedDate)} --:--:--`;
+      return;
+    }
+    const hms = secToHMS(sec);
+    if (el) el.textContent = `${fmtDateRu(arch.selectedDate)} ${hms}`;
+    if (jump && document.activeElement !== jump) {
+      jump.value = hms;
+    }
+    updatePlayheadPosition(sec);
+  }
+
+  // ---------- Sidebar Camera List ----------
+  function renderArchiveSidebar() {
+    const listEl = $("#archive-cam-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+
+    // Show cameras user has archive permission for
+    const permitted = arch.cameras.filter((c) => arch.user && (arch.user.role === "admin" || c.can_archive));
+    if (permitted.length === 0) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">Нет камер с правом просмотра архива.</div>`;
+      return;
+    }
+
+    const groups = new Map();
+    for (const cam of permitted) {
+      const key = cam.recorder_name || "Отдельные камеры";
+      if (!groups.has(key)) {
+        groups.set(key, {
+          name: key,
+          support: cam.archive_support || "none",
+          note: cam.archive_note || "",
+          cams: [],
+        });
+      }
+      groups.get(key).cams.push(cam);
+    }
+
+    for (const grp of groups.values()) {
+      const node = document.createElement("div");
+      node.className = "sidebar-tree-group";
+
+      const badgeHtml =
+        grp.support === "full"
+          ? `<span class="badge green" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">Архив</span>`
+          : grp.support === "partial"
+          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">Частично</span>`
+          : `<span class="badge gray" style="font-size:10px;padding:1px 6px" title="${esc(grp.note || "Не поддерживается")}">Нет</span>`;
+
+      const hdr = document.createElement("div");
+      hdr.className = "sidebar-tree-header";
+      hdr.title = grp.note || grp.name;
+      hdr.innerHTML = `
+        <span class="tree-name">${esc(grp.name)}</span>
+        ${badgeHtml}
+      `;
+      node.appendChild(hdr);
+
+      const children = document.createElement("div");
+      children.className = "sidebar-tree-children";
+
+      for (const cam of grp.cams) {
+        const supported = cam.archive_support === "full" || cam.archive_support === "partial";
+        const item = document.createElement("div");
+        item.className = `arch-cam-item ${cam.id === arch.selectedCamId ? "active" : ""} ${!supported ? "unsupported" : ""}`;
+        item.title = supported ? `${cam.recorder_name} — ${cam.name}` : cam.archive_note || "Регистратор не поддерживает архив";
+        item.innerHTML = `
+          <span class="status-dot ${supported ? (cam.id === arch.selectedCamId ? "online" : "") : ""}"></span>
+          <span class="cam-item-name">${esc(cam.name)}</span>
+        `;
+        if (supported) {
+          item.addEventListener("click", () => selectCamera(cam.id));
+        } else {
+          item.addEventListener("click", () => toast(cam.archive_note || "Этот регистратор не поддерживает просмотр архива"));
+        }
+        children.appendChild(item);
+      }
+
+      node.appendChild(children);
+      listEl.appendChild(node);
+    }
+  }
+
+  // ---------- Calendar ----------
+  async function loadCalendarDays(camId, year, month) {
+    const key = `${camId}:${year}-${month}`;
+    if (arch.daysCache.has(key)) {
+      renderCalendar();
+      return arch.daysCache.get(key);
+    }
+    try {
+      const res = await api(`/api/archive/${camId}/days?year=${year}&month=${month}`);
+      const set = new Set((res && res.days) || []);
+      arch.daysCache.set(key, set);
+      renderCalendar();
+      return set;
+    } catch (err) {
+      toast(err.message);
+      renderCalendar();
+      return new Set();
+    }
+  }
+
+  function renderCalendar() {
+    const lbl = $("#arch-cal-month-label");
+    const grid = $("#arch-cal-grid");
+    if (!lbl || !grid) return;
+
+    lbl.textContent = `${MONTH_NAMES[arch.calMonth - 1]} ${arch.calYear}`;
+    grid.innerHTML = "";
+
+    const key = `${arch.selectedCamId}:${arch.calYear}-${arch.calMonth}`;
+    const recDays = arch.daysCache.get(key) || new Set();
+
+    const firstDow = (new Date(arch.calYear, arch.calMonth - 1, 1).getDay() + 6) % 7; // Mon=0..Sun=6
+    const daysInMonth = new Date(arch.calYear, arch.calMonth, 0).getDate();
+    const todayIso = fmtDateISO(new Date());
+
+    for (let i = 0; i < firstDow; i++) {
+      const blank = document.createElement("span");
+      grid.appendChild(blank);
+    }
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${arch.calYear}-${pad(arch.calMonth)}-${pad(d)}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "arch-cal-day";
+      if (recDays.has(d)) btn.classList.add("has-rec");
+      if (iso === arch.selectedDate) btn.classList.add("selected");
+      if (iso === todayIso) btn.classList.add("today");
+      btn.textContent = String(d);
+      btn.onclick = () => selectDate(iso);
+      grid.appendChild(btn);
+    }
+  }
+
+  // ---------- Frigate Vertical Timeline (23:59 at top -> 00:00 at bottom) ----------
+  function trackHeightPx() {
+    const scrollEl = $("#arch-timeline-scroll");
+    const base = Math.max(480, scrollEl ? scrollEl.clientHeight : 600);
+    // 24h -> ~960px (40px/hr), 6h -> ~2880px (120px/hr), 2h -> ~5760px (240px/hr)
+    if (arch.zoom === 1) return Math.max(base, 960);
+    if (arch.zoom === 4) return 2880;
+    return 5760;
+  }
+
+  function secToY(sec, totalH) {
+    const clamped = Math.max(0, Math.min(86400, sec));
+    // Frigate order: newest (86400 = 24:00) at top (y=0), oldest (0 = 00:00) at bottom (y=totalH)
+    return ((86400 - clamped) / 86400) * totalH;
+  }
+
+  function yToSec(y, totalH) {
+    const ratio = Math.max(0, Math.min(1, y / totalH));
+    return Math.round((1 - ratio) * 86399);
+  }
+
+  function renderTimeline() {
+    const track = $("#arch-timeline-track");
+    const ruler = $("#arch-tl-ruler");
+    const bars = $("#arch-tl-bars");
+    const summary = $("#arch-seg-summary");
+    if (!track || !ruler || !bars) return;
+
+    const totalH = trackHeightPx();
+    track.style.height = `${totalH}px`;
+    ruler.innerHTML = "";
+    bars.innerHTML = "";
+
+    // Tick interval based on zoom
+    const stepMin = arch.zoom === 1 ? 60 : arch.zoom === 4 ? 15 : 5;
+    for (let m = 0; m <= 1440; m += stepMin) {
+      const sec = m * 60;
+      const y = secToY(sec, totalH);
+      const tick = document.createElement("div");
+      const isMajor = m % 60 === 0;
+      tick.className = `arch-tl-tick ${isMajor ? "major" : ""}`;
+      tick.style.top = `${y}px`;
+      if (m < 1440) {
+        tick.textContent = `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
+      }
+      ruler.appendChild(tick);
+    }
+
+    // Render segments
+    let totalRecSec = 0;
+    for (const seg of arch.segments) {
+      const yTop = secToY(seg.end, totalH);
+      const yBot = secToY(seg.start, totalH);
+      const h = Math.max(2, yBot - yTop);
+      const el = document.createElement("div");
+      el.className = `arch-tl-seg ${seg.type === "motion" ? "motion" : "continuous"}`;
+      el.style.top = `${yTop}px`;
+      el.style.height = `${h}px`;
+      bars.appendChild(el);
+      if (seg.type !== "motion") totalRecSec += seg.end - seg.start;
+    }
+
+    if (summary) {
+      if (arch.segments.length === 0) {
+        summary.textContent = "Нет записей";
+      } else {
+        const hrs = (totalRecSec / 3600).toFixed(1);
+        summary.textContent = `${arch.segments.length} фрагм.${totalRecSec > 0 ? ` · ~${hrs}ч` : ""}`;
+      }
+    }
+
+    if (arch.currentSec !== null) {
+      updatePlayheadPosition(arch.currentSec);
+    }
+  }
+
+  function updatePlayheadPosition(sec) {
+    const track = $("#arch-timeline-track");
+    const ph = $("#arch-tl-playhead");
+    const tag = $("#arch-tl-playhead-tag");
+    if (!track || !ph || !tag) return;
+    if (sec === null || sec === undefined) {
+      ph.classList.add("hidden");
+      return;
+    }
+    const totalH = track.clientHeight || trackHeightPx();
+    const y = secToY(sec, totalH);
+    ph.style.top = `${y}px`;
+    tag.textContent = secToHMS(sec);
+    ph.classList.remove("hidden");
+  }
+
+  function scrollTimelineToSec(sec) {
+    const scrollEl = $("#arch-timeline-scroll");
+    const track = $("#arch-timeline-track");
+    if (!scrollEl || !track || sec === null) return;
+    const totalH = track.clientHeight || trackHeightPx();
+    const y = secToY(sec, totalH);
+    scrollEl.scrollTop = Math.max(0, y - scrollEl.clientHeight * 0.35);
+  }
+
+  // ---------- Load Camera / Date / Play ----------
+  async function selectCamera(camId) {
+    const cam = arch.cameras.find((c) => c.id === camId);
+    if (!cam) return;
+    arch.selectedCamId = cam.id;
+    stopVideo();
+    renderArchiveSidebar();
+
+    $("#archive-cam-title").textContent = `${cam.recorder_name} — ${cam.name}`;
+    const badge = $("#archive-cam-badge");
+    badge.classList.remove("hidden", "green", "amber", "gray");
+    if (cam.archive_support === "full") {
+      badge.classList.add("green");
+      badge.textContent = cam.archive_driver === "devline" ? "Линия MP4" : cam.archive_driver === "altcam_longse" ? "AltCam H.264" : cam.archive_driver.toUpperCase();
+    } else {
+      badge.classList.add("amber");
+      badge.textContent = "Частично";
+    }
+
+    // Quality toggle only for DevLine when HD is allowed
+    const qBtn = $("#arch-btn-quality");
+    const showQuality = cam.archive_driver === "devline" && canHd();
+    qBtn.classList.toggle("hidden", !showQuality);
+    if (!canHd()) arch.quality = "sub";
+    qBtn.textContent = arch.quality === "main" ? "HD" : "SD";
+
+    // Download button strictly gated by allow_archive_download
+    $("#arch-btn-download").classList.toggle("hidden", !canDownload());
+
+    setOverlay("Загрузка календаря и шкалы времени...");
+    const days = await loadCalendarDays(cam.id, arch.calYear, arch.calMonth);
+
+    // If selected date has no recordings, jump to the latest recorded day in this month
+    const curD = Number(arch.selectedDate.split("-")[2]);
+    const sameMonth =
+      Number(arch.selectedDate.split("-")[0]) === arch.calYear &&
+      Number(arch.selectedDate.split("-")[1]) === arch.calMonth;
+    if ((!sameMonth || !days.has(curD)) && days.size > 0) {
+      const latestDay = Math.max(...Array.from(days));
+      arch.selectedDate = `${arch.calYear}-${pad(arch.calMonth)}-${pad(latestDay)}`;
+      renderCalendar();
+    }
+
+    await selectDate(arch.selectedDate);
+  }
+
+  async function selectDate(isoDate) {
+    arch.selectedDate = isoDate;
+    const [y, m] = isoDate.split("-").map(Number);
+    if (y !== arch.calYear || m !== arch.calMonth) {
+      arch.calYear = y;
+      arch.calMonth = m;
+      if (arch.selectedCamId) await loadCalendarDays(arch.selectedCamId, y, m);
+    } else {
+      renderCalendar();
+    }
+
+    if (!arch.selectedCamId) return;
+    stopVideo();
+    arch.segments = [];
+    renderTimeline();
+    setOverlay("Загрузка таймлайна...");
+
+    try {
+      const res = await api(`/api/archive/${arch.selectedCamId}/timeline?date=${isoDate}`);
+      arch.segments = (res && res.segments) || [];
+      renderTimeline();
+
+      if (arch.segments.length === 0) {
+        arch.currentSec = null;
+        updateClockDisplay(null);
+        setOverlay(`Записей за ${fmtDateRu(isoDate)} нет`);
+        return;
+      }
+
+      // Jump to latest recording minus 2 minutes (Frigate UX)
+      const lastSeg = arch.segments[arch.segments.length - 1];
+      const startSec = Math.max(lastSeg.start, lastSeg.end - 120);
+      scrollTimelineToSec(startSec);
+      playFromSecond(startSec);
+    } catch (err) {
+      setOverlay("Ошибка загрузки таймлайна: " + err.message);
+    }
+  }
+
+  function findSegmentAtOrAfter(sec) {
+    if (!arch.segments.length) return null;
+    for (const s of arch.segments) {
+      if (sec >= s.start && sec < s.end) return { sec, seg: s };
+    }
+    // Find nearest next segment, or previous if beyond end
+    for (const s of arch.segments) {
+      if (s.start >= sec) return { sec: s.start, seg: s };
+    }
+    const last = arch.segments[arch.segments.length - 1];
+    return { sec: Math.max(last.start, last.end - 30), seg: last };
+  }
+
+  function playFromSecond(sec, autoSnap = false) {
+    const cam = getSelectedCam();
+    const video = $("#archive-video");
+    if (!cam || !video) return;
+
+    let targetSec = Math.max(0, Math.min(86390, Math.floor(sec)));
+    if (autoSnap && arch.segments.length > 0) {
+      const found = findSegmentAtOrAfter(targetSec);
+      if (found) targetSec = found.sec;
+    }
+
+    arch.playStartSec = targetSec;
+    arch.currentSec = targetSec;
+    updateClockDisplay(targetSec);
+
+    const startParam = `${arch.selectedDate}T${secToHMS(targetSec)}`;
+    const q = canHd() ? arch.quality : "sub";
+    const url = `/api/archive/${cam.id}/stream?start=${encodeURIComponent(startParam)}&duration=${arch.segmentDuration}&quality=${q}&_=${Date.now()}`;
+
+    setOverlay(`Загрузка записи с ${secToHMS(targetSec)}...`);
+    video.pause();
+    video.src = url;
+    video.playbackRate = arch.speed;
+    video.load();
+    video.play().catch(() => {});
+  }
+
+  function seekRelative(deltaSec) {
+    if (arch.currentSec === null) return;
+    const video = $("#archive-video");
+    const targetSec = Math.max(0, Math.min(86390, Math.floor(arch.currentSec + deltaSec)));
+
+    // Instant in-buffer seek if inside currently loaded MP4 chunk!
+    if (
+      video &&
+      arch.playStartSec !== null &&
+      video.buffered &&
+      video.buffered.length > 0
+    ) {
+      const rel = targetSec - arch.playStartSec;
+      const bStart = video.buffered.start(0);
+      const bEnd = video.buffered.end(video.buffered.length - 1);
+      if (rel >= bStart && rel <= bEnd - 1) {
+        video.currentTime = rel;
+        arch.currentSec = targetSec;
+        updateClockDisplay(targetSec);
+        return;
+      }
+    }
+    playFromSecond(targetSec, false);
+  }
+
+  // ---------- Download Modal (Only when allow_archive_download) ----------
+  function openDownloadModal() {
+    if (!canDownload()) return;
+    const cam = getSelectedCam();
+    if (!cam) return;
+    const startHms = secToHMS(arch.currentSec !== null ? arch.currentSec : 0);
+    const openModal = arch.helpers && arch.helpers.openModal;
+    const closeModal = arch.helpers && arch.helpers.closeModal;
+    if (!openModal) return;
+
+    openModal(
+      `Скачать фрагмент архива — ${cam.name}`,
+      `
+      <form id="arch-dl-form">
+        <div class="form-row">
+          <label>Дата
+            <input type="date" name="date" value="${esc(arch.selectedDate)}" required />
+          </label>
+          <label>Время начала
+            <input type="time" name="time" step="1" value="${esc(startHms)}" required />
+          </label>
+        </div>
+        <div class="form-row">
+          <label>Длительность фрагмента
+            <select name="duration">
+              <option value="30">30 секунд</option>
+              <option value="60" selected>1 минута</option>
+              <option value="180">3 минуты</option>
+              <option value="300">5 минут</option>
+              <option value="600">10 минут</option>
+              <option value="900">15 минут</option>
+              <option value="1800">30 минут</option>
+            </select>
+          </label>
+          ${
+            cam.archive_driver === "devline" && canHd()
+              ? `<label>Качество
+                   <select name="quality">
+                     <option value="main" selected>HD (основной)</option>
+                     <option value="sub">SD (субпоток)</option>
+                   </select>
+                 </label>`
+              : `<label>Формат
+                   <input type="text" value="MP4 (без перекодирования)" disabled />
+                 </label>`
+          }
+        </div>
+        <p class="muted small-text" style="margin-top:4px">
+          Видео скачивается напрямую с регистратора на ваш компьютер. Записи на регистраторе не изменяются и не удаляются.
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">Отмена</button>
+          <button type="submit" class="btn primary">⬇ Скачать MP4</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        body.querySelector("#arch-dl-form").onsubmit = (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const dVal = fd.get("date");
+          let tVal = String(fd.get("time") || "00:00:00");
+          if (tVal.length === 5) tVal += ":00";
+          const dur = Number(fd.get("duration")) || 60;
+          const q = fd.get("quality") || (canHd() ? "main" : "sub");
+          const startParam = `${dVal}T${tVal}`;
+          const url = `/api/archive/${cam.id}/download?start=${encodeURIComponent(startParam)}&duration=${dur}&quality=${q}`;
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          closeModal();
+          toast("Скачивание фрагмента MP4 началось...");
+        };
+      }
+    );
+  }
+
+  // ---------- Wire Events Once ----------
+  function initEvents() {
+    if (arch.initialized) return;
+    arch.initialized = true;
+
+    const video = $("#archive-video");
+    const videoWrap = $("#archive-video-wrap");
+    const zoomResetBtn = $("#arch-btn-zoom-reset");
+
+    video.addEventListener("playing", () => {
+      setOverlay(null);
+      video.playbackRate = arch.speed;
+      updatePlayBtn();
+    });
+    video.addEventListener("pause", updatePlayBtn);
+    video.addEventListener("waiting", () => {
+      if (arch.playStartSec !== null) setOverlay("Буферизация...");
+    });
+    video.addEventListener("canplay", () => {
+      setOverlay(null);
+    });
+    video.addEventListener("error", () => {
+      if (arch.playStartSec !== null) {
+        setOverlay("Не удалось загрузить видео на выбранное время — попробуйте другой участок таймлайна");
+      }
+    });
+    video.addEventListener("timeupdate", () => {
+      if (arch.playStartSec === null || Number.isNaN(video.currentTime)) return;
+      arch.currentSec = Math.min(86399, arch.playStartSec + video.currentTime);
+      updateClockDisplay(arch.currentSec);
+    });
+    video.addEventListener("ended", () => {
+      if (arch.playStartSec === null) return;
+      const nextSec = Math.floor(arch.playStartSec + Math.max(10, video.currentTime || arch.segmentDuration));
+      if (nextSec < 86380) {
+        const nextSeg = findSegmentAtOrAfter(nextSec);
+        if (nextSeg && nextSeg.sec > arch.playStartSec + 2) {
+          playFromSecond(nextSeg.sec, false);
+        }
+      }
+    });
+
+    // Transport buttons
+    $("#arch-btn-play").onclick = () => {
+      if (!video.src) {
+        if (arch.currentSec !== null) playFromSecond(arch.currentSec);
+        return;
+      }
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    };
+    $("#arch-btn-back30").onclick = () => seekRelative(-30);
+    $("#arch-btn-back10").onclick = () => seekRelative(-10);
+    $("#arch-btn-fwd10").onclick = () => seekRelative(10);
+    $("#arch-btn-fwd30").onclick = () => seekRelative(30);
+
+    // Speed buttons
+    $$("#arch-speed-group button").forEach((btn) => {
+      btn.onclick = () => {
+        arch.speed = Number(btn.dataset.speed) || 1;
+        $$("#arch-speed-group button").forEach((b) => b.classList.toggle("active", b === btn));
+        video.playbackRate = arch.speed;
+      };
+    });
+
+    // Quality toggle
+    $("#arch-btn-quality").onclick = () => {
+      if (!canHd()) return;
+      arch.quality = arch.quality === "sub" ? "main" : "sub";
+      $("#arch-btn-quality").textContent = arch.quality === "main" ? "HD" : "SD";
+      if (arch.currentSec !== null) playFromSecond(arch.currentSec, false);
+    };
+
+    // Mute toggle
+    video.muted = true;
+    $("#arch-btn-mute").onclick = () => {
+      video.muted = !video.muted;
+      $("#arch-btn-mute").textContent = video.muted ? "🔇" : "🔊";
+    };
+
+    // Screenshot JPG
+    $("#arch-btn-snap").onclick = () => {
+      const cam = getSelectedCam();
+      if (!cam || !video.videoWidth) {
+        toast("Нет активного кадра для снимка");
+        return;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          const safe = String(cam.name).replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, "_");
+          const ts = `${arch.selectedDate}_${secToHMS(arch.currentSec || 0).replace(/:/g, "-")}`;
+          a.download = `${safe}_archive_${ts}.jpg`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 2000);
+          toast(`Снимок архива сохранён (${secToHMS(arch.currentSec || 0)})`);
+        },
+        "image/jpeg",
+        0.92
+      );
+    };
+
+    // Download MP4
+    $("#arch-btn-download").onclick = openDownloadModal;
+
+    // Fullscreen + wheel zoom (1x-6x) & pan
+    const applyZoom = () => {
+      if (arch.dz <= 1.01) {
+        arch.dz = 1;
+        arch.panX = 0;
+        arch.panY = 0;
+        video.style.transform = "";
+        videoWrap.classList.remove("zoomed");
+        zoomResetBtn.classList.add("hidden");
+      } else {
+        const maxX = (videoWrap.clientWidth * (arch.dz - 1)) / (2 * arch.dz);
+        const maxY = (videoWrap.clientHeight * (arch.dz - 1)) / (2 * arch.dz);
+        arch.panX = Math.max(-maxX, Math.min(maxX, arch.panX));
+        arch.panY = Math.max(-maxY, Math.min(maxY, arch.panY));
+        video.style.transform = `scale(${arch.dz.toFixed(2)}) translate(${arch.panX.toFixed(1)}px, ${arch.panY.toFixed(1)}px)`;
+        videoWrap.classList.add("zoomed");
+        zoomResetBtn.textContent = `${arch.dz.toFixed(1)}×`;
+        zoomResetBtn.classList.remove("hidden");
+      }
+    };
+    const isFs = () => document.fullscreenElement === videoWrap;
+    $("#arch-btn-fs").onclick = () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else if (videoWrap.requestFullscreen) videoWrap.requestFullscreen().catch(() => {});
+    };
+    videoWrap.addEventListener("dblclick", () => $("#arch-btn-fs").click());
+    videoWrap.addEventListener(
+      "wheel",
+      (e) => {
+        if (!isFs()) return;
+        e.preventDefault();
+        arch.dz = Math.max(1, Math.min(6, arch.dz + (e.deltaY < 0 ? 0.35 : -0.35)));
+        applyZoom();
+      },
+      { passive: false }
+    );
+    videoWrap.addEventListener("fullscreenchange", () => {
+      if (!isFs() && arch.dz !== 1) {
+        arch.dz = 1;
+        applyZoom();
+      }
+    });
+    videoWrap.addEventListener("mousedown", (e) => {
+      if (arch.dz <= 1 || e.target === zoomResetBtn) return;
+      arch.panning = true;
+      arch.panStartX = e.clientX - arch.panX * arch.dz;
+      arch.panStartY = e.clientY - arch.panY * arch.dz;
+      e.preventDefault();
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!arch.panning) return;
+      arch.panX = (e.clientX - arch.panStartX) / arch.dz;
+      arch.panY = (e.clientY - arch.panStartY) / arch.dz;
+      applyZoom();
+    });
+    window.addEventListener("mouseup", () => {
+      arch.panning = false;
+    });
+    zoomResetBtn.onclick = () => {
+      arch.dz = 1;
+      applyZoom();
+    };
+
+    // Calendar month navigation
+    $("#arch-cal-prev").onclick = () => {
+      arch.calMonth -= 1;
+      if (arch.calMonth < 1) {
+        arch.calMonth = 12;
+        arch.calYear -= 1;
+      }
+      renderCalendar();
+      if (arch.selectedCamId) loadCalendarDays(arch.selectedCamId, arch.calYear, arch.calMonth);
+    };
+    $("#arch-cal-next").onclick = () => {
+      arch.calMonth += 1;
+      if (arch.calMonth > 12) {
+        arch.calMonth = 1;
+        arch.calYear += 1;
+      }
+      renderCalendar();
+      if (arch.selectedCamId) loadCalendarDays(arch.selectedCamId, arch.calYear, arch.calMonth);
+    };
+
+    // Timeline Zoom
+    $$("#arch-zoom-group button").forEach((btn) => {
+      btn.onclick = () => {
+        arch.zoom = Number(btn.dataset.zoom) || 1;
+        $$("#arch-zoom-group button").forEach((b) => b.classList.toggle("active", b === btn));
+        renderTimeline();
+        if (arch.currentSec !== null) scrollTimelineToSec(arch.currentSec);
+      };
+    });
+
+    // Jump time input & Latest button
+    $("#arch-jump-time").addEventListener("change", (e) => {
+      const s = hmsToSec(e.target.value);
+      if (s !== null && arch.selectedCamId) {
+        scrollTimelineToSec(s);
+        playFromSecond(s, false);
+      }
+    });
+    $("#arch-btn-latest").onclick = () => {
+      if (!arch.segments.length) return;
+      const last = arch.segments[arch.segments.length - 1];
+      const s = Math.max(last.start, last.end - 60);
+      scrollTimelineToSec(s);
+      playFromSecond(s, false);
+    };
+
+    // Interactive Vertical Timeline Scrubbing (hover + click + drag)
+    const track = $("#arch-timeline-track");
+    const hoverEl = $("#arch-tl-hover");
+    const hoverTag = $("#arch-tl-hover-tag");
+
+    const secFromMouseEvent = (e) => {
+      const rect = track.getBoundingClientRect();
+      const y = e.clientY - rect.top;
+      return { y: Math.max(0, Math.min(rect.height, y)), sec: yToSec(y, rect.height) };
+    };
+
+    track.addEventListener("mousemove", (e) => {
+      const { y, sec } = secFromMouseEvent(e);
+      hoverEl.style.top = `${y}px`;
+      hoverTag.textContent = secToHMS(sec);
+      hoverEl.classList.remove("hidden");
+      if (arch.draggingTl) {
+        arch.currentSec = sec;
+        updateClockDisplay(sec);
+      }
+    });
+    track.addEventListener("mouseleave", () => {
+      hoverEl.classList.add("hidden");
+    });
+    track.addEventListener("mousedown", (e) => {
+      if (!arch.selectedCamId) return;
+      arch.draggingTl = true;
+      const { sec } = secFromMouseEvent(e);
+      arch.currentSec = sec;
+      updateClockDisplay(sec);
+      e.preventDefault();
+    });
+    window.addEventListener("mouseup", (e) => {
+      if (!arch.draggingTl) return;
+      arch.draggingTl = false;
+      if (arch.selectedCamId && arch.currentSec !== null) {
+        playFromSecond(arch.currentSec, false);
+      }
+    });
+  }
+
+  window.CCTVArchive = {
+    init(helpers) {
+      arch.helpers = helpers;
+      initEvents();
+    },
+    async open({ user, cameras, cameraId = null }) {
+      initEvents();
+      arch.user = user;
+      arch.cameras = cameras || [];
+      renderArchiveSidebar();
+      renderCalendar();
+
+      // Choose target camera: requested cameraId, or previous selection, or first archive-capable camera
+      let targetId = cameraId || arch.selectedCamId;
+      const isValid = (id) => {
+        const c = arch.cameras.find((x) => x.id === id);
+        return (
+          c &&
+          (user.role === "admin" || c.can_archive) &&
+          (c.archive_support === "full" || c.archive_support === "partial")
+        );
+      };
+      if (!isValid(targetId)) {
+        const firstOk = arch.cameras.find(
+          (c) =>
+            (user.role === "admin" || c.can_archive) &&
+            (c.archive_support === "full" || c.archive_support === "partial")
+        );
+        targetId = firstOk ? firstOk.id : null;
+      }
+
+      if (targetId) {
+        await selectCamera(targetId);
+      } else {
+        stopVideo();
+        setOverlay("Нет доступных камер с поддержкой архива");
+      }
+    },
+    stop() {
+      stopVideo();
+    },
+  };
+})();

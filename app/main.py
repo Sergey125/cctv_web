@@ -20,6 +20,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from archive import (
+    build_archive_stream_response,
+    get_archive_days,
+    get_archive_timeline,
+    probe_recorder_archive,
+)
 from auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
@@ -27,6 +33,7 @@ from auth import (
     load_user_by_token,
     require_admin,
     resolve_user_ttl_seconds,
+    user_can_archive_camera,
     user_can_view_camera,
 )
 from db import (
@@ -48,11 +55,36 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("cctv.app")
 
 
+async def _probe_unknown_recorders_bg():
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT id, host, rtsp_port, username, password, vendor_preset FROM recorders WHERE archive_support = 'unknown' OR archive_support = ''"
+            ).fetchall()
+            recs = [dict(r) for r in rows]
+        for r in recs:
+            res = await probe_recorder_archive(
+                r["host"],
+                r["rtsp_port"],
+                r["username"],
+                decrypt_secret(r["password"]),
+                r["vendor_preset"],
+            )
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE recorders SET archive_support = ?, archive_driver = ?, archive_note = ? WHERE id = ?",
+                    (res["archive_support"], res["archive_driver"], res["archive_note"], r["id"]),
+                )
+    except Exception as exc:
+        logger.debug("Background archive probe error: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
+    asyncio.create_task(_probe_unknown_recorders_bg())
     yield
 
 
@@ -141,8 +173,11 @@ class RoleIn(BaseModel):
     rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
     allow_reorder: bool = True
     allow_fullscreen: bool = True
+    allow_archive: bool = False
+    allow_archive_download: bool = False
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
+    archive_camera_ids: List[int] = []
 
 
 class UserCreate(BaseModel):
@@ -155,8 +190,12 @@ class UserCreate(BaseModel):
     is_active: bool = True
     allow_hd: bool = True
     rename_mode: str = Field(default="none", pattern="^(none|personal|global)$")
+    allow_archive: bool = False
+    allow_archive_download: bool = False
+    archive_override: Optional[int] = None
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
+    archive_camera_ids: List[int] = []
 
 
 class UserUpdate(BaseModel):
@@ -169,8 +208,13 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
     allow_hd: Optional[bool] = None
     rename_mode: Optional[str] = Field(default=None, pattern="^(none|personal|global)$")
+    allow_archive: Optional[bool] = None
+    allow_archive_download: Optional[bool] = None
+    archive_override: Optional[int] = None
+    clear_archive_override: bool = False
     session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
     camera_ids: Optional[List[int]] = None
+    archive_camera_ids: Optional[List[int]] = None
 
 
 # ---------- Pages ----------
@@ -356,7 +400,11 @@ def list_my_cameras(user=Depends(get_current_user)):
                        c.name AS global_name,
                        c.channel, c.enabled, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
-                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+                       COALESCE(r.archive_support, 'none') AS archive_support,
+                       COALESCE(r.archive_driver, '') AS archive_driver,
+                       COALESCE(r.archive_note, '') AS archive_note,
+                       1 AS can_archive
                 FROM cameras c
                 LEFT JOIN recorders r ON r.id = c.recorder_id
                 LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
@@ -367,6 +415,7 @@ def list_my_cameras(user=Depends(get_current_user)):
             ).fetchall()
         else:
             custom_role_id = user.get("custom_role_id")
+            user_arch_allowed = 1 if user.get("allow_archive") else 0
             rows = conn.execute(
                 """
                 SELECT DISTINCT c.id, c.recorder_id,
@@ -374,7 +423,14 @@ def list_my_cameras(user=Depends(get_current_user)):
                        c.name AS global_name,
                        c.channel, c.enabled, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
-                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+                       COALESCE(r.archive_support, 'none') AS archive_support,
+                       COALESCE(r.archive_driver, '') AS archive_driver,
+                       COALESCE(r.archive_note, '') AS archive_note,
+                       CASE WHEN ? = 1 AND (
+                           EXISTS (SELECT 1 FROM user_camera_permissions p2 WHERE p2.user_id = ? AND p2.camera_id = c.id AND p2.allow_archive = 1)
+                           OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM role_camera_permissions rp2 WHERE rp2.role_id = ? AND rp2.camera_id = c.id AND rp2.allow_archive = 1))
+                       ) THEN 1 ELSE 0 END AS can_archive
                 FROM cameras c
                 LEFT JOIN recorders r ON r.id = c.recorder_id
                 LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
@@ -384,7 +440,16 @@ def list_my_cameras(user=Depends(get_current_user)):
                 )
                 ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
                 """,
-                (user["id"], user["id"], custom_role_id, custom_role_id),
+                (
+                    user_arch_allowed,
+                    user["id"],
+                    custom_role_id,
+                    custom_role_id,
+                    user["id"],
+                    user["id"],
+                    custom_role_id,
+                    custom_role_id,
+                ),
             ).fetchall()
     return rows_to_list(rows)
 
@@ -519,6 +584,111 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
         raise
     except Exception:
         raise HTTPException(status_code=502, detail="go2rtc недоступен")
+
+
+# ---------- Direct NVR Archive Endpoints (No Server Recording, No Deletion) ----------
+
+def _load_archive_camera_and_recorder(user: Dict[str, Any], camera_id: int, require_download: bool = False):
+    if not user_can_archive_camera(user, camera_id):
+        raise HTTPException(status_code=403, detail="У вас нет прав на просмотр архива этой камеры")
+    if require_download and not user.get("allow_archive_download") and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="У вас нет прав на скачивание записей из архива")
+
+    with get_db() as conn:
+        cam = conn.execute(
+            "SELECT id, recorder_id, name, channel FROM cameras WHERE id = ? AND enabled = 1",
+            (camera_id,),
+        ).fetchone()
+        if not cam or not cam["recorder_id"]:
+            raise HTTPException(status_code=400, detail="Архив доступен только для камер, привязанных к регистратору")
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (cam["recorder_id"],)).fetchone()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Регистратор не найден")
+    rec_dict = dict(rec)
+    if rec_dict.get("archive_support") not in ("full", "partial") or not rec_dict.get("archive_driver"):
+        raise HTTPException(
+            status_code=400,
+            detail=rec_dict.get("archive_note") or "Этот регистратор не поддерживает просмотр архива",
+        )
+    return dict(cam), rec_dict, decrypt_secret(rec_dict.get("password"))
+
+
+@app.get("/api/archive/{camera_id}/days")
+async def archive_days(
+    camera_id: int,
+    year: int = Query(ge=2000, le=2100),
+    month: int = Query(ge=1, le=12),
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
+    try:
+        days = await get_archive_days(rec, plain_pass, int(cam["channel"]), year, month)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка запроса календаря архива: {exc}")
+    return {"year": year, "month": month, "days": days, "driver": rec["archive_driver"]}
+
+
+@app.get("/api/archive/{camera_id}/timeline")
+async def archive_timeline(
+    camera_id: int,
+    date: str = Query(min_length=10, max_length=10),
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
+    try:
+        return await get_archive_timeline(rec, plain_pass, int(cam["channel"]), date)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки таймлайна архива: {exc}")
+
+
+@app.get("/api/archive/{camera_id}/stream")
+async def archive_stream(
+    camera_id: int,
+    start: str = Query(min_length=16, max_length=32),
+    duration: int = Query(default=300, ge=5, le=1800),
+    quality: str = Query(default="sub"),
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
+    can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
+    eff_q = quality if can_hd else "sub"
+    return build_archive_stream_response(
+        rec,
+        plain_pass,
+        cam["name"],
+        int(cam["channel"]),
+        start,
+        duration_sec=duration,
+        quality=eff_q,
+        download=False,
+    )
+
+
+@app.get("/api/archive/{camera_id}/download")
+async def archive_download(
+    camera_id: int,
+    start: str = Query(min_length=16, max_length=32),
+    duration: int = Query(default=60, ge=5, le=1800),
+    quality: str = Query(default="main"),
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id, require_download=True)
+    can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
+    eff_q = quality if can_hd else "sub"
+    return build_archive_stream_response(
+        rec,
+        plain_pass,
+        cam["name"],
+        int(cam["channel"]),
+        start,
+        duration_sec=duration,
+        quality=eff_q,
+        download=True,
+    )
 
 
 # ---------- Admin: Presets ----------
@@ -730,12 +900,22 @@ def list_recorders(_=Depends(require_admin)):
 
 
 @app.post("/api/admin/recorders")
-def create_recorder(body: RecorderIn, _=Depends(require_admin)):
+async def create_recorder(body: RecorderIn, _=Depends(require_admin)):
+    probe = await probe_recorder_archive(
+        body.host.strip(),
+        body.rtsp_port,
+        body.username,
+        body.password,
+        body.vendor_preset,
+    )
     with get_db() as conn:
         cur = conn.execute(
             """
-            INSERT INTO recorders (name, host, rtsp_port, username, password, vendor_preset, custom_main_tpl, custom_sub_tpl)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO recorders (
+                name, host, rtsp_port, username, password, vendor_preset,
+                custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.name.strip(),
@@ -746,10 +926,36 @@ def create_recorder(body: RecorderIn, _=Depends(require_admin)):
                 body.vendor_preset,
                 body.custom_main_tpl,
                 body.custom_sub_tpl,
+                probe["archive_support"],
+                probe["archive_driver"],
+                probe["archive_note"],
             ),
         )
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (cur.lastrowid,)).fetchone()
     return _sanitize_recorder(dict(rec))
+
+
+@app.post("/api/admin/recorders/{recorder_id}/probe-archive")
+async def probe_recorder_archive_endpoint(recorder_id: int, _=Depends(require_admin)):
+    with get_db() as conn:
+        rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Регистратор не найден")
+        rec_dict = dict(rec)
+    probe = await probe_recorder_archive(
+        rec_dict["host"],
+        rec_dict["rtsp_port"],
+        rec_dict["username"],
+        decrypt_secret(rec_dict["password"]),
+        rec_dict["vendor_preset"],
+    )
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE recorders SET archive_support = ?, archive_driver = ?, archive_note = ? WHERE id = ?",
+            (probe["archive_support"], probe["archive_driver"], probe["archive_note"], recorder_id),
+        )
+        updated = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
+    return _sanitize_recorder(dict(updated))
 
 
 @app.put("/api/admin/recorders/{recorder_id}")
@@ -773,11 +979,21 @@ async def update_recorder(
             plain_pass = decrypt_secret(existing["password"])
         enc_pass = encrypt_secret(plain_pass)
 
+    probe = await probe_recorder_archive(
+        body.host.strip(),
+        body.rtsp_port,
+        body.username,
+        plain_pass,
+        body.vendor_preset,
+    )
+
+    with get_db() as conn:
         conn.execute(
             """
             UPDATE recorders
             SET name = ?, host = ?, rtsp_port = ?, username = ?, password = ?,
-                vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?
+                vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?,
+                archive_support = ?, archive_driver = ?, archive_note = ?
             WHERE id = ?
             """,
             (
@@ -789,6 +1005,9 @@ async def update_recorder(
                 body.vendor_preset,
                 body.custom_main_tpl,
                 body.custom_sub_tpl,
+                probe["archive_support"],
+                probe["archive_driver"],
+                probe["archive_note"],
                 recorder_id,
             ),
         )
@@ -1117,7 +1336,9 @@ def admin_list_cameras(_=Depends(require_admin)):
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT c.*, COALESCE(r.name, 'Отдельные камеры') AS recorder_name
+            SELECT c.*, COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+                   COALESCE(r.archive_support, 'none') AS archive_support,
+                   COALESCE(r.archive_driver, '') AS archive_driver
             FROM cameras c
             LEFT JOIN recorders r ON r.id = c.recorder_id
             ORDER BY COALESCE(r.id, 999999), c.sort_order, c.channel, c.id
@@ -1263,25 +1484,36 @@ def admin_list_roles(_=Depends(require_admin)):
                 """
             ).fetchall()
         )
-        perms = conn.execute("SELECT role_id, camera_id FROM role_camera_permissions").fetchall()
+        perms = conn.execute("SELECT role_id, camera_id, allow_archive FROM role_camera_permissions").fetchall()
     perm_map: Dict[int, List[int]] = {}
+    arch_map: Dict[int, List[int]] = {}
     for p in perms:
         perm_map.setdefault(p["role_id"], []).append(p["camera_id"])
+        if p["allow_archive"]:
+            arch_map.setdefault(p["role_id"], []).append(p["camera_id"])
     for r in roles:
         r["camera_ids"] = perm_map.get(r["id"], [])
+        r["archive_camera_ids"] = arch_map.get(r["id"], [])
     return roles
 
 
 @app.post("/api/admin/roles")
 def admin_create_role(body: RoleIn, _=Depends(require_admin)):
+    arch_set = set(body.archive_camera_ids)
+    cam_set = set(body.camera_ids) | arch_set
+    eff_allow_arch = 1 if (body.allow_archive or len(arch_set) > 0) else 0
+    eff_allow_dl = 1 if (eff_allow_arch and body.allow_archive_download) else 0
     with get_db() as conn:
         existing = conn.execute("SELECT id FROM roles WHERE name = ?", (body.name.strip(),)).fetchone()
         if existing:
             raise HTTPException(status_code=400, detail="Роль с таким названием уже существует")
         cur = conn.execute(
             """
-            INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen, session_ttl_minutes)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO roles (
+                name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen,
+                allow_archive, allow_archive_download, session_ttl_minutes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.name.strip(),
@@ -1290,20 +1522,26 @@ def admin_create_role(body: RoleIn, _=Depends(require_admin)):
                 body.rename_mode,
                 1 if body.allow_reorder else 0,
                 1 if body.allow_fullscreen else 0,
+                eff_allow_arch,
+                eff_allow_dl,
                 body.session_ttl_minutes,
             ),
         )
         rid = cur.lastrowid
-        for cid in set(body.camera_ids):
+        for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
-                (rid, cid),
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                (rid, cid, 1 if cid in arch_set else 0),
             )
     return {"id": rid, "name": body.name.strip()}
 
 
 @app.put("/api/admin/roles/{role_id}")
 def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
+    arch_set = set(body.archive_camera_ids)
+    cam_set = set(body.camera_ids) | arch_set
+    eff_allow_arch = 1 if (body.allow_archive or len(arch_set) > 0) else 0
+    eff_allow_dl = 1 if (eff_allow_arch and body.allow_archive_download) else 0
     with get_db() as conn:
         existing = conn.execute("SELECT id FROM roles WHERE id = ?", (role_id,)).fetchone()
         if not existing:
@@ -1316,7 +1554,8 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
         conn.execute(
             """
             UPDATE roles
-            SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?, session_ttl_minutes = ?
+            SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?,
+                allow_archive = ?, allow_archive_download = ?, session_ttl_minutes = ?
             WHERE id = ?
             """,
             (
@@ -1326,15 +1565,17 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
                 body.rename_mode,
                 1 if body.allow_reorder else 0,
                 1 if body.allow_fullscreen else 0,
+                eff_allow_arch,
+                eff_allow_dl,
                 body.session_ttl_minutes,
                 role_id,
             ),
         )
         conn.execute("DELETE FROM role_camera_permissions WHERE role_id = ?", (role_id,))
-        for cid in set(body.camera_ids):
+        for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
-                (role_id, cid),
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                (role_id, cid, 1 if cid in arch_set else 0),
             )
     return {"ok": True}
 
@@ -1357,24 +1598,31 @@ def admin_list_users(_=Depends(require_admin)):
             conn.execute(
                 """
                 SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
-                       u.is_active, u.allow_hd, u.rename_mode, u.session_ttl_minutes, u.created_at
+                       u.is_active, u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download,
+                       u.archive_override, u.session_ttl_minutes, u.created_at
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.custom_role_id
                 ORDER BY u.id
                 """
             ).fetchall()
         )
-        perms = conn.execute("SELECT user_id, camera_id FROM user_camera_permissions").fetchall()
-    perm_map = {}
+        perms = conn.execute("SELECT user_id, camera_id, allow_archive FROM user_camera_permissions").fetchall()
+    perm_map: Dict[int, List[int]] = {}
+    arch_map: Dict[int, List[int]] = {}
     for p in perms:
         perm_map.setdefault(p["user_id"], []).append(p["camera_id"])
+        if p["allow_archive"]:
+            arch_map.setdefault(p["user_id"], []).append(p["camera_id"])
     for u in users:
         u["camera_ids"] = perm_map.get(u["id"], [])
+        u["archive_camera_ids"] = arch_map.get(u["id"], [])
     return users
 
 
 @app.post("/api/admin/users")
 def admin_create_user(body: UserCreate, _=Depends(require_admin)):
+    arch_set = set(body.archive_camera_ids)
+    cam_set = set(body.camera_ids) | arch_set
     with get_db() as conn:
         existing = conn.execute(
             "SELECT id FROM users WHERE username = ?", (body.username.strip(),)
@@ -1383,10 +1631,17 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
             raise HTTPException(status_code=400, detail="Пользователь с таким логином уже существует")
         eff_rename = "global" if body.role == "admin" else body.rename_mode
         custom_rid = None if body.role == "admin" else body.custom_role_id
+        eff_arch = 1 if (body.role == "admin" or body.allow_archive or len(arch_set) > 0) else 0
+        eff_arch_dl = 1 if (body.role == "admin" or (eff_arch and body.allow_archive_download)) else 0
+        eff_ov = None if body.role == "admin" else body.archive_override
         cur = conn.execute(
             """
-            INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode, session_ttl_minutes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (
+                username, first_name, last_name, password_hash, role, custom_role_id,
+                is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
+                archive_override, session_ttl_minutes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.username.strip(),
@@ -1398,14 +1653,17 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
                 1 if body.is_active else 0,
                 1 if (body.role == "admin" or body.allow_hd) else 0,
                 eff_rename,
+                eff_arch,
+                eff_arch_dl,
+                eff_ov,
                 body.session_ttl_minutes,
             ),
         )
         uid = cur.lastrowid
-        for cid in set(body.camera_ids):
+        for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
-                (uid, cid),
+                "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                (uid, cid, 1 if cid in arch_set else 0),
             )
     return {"id": uid, "username": body.username.strip(), "role": body.role}
 
@@ -1436,7 +1694,7 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
         if body.role is not None:
             conn.execute("UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
             if body.role == "admin":
-                conn.execute("UPDATE users SET custom_role_id = NULL WHERE id = ?", (user_id,))
+                conn.execute("UPDATE users SET custom_role_id = NULL, archive_override = NULL WHERE id = ?", (user_id,))
         if body.clear_custom_role:
             conn.execute("UPDATE users SET custom_role_id = NULL WHERE id = ?", (user_id,))
         elif body.custom_role_id is not None:
@@ -1447,17 +1705,27 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
             conn.execute("UPDATE users SET allow_hd = ? WHERE id = ?", (1 if body.allow_hd else 0, user_id))
         if body.rename_mode is not None:
             conn.execute("UPDATE users SET rename_mode = ? WHERE id = ?", (body.rename_mode, user_id))
+        if body.allow_archive is not None:
+            conn.execute("UPDATE users SET allow_archive = ? WHERE id = ?", (1 if body.allow_archive else 0, user_id))
+        if body.allow_archive_download is not None:
+            conn.execute("UPDATE users SET allow_archive_download = ? WHERE id = ?", (1 if body.allow_archive_download else 0, user_id))
+        if body.clear_archive_override:
+            conn.execute("UPDATE users SET archive_override = NULL WHERE id = ?", (user_id,))
+        elif body.archive_override is not None:
+            conn.execute("UPDATE users SET archive_override = ? WHERE id = ?", (body.archive_override, user_id))
         if body.session_ttl_minutes is not None:
             conn.execute(
                 "UPDATE users SET session_ttl_minutes = ? WHERE id = ?",
                 (body.session_ttl_minutes, user_id),
             )
-        if body.camera_ids is not None:
+        if body.camera_ids is not None or body.archive_camera_ids is not None:
+            arch_set = set(body.archive_camera_ids or [])
+            cam_set = set(body.camera_ids or []) | arch_set
             conn.execute("DELETE FROM user_camera_permissions WHERE user_id = ?", (user_id,))
-            for cid in set(body.camera_ids):
+            for cid in cam_set:
                 conn.execute(
-                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
-                    (user_id, cid),
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                    (user_id, cid, 1 if cid in arch_set else 0),
                 )
     return {"ok": True}
 
@@ -1534,9 +1802,9 @@ def _build_export_response(passphrase: str = "") -> JSONResponse:
             cameras.append(d)
 
         roles = rows_to_list(conn.execute("SELECT * FROM roles ORDER BY id").fetchall())
-        role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id FROM role_camera_permissions").fetchall())
+        role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id, allow_archive FROM role_camera_permissions").fetchall())
         users = rows_to_list(conn.execute("SELECT * FROM users ORDER BY id").fetchall())
-        permissions = rows_to_list(conn.execute("SELECT user_id, camera_id FROM user_camera_permissions").fetchall())
+        permissions = rows_to_list(conn.execute("SELECT user_id, camera_id, allow_archive FROM user_camera_permissions").fetchall())
         aliases = rows_to_list(conn.execute("SELECT user_id, camera_id, alias FROM user_camera_aliases").fetchall())
         user_layouts = rows_to_list(
             conn.execute("SELECT user_id, grid_size, slots_json, views_json FROM user_layouts").fetchall()
@@ -1622,8 +1890,11 @@ async def _perform_backup_import(body: BackupImportPayload):
             plain_pwd = _backup_decrypt(bf, r.get("password", ""))
             cur = conn.execute(
                 """
-                INSERT INTO recorders (name, host, rtsp_port, username, password, vendor_preset, custom_main_tpl, custom_sub_tpl)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO recorders (
+                    name, host, rtsp_port, username, password, vendor_preset,
+                    custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     r.get("name", "Регистратор"),
@@ -1634,6 +1905,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                     r.get("vendor_preset", "xm"),
                     r.get("custom_main_tpl", ""),
                     r.get("custom_sub_tpl", ""),
+                    r.get("archive_support", "unknown"),
+                    r.get("archive_driver", ""),
+                    r.get("archive_note", ""),
                 ),
             )
             if r.get("id") is not None:
@@ -1667,8 +1941,11 @@ async def _perform_backup_import(body: BackupImportPayload):
         for rl in body.roles:
             cur = conn.execute(
                 """
-                INSERT INTO roles (name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen, session_ttl_minutes)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO roles (
+                    name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen,
+                    allow_archive, allow_archive_download, session_ttl_minutes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rl["name"],
@@ -1677,6 +1954,8 @@ async def _perform_backup_import(body: BackupImportPayload):
                     rl.get("rename_mode", "none"),
                     1 if rl.get("allow_reorder", 1) else 0,
                     1 if rl.get("allow_fullscreen", 1) else 0,
+                    1 if rl.get("allow_archive", 0) else 0,
+                    1 if rl.get("allow_archive_download", 0) else 0,
                     int(rl.get("session_ttl_minutes", 10080)),
                 ),
             )
@@ -1688,8 +1967,8 @@ async def _perform_backup_import(body: BackupImportPayload):
             nc = cam_id_map.get(int(rp["camera_id"])) if rp.get("camera_id") is not None else None
             if nr and nc:
                 conn.execute(
-                    "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id) VALUES (?, ?)",
-                    (nr, nc),
+                    "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                    (nr, nc, 1 if rp.get("allow_archive", 0) else 0),
                 )
 
         user_id_map: Dict[int, int] = {}
@@ -1698,8 +1977,12 @@ async def _perform_backup_import(body: BackupImportPayload):
             new_rid = role_id_map.get(int(old_rid)) if old_rid is not None else None
             cur = conn.execute(
                 """
-                INSERT INTO users (username, first_name, last_name, password_hash, role, custom_role_id, is_active, allow_hd, rename_mode, session_ttl_minutes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO users (
+                    username, first_name, last_name, password_hash, role, custom_role_id,
+                    is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
+                    archive_override, session_ttl_minutes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     u["username"],
@@ -1711,6 +1994,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if u.get("is_active", 1) else 0,
                     1 if u.get("allow_hd", 1) else 0,
                     u.get("rename_mode", "none"),
+                    1 if u.get("allow_archive", 0) else 0,
+                    1 if u.get("allow_archive_download", 0) else 0,
+                    u.get("archive_override"),
                     int(u.get("session_ttl_minutes", 10080)),
                 ),
             )
@@ -1722,8 +2008,8 @@ async def _perform_backup_import(body: BackupImportPayload):
             nc = cam_id_map.get(int(p["camera_id"])) if p.get("camera_id") is not None else None
             if nu and nc:
                 conn.execute(
-                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id) VALUES (?, ?)",
-                    (nu, nc),
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
+                    (nu, nc, 1 if p.get("allow_archive", 0) else 0),
                 )
 
         for a in body.aliases:

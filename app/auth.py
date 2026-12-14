@@ -72,12 +72,15 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, u.is_active,
-                   u.allow_hd, u.rename_mode, u.session_ttl_minutes, u.created_at,
+                   u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.archive_override,
+                   u.session_ttl_minutes, u.created_at,
                    r.name AS custom_role_name,
                    r.allow_hd AS role_allow_hd,
                    r.rename_mode AS role_rename_mode,
                    r.allow_reorder AS role_allow_reorder,
                    r.allow_fullscreen AS role_allow_fullscreen,
+                   r.allow_archive AS role_allow_archive,
+                   r.allow_archive_download AS role_allow_archive_download,
                    r.session_ttl_minutes AS role_session_ttl_minutes
             FROM users u
             LEFT JOIN roles r ON r.id = u.custom_role_id
@@ -94,20 +97,38 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["rename_mode"] = "global"
             user["allow_reorder"] = 1
             user["allow_fullscreen"] = 1
+            user["allow_archive"] = 1
+            user["allow_archive_download"] = 1
         elif user.get("custom_role_id") and user.get("custom_role_name"):
             user["allow_hd"] = user["role_allow_hd"]
             user["rename_mode"] = user["role_rename_mode"]
             user["allow_reorder"] = user["role_allow_reorder"]
             user["allow_fullscreen"] = user["role_allow_fullscreen"]
             user["session_ttl_minutes"] = user["role_session_ttl_minutes"]
+            ov = user.get("archive_override")
+            if ov is not None:
+                user["allow_archive"] = 1 if int(ov) >= 1 else 0
+                user["allow_archive_download"] = 1 if int(ov) >= 2 else 0
+            else:
+                user["allow_archive"] = 1 if user.get("role_allow_archive") else 0
+                user["allow_archive_download"] = 1 if (user["allow_archive"] and user.get("role_allow_archive_download")) else 0
         else:
             user["allow_reorder"] = 1
             user["allow_fullscreen"] = 1
+            ov = user.get("archive_override")
+            if ov is not None:
+                user["allow_archive"] = 1 if int(ov) >= 1 else 0
+                user["allow_archive_download"] = 1 if int(ov) >= 2 else 0
+            else:
+                user["allow_archive"] = 1 if user.get("allow_archive") else 0
+                user["allow_archive_download"] = 1 if (user["allow_archive"] and user.get("allow_archive_download")) else 0
         for k in (
             "role_allow_hd",
             "role_rename_mode",
             "role_allow_reorder",
             "role_allow_fullscreen",
+            "role_allow_archive",
+            "role_allow_archive_download",
             "role_session_ttl_minutes",
         ):
             user.pop(k, None)
@@ -148,3 +169,28 @@ def user_can_view_camera(user: Dict[str, Any], camera_id: int) -> bool:
             (user["id"], camera_id),
         ).fetchone()
         return perm is not None
+
+
+def user_can_archive_camera(user: Dict[str, Any], camera_id: int) -> bool:
+    if not user_can_view_camera(user, camera_id):
+        return False
+    if user["role"] == "admin":
+        return True
+    if not user.get("allow_archive"):
+        return False
+    with get_db() as conn:
+        # Check explicit per-camera archive grant in role or user permissions
+        if user.get("custom_role_id"):
+            rperm = conn.execute(
+                "SELECT allow_archive FROM role_camera_permissions WHERE role_id = ? AND camera_id = ?",
+                (user["custom_role_id"], camera_id),
+            ).fetchone()
+            if rperm is not None and rperm["allow_archive"]:
+                return True
+        uperm = conn.execute(
+            "SELECT allow_archive FROM user_camera_permissions WHERE user_id = ? AND camera_id = ?",
+            (user["id"], camera_id),
+        ).fetchone()
+        if uperm is not None and uperm["allow_archive"]:
+            return True
+    return False

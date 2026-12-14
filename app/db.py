@@ -250,6 +250,8 @@ def init_db():
                 rename_mode TEXT NOT NULL DEFAULT 'none',
                 allow_reorder INTEGER NOT NULL DEFAULT 1,
                 allow_fullscreen INTEGER NOT NULL DEFAULT 1,
+                allow_archive INTEGER NOT NULL DEFAULT 0,
+                allow_archive_download INTEGER NOT NULL DEFAULT 0,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -257,6 +259,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS role_camera_permissions (
                 role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
                 camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                allow_archive INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (role_id, camera_id)
             );
 
@@ -271,6 +274,9 @@ def init_db():
                 is_active INTEGER NOT NULL DEFAULT 1,
                 allow_hd INTEGER NOT NULL DEFAULT 1,
                 rename_mode TEXT NOT NULL DEFAULT 'none',
+                allow_archive INTEGER NOT NULL DEFAULT 0,
+                allow_archive_download INTEGER NOT NULL DEFAULT 0,
+                archive_override INTEGER DEFAULT NULL,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -285,6 +291,9 @@ def init_db():
                 vendor_preset TEXT NOT NULL DEFAULT 'xm',
                 custom_main_tpl TEXT NOT NULL DEFAULT '',
                 custom_sub_tpl TEXT NOT NULL DEFAULT '',
+                archive_support TEXT NOT NULL DEFAULT 'unknown',
+                archive_driver TEXT NOT NULL DEFAULT '',
+                archive_note TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -303,6 +312,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS user_camera_permissions (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                allow_archive INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, camera_id)
             );
 
@@ -337,10 +347,36 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN last_name TEXT NOT NULL DEFAULT ''")
         if "session_ttl_minutes" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN session_ttl_minutes INTEGER NOT NULL DEFAULT 10080")
+        if "allow_archive" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+        if "allow_archive_download" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN allow_archive_download INTEGER NOT NULL DEFAULT 0")
+        if "archive_override" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN archive_override INTEGER DEFAULT NULL")
 
         role_cols = {r[1] for r in conn.execute("PRAGMA table_info(roles)").fetchall()}
         if "session_ttl_minutes" not in role_cols:
             conn.execute("ALTER TABLE roles ADD COLUMN session_ttl_minutes INTEGER NOT NULL DEFAULT 10080")
+        if "allow_archive" not in role_cols:
+            conn.execute("ALTER TABLE roles ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+        if "allow_archive_download" not in role_cols:
+            conn.execute("ALTER TABLE roles ADD COLUMN allow_archive_download INTEGER NOT NULL DEFAULT 0")
+
+        rec_cols = {r[1] for r in conn.execute("PRAGMA table_info(recorders)").fetchall()}
+        if "archive_support" not in rec_cols:
+            conn.execute("ALTER TABLE recorders ADD COLUMN archive_support TEXT NOT NULL DEFAULT 'unknown'")
+        if "archive_driver" not in rec_cols:
+            conn.execute("ALTER TABLE recorders ADD COLUMN archive_driver TEXT NOT NULL DEFAULT ''")
+        if "archive_note" not in rec_cols:
+            conn.execute("ALTER TABLE recorders ADD COLUMN archive_note TEXT NOT NULL DEFAULT ''")
+
+        rcp_cols = {r[1] for r in conn.execute("PRAGMA table_info(role_camera_permissions)").fetchall()}
+        if "allow_archive" not in rcp_cols:
+            conn.execute("ALTER TABLE role_camera_permissions ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+
+        ucp_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_camera_permissions)").fetchall()}
+        if "allow_archive" not in ucp_cols:
+            conn.execute("ALTER TABLE user_camera_permissions ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
 
         # Note: No default admin is auto-seeded anymore.
         # On a fresh database (0 users), the web UI opens the first-run setup wizard.

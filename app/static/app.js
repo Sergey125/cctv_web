@@ -76,9 +76,10 @@
     return data;
   }
 
-  function openModal(title, html, onReady) {
+  function openModal(title, html, onReady, opts = {}) {
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = html;
+    $(".modal-box").classList.toggle("modal-wide", Boolean(opts && opts.wide));
     $("#modal-backdrop").classList.remove("hidden");
     if (onReady) onReady($("#modal-body"));
   }
@@ -86,6 +87,7 @@
   function closeModal() {
     $("#modal-backdrop").classList.add("hidden");
     $("#modal-body").innerHTML = "";
+    $(".modal-box").classList.remove("modal-wide");
   }
 
   $("#modal-close").addEventListener("click", closeModal);
@@ -187,6 +189,7 @@
   // ---------- Auth & Init ----------
   function showSetup() {
     destroyAllPlayers();
+    if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
     $("#app-view").classList.add("hidden");
     $("#login-view").classList.add("hidden");
@@ -196,6 +199,7 @@
 
   function showLogin() {
     destroyAllPlayers();
+    if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
     $("#app-view").classList.add("hidden");
     $("#setup-view").classList.add("hidden");
@@ -206,6 +210,10 @@
 
   function canUseHd() {
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_hd));
+  }
+
+  function canUseArchive() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_archive));
   }
 
   function canReorder() {
@@ -227,11 +235,15 @@
     $("#login-view").classList.add("hidden");
     $("#setup-view").classList.add("hidden");
     $("#app-view").classList.remove("hidden");
+    if (window.CCTVArchive) {
+      window.CCTVArchive.init({ api, showToast, openModal, closeModal });
+    }
     const roleLabel =
       user.role === "admin" ? "Админ" : user.custom_role_name ? user.custom_role_name : "Пользователь";
     const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
     $("#current-user-label").textContent = `${fullName || user.username} (${roleLabel})`;
     $("#nav-admin-btn").classList.toggle("hidden", user.role !== "admin");
+    $("#nav-archive-btn").classList.toggle("hidden", !canUseArchive());
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
     $("#btn-clear-grid").classList.toggle("hidden", !canReorder());
@@ -383,13 +395,31 @@
   });
 
   // ---------- Navigation ----------
-  function switchMainView(view) {
+  async function switchMainView(view, targetCamId = null) {
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $("#view-live").classList.toggle("hidden", view !== "live");
+    $("#view-archive").classList.toggle("hidden", view !== "archive");
     $("#view-admin").classList.toggle("hidden", view !== "admin");
+
+    if (view !== "archive" && window.CCTVArchive) {
+      window.CCTVArchive.stop();
+    }
 
     if (view === "live") {
       loadLiveCameras();
+    } else if (view === "archive") {
+      stopTour();
+      destroyAllPlayers();
+      try {
+        const cams = await api("/api/cameras");
+        state.cameras = cams;
+        state.cameraMap = new Map(cams.map((c) => [c.id, c]));
+        if (window.CCTVArchive) {
+          await window.CCTVArchive.open({ user: state.user, cameras: cams, cameraId: targetCamId });
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
     } else if (view === "admin") {
       stopTour();
       destroyAllPlayers();
@@ -978,6 +1008,7 @@
           item.dataset.camId = cam.id;
           item.title = "Клик — вкл/выкл • Перетащите на любую ячейку сетки";
 
+          const hasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
           item.innerHTML = `
             <span class="status-dot ${st}" id="sb-dot-${cam.id}"></span>
             <span class="cam-item-name">${esc(cam.name)}</span>
@@ -985,9 +1016,18 @@
               ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${isPlaying && curQ === "sub" ? "is-active" : ""}" title="Субпоток (SD)">SD</button>` : ""}
               ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${isPlaying && curQ === "main" ? "is-active" : ""}" title="Основной поток (HD)">HD</button>` : ""}
               <button class="mini-act-btn stop-btn btn-cam-stop" title="Остановить поток">&#9632;</button>
+              ${hasArch ? `<button class="mini-act-btn btn-sb-arch" title="Открыть архив камеры">&#128339;</button>` : ""}
               ${canRename ? `<button class="mini-act-btn btn-sb-rename" title="${renameTitle}">&#9998;</button>` : ""}
             </span>
           `;
+
+          const sbArchBtn = item.querySelector(".btn-sb-arch");
+          if (sbArchBtn) {
+            sbArchBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              switchMainView("archive", cam.id);
+            });
+          }
 
           const sdBtn = item.querySelector(".btn-cam-sd");
           if (sdBtn) {
@@ -1132,6 +1172,7 @@
       slot.quality = effectiveQ;
       const qLabel = effectiveQ === "sub" ? "SD" : "HD";
 
+      const cellHasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
       cell.innerHTML = `
         <div class="cell-video-wrap">
           <video autoplay muted playsinline></video>
@@ -1153,12 +1194,21 @@
           <div class="cell-controls">
             <button class="cam-ctrl-btn btn-play-stop" title="${isPlaying ? "Остановить поток" : "Запустить поток"}">${isPlaying ? "&#9632;" : "&#9654;"}</button>
             ${cam.has_sub && canUseHd() ? `<button class="cam-ctrl-btn btn-q" title="Переключить SD/HD">${qLabel}</button>` : ""}
+            ${cellHasArch ? `<button class="cam-ctrl-btn btn-cell-arch" title="Архив камеры">&#128339;</button>` : ""}
             <button class="cam-ctrl-btn btn-reload" title="Переподключить">&#x21bb;</button>
             ${canFullscreen() ? `<button class="cam-ctrl-btn btn-fs" title="Полный экран">&#x26F6;</button>` : ""}
             ${canReorder() ? `<button class="cam-ctrl-btn danger-mini btn-remove" title="Убрать из ячейки">&times;</button>` : ""}
           </div>
         </div>
       `;
+
+      const cellArchBtn = cell.querySelector(".btn-cell-arch");
+      if (cellArchBtn) {
+        cellArchBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          switchMainView("archive", cam.id);
+        });
+      }
 
       const videoWrap = cell.querySelector(".cell-video-wrap");
       const video = cell.querySelector("video");
@@ -1617,25 +1667,57 @@
 
     for (const rec of state.adminRecorders) {
       const presetLabel = (state.presets[rec.vendor_preset] && state.presets[rec.vendor_preset].label) || rec.vendor_preset;
+      const archSup = rec.archive_support || "unknown";
+      const archBadge =
+        archSup === "full"
+          ? `<span class="badge cyan" title="${esc(rec.archive_note || "")}">Архив: доступен</span>`
+          : archSup === "partial"
+          ? `<span class="badge amber" title="${esc(rec.archive_note || "")}">Архив: частично</span>`
+          : archSup === "none"
+          ? `<span class="badge gray" title="${esc(rec.archive_note || "")}">Только живой</span>`
+          : `<span class="badge gray">Архив: не проверен</span>`;
+
       const card = document.createElement("div");
       card.className = "rec-card";
       card.innerHTML = `
         <div class="rec-card-top">
           <h3>${esc(rec.name)}</h3>
-          <span class="badge blue">${rec.camera_count} кан.</span>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
+            ${archBadge}
+            <span class="badge blue">${rec.camera_count} кан.</span>
+          </div>
         </div>
         <div class="rec-meta">
           <div>Адрес: <b>${esc(rec.host)}:${rec.rtsp_port}</b></div>
           <div>Логин: <b>${esc(rec.username || "—")}</b> • Пароль: <b>${rec.has_password ? "зашифрован" : "не задан"}</b></div>
           <div>Протокол: ${esc(presetLabel)}</div>
+          ${rec.archive_note ? `<div style="font-size:12px;color:${archSup === "full" ? "#67e8f9" : archSup === "partial" ? "#fcd34d" : "var(--muted)"}">Архив: ${esc(rec.archive_note)}</div>` : ""}
         </div>
         <div class="rec-actions">
           <button class="btn small primary btn-auto">Автопоиск каналов</button>
+          <button class="btn small btn-probe-arch" title="Опросить регистратор на поддержку просмотра архива">Проверить архив</button>
           <button class="btn small btn-gen">Вручную (1..N)</button>
           <button class="btn small btn-edit">Изменить</button>
           <button class="btn small danger btn-del">Удалить</button>
         </div>
       `;
+
+      card.querySelector(".btn-probe-arch").onclick = async (e) => {
+        const btn = e.currentTarget;
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "Опрос...";
+        try {
+          const res = await api(`/api/admin/recorders/${rec.id}/probe-archive`, { method: "POST" });
+          showToast(res.archive_note || "Проверка архива завершена");
+          loadAdminData();
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
+      };
 
       card.querySelector(".btn-auto").onclick = async (e) => {
         const btn = e.currentTarget;
@@ -1922,15 +2004,16 @@
             custom_sub_tpl: fd.get("custom_sub_tpl") || "",
           };
           try {
+            let savedRec = null;
             if (isEdit) {
-              await api(`/api/admin/recorders/${rec.id}?rebuild_urls=true`, {
+              savedRec = await api(`/api/admin/recorders/${rec.id}?rebuild_urls=true`, {
                 method: "PUT",
                 body: JSON.stringify(payload),
               });
-              showToast("Регистратор и RTSP-ссылки обновлены");
+              showToast(`Обновлено • ${savedRec.archive_note || "RTSP обновлены"}`);
             } else {
-              await api("/api/admin/recorders", { method: "POST", body: JSON.stringify(payload) });
-              showToast("Регистратор добавлен");
+              savedRec = await api("/api/admin/recorders", { method: "POST", body: JSON.stringify(payload) });
+              showToast(`Регистратор добавлен • ${savedRec.archive_note || ""}`);
             }
             closeModal();
             loadAdminData();
@@ -2135,50 +2218,180 @@
     );
   }
 
-  function buildCameraChecklistHtml(selectedIds) {
-    const selectedSet = new Set(selectedIds || []);
+  function buildCameraChecklistHtml(selectedViewIds, selectedArchIds) {
+    const viewSet = new Set(selectedViewIds || []);
+    const archSet = new Set(selectedArchIds || []);
     const groups = new Map();
     for (const cam of state.adminCameras) {
-      if (!groups.has(cam.recorder_name)) groups.set(cam.recorder_name, []);
-      groups.get(cam.recorder_name).push(cam);
+      const key = cam.recorder_name || "Отдельные камеры";
+      if (!groups.has(key)) {
+        groups.set(key, {
+          name: key,
+          support: cam.archive_support || "none",
+          cams: [],
+        });
+      }
+      groups.get(key).cams.push(cam);
     }
     if (state.adminCameras.length === 0) {
       return `<p class="muted small-text">Сначала добавьте камеры, чтобы назначать права.</p>`;
     }
-    let html = "";
-    for (const [recName, cams] of groups.entries()) {
-      const items = cams
-        .map(
-          (c) => `
-          <label class="perm-item">
-            <input type="checkbox" class="cam-perm-cb" value="${c.id}" ${selectedSet.has(c.id) ? "checked" : ""} />
-            <span>${esc(c.name)}</span>
-          </label>`
-        )
+
+    let html = `
+      <div class="perm-matrix-master">
+        <span class="perm-matrix-master-label">Общие права на все камеры</span>
+        <div class="perm-matrix-cols">
+          <label class="perm-pill-cb" title="Выбрать / снять просмотр для всех камер">
+            <input type="checkbox" class="master-view-cb" />
+            <span>&#128065; Все просмотр</span>
+          </label>
+          <label class="perm-pill-cb arch-pill" title="Выбрать / снять архив для всех камер">
+            <input type="checkbox" class="master-arch-cb" />
+            <span>&#128339; Весь архив</span>
+          </label>
+        </div>
+      </div>
+    `;
+
+    for (const grp of groups.values()) {
+      const recArchBadge =
+        grp.support === "full"
+          ? `<span class="badge cyan" style="font-size:10px;padding:1px 6px">Архив</span>`
+          : grp.support === "partial"
+          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px">Частично</span>`
+          : `<span class="badge gray" style="font-size:10px;padding:1px 6px">Только живой</span>`;
+
+      const rowsHtml = grp.cams
+        .map((c) => {
+          const isArch = archSet.has(c.id);
+          const isView = viewSet.has(c.id) || isArch;
+          const noArch = c.archive_support !== "full" && c.archive_support !== "partial";
+          return `
+            <div class="perm-matrix-row" data-cam-id="${c.id}">
+              <span class="perm-matrix-cam" title="${esc(c.name)}">${esc(c.name)}</span>
+              <div class="perm-matrix-cols">
+                <label class="perm-pill-cb">
+                  <input type="checkbox" class="cam-perm-cb cam-view-cb" value="${c.id}" ${isView ? "checked" : ""} />
+                  <span>Просмотр</span>
+                </label>
+                <label class="perm-pill-cb arch-pill ${noArch ? "no-arch-hint" : ""}" title="${noArch ? "Регистратор пока не поддерживает открытый API архива" : "Доступ к архиву этой камеры"}">
+                  <input type="checkbox" class="cam-arch-cb" value="${c.id}" ${isArch ? "checked" : ""} />
+                  <span>Архив</span>
+                </label>
+              </div>
+            </div>
+          `;
+        })
         .join("");
+
       html += `
         <div class="perm-group">
           <div class="perm-group-header">
-            <span>${esc(recName)}</span>
-            <div>
-              <button type="button" class="cam-ctrl-btn btn-sel-all">Все</button>
-              <button type="button" class="cam-ctrl-btn btn-sel-none">Снять</button>
+            <span style="display:inline-flex;align-items:center;gap:6px">${esc(grp.name)} ${recArchBadge}</span>
+            <div class="perm-matrix-cols">
+              <label class="perm-pill-cb">
+                <input type="checkbox" class="grp-view-cb" />
+                <span>Все просмотр</span>
+              </label>
+              <label class="perm-pill-cb arch-pill">
+                <input type="checkbox" class="grp-arch-cb" />
+                <span>Весь архив</span>
+              </label>
             </div>
           </div>
-          <div class="perm-grid">${items}</div>
+          <div class="perm-matrix-list">${rowsHtml}</div>
         </div>
       `;
     }
     return html;
   }
 
-  function wireChecklistGroupButtons(container) {
+  function wireChecklistGroupButtons(container, onAnyArchiveChecked) {
+    const syncMasterAndGroups = () => {
+      const allView = Array.from(container.querySelectorAll(".cam-view-cb"));
+      const allArch = Array.from(container.querySelectorAll(".cam-arch-cb"));
+
+      const setTri = (cb, list) => {
+        if (!cb || list.length === 0) return;
+        const cnt = list.filter((x) => x.checked).length;
+        cb.checked = cnt === list.length;
+        cb.indeterminate = cnt > 0 && cnt < list.length;
+      };
+
+      setTri(container.querySelector(".master-view-cb"), allView);
+      setTri(container.querySelector(".master-arch-cb"), allArch);
+
+      container.querySelectorAll(".perm-group").forEach((grp) => {
+        setTri(grp.querySelector(".grp-view-cb"), Array.from(grp.querySelectorAll(".cam-view-cb")));
+        setTri(grp.querySelector(".grp-arch-cb"), Array.from(grp.querySelectorAll(".cam-arch-cb")));
+      });
+    };
+
+    const masterView = container.querySelector(".master-view-cb");
+    const masterArch = container.querySelector(".master-arch-cb");
+    if (masterView) {
+      masterView.onchange = () => {
+        const v = masterView.checked;
+        container.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = v));
+        if (!v) container.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+        syncMasterAndGroups();
+      };
+    }
+    if (masterArch) {
+      masterArch.onchange = () => {
+        const v = masterArch.checked;
+        container.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = v));
+        if (v) {
+          container.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
+          if (onAnyArchiveChecked) onAnyArchiveChecked();
+        }
+        syncMasterAndGroups();
+      };
+    }
+
     container.querySelectorAll(".perm-group").forEach((grp) => {
-      grp.querySelector(".btn-sel-all").onclick = () =>
-        grp.querySelectorAll(".cam-perm-cb").forEach((cb) => (cb.checked = true));
-      grp.querySelector(".btn-sel-none").onclick = () =>
-        grp.querySelectorAll(".cam-perm-cb").forEach((cb) => (cb.checked = false));
+      const gv = grp.querySelector(".grp-view-cb");
+      const ga = grp.querySelector(".grp-arch-cb");
+      if (gv) {
+        gv.onchange = () => {
+          const v = gv.checked;
+          grp.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = v));
+          if (!v) grp.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+          syncMasterAndGroups();
+        };
+      }
+      if (ga) {
+        ga.onchange = () => {
+          const v = ga.checked;
+          grp.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = v));
+          if (v) {
+            grp.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
+            if (onAnyArchiveChecked) onAnyArchiveChecked();
+          }
+          syncMasterAndGroups();
+        };
+      }
     });
+
+    container.querySelectorAll(".perm-matrix-row").forEach((row) => {
+      const vcb = row.querySelector(".cam-view-cb");
+      const acb = row.querySelector(".cam-arch-cb");
+      if (vcb && acb) {
+        vcb.onchange = () => {
+          if (!vcb.checked) acb.checked = false;
+          syncMasterAndGroups();
+        };
+        acb.onchange = () => {
+          if (acb.checked) {
+            vcb.checked = true;
+            if (onAnyArchiveChecked) onAnyArchiveChecked();
+          }
+          syncMasterAndGroups();
+        };
+      }
+    });
+
+    syncMasterAndGroups();
   }
 
   const SESSION_TTL_OPTIONS = [
@@ -2212,7 +2425,7 @@
     const wrap = $("#roles-list");
     wrap.innerHTML = "";
     if (state.adminRoles.length === 0) {
-      wrap.innerHTML = `<div class="muted">Ролей-заготовок пока нет. Нажмите «+ Создать роль», чтобы сделать шаблон камер и прав.</div>`;
+      wrap.innerHTML = `<div class="muted">Ролей-заготовок пока нет. Нажмите «+ Создать роль», чтобы сделать шаблон камер, архива и прав.</div>`;
       return;
     }
 
@@ -2223,8 +2436,10 @@
           : r.rename_mode === "personal"
           ? "Имя: своё"
           : "Без переименования";
+      const archCount = Array.isArray(r.archive_camera_ids) ? r.archive_camera_ids.length : 0;
+      const hasArch = Boolean(r.allow_archive);
       const card = document.createElement("div");
-      card.className = "rec-card";
+      card.className = `rec-card role-card-rich ${hasArch ? "has-archive" : ""}`;
       card.innerHTML = `
         <div class="rec-card-top">
           <h3>${esc(r.name)}</h3>
@@ -2233,9 +2448,10 @@
         ${r.description ? `<div class="muted small-text">${esc(r.description)}</div>` : ""}
         <div style="display:flex;gap:5px;flex-wrap:wrap">
           <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD разрешён" : "Только SD"}</span>
+          <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `Архив: ${archCount} кам.` : "Без архива"}</span>
+          ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? "Скачивание MP4: да" : "Только просмотр"}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
-          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Перемещение: да" : "Перемещение: нет"}</span>
-          <span class="badge ${r.allow_fullscreen ? "green" : "gray"}">${r.allow_fullscreen ? "Полный экран: да" : "Полный экран: нет"}</span>
+          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Сетка: да" : "Сетка: фикс."}</span>
           <span class="badge gray">Сессия: ${formatTtlLabel(r.session_ttl_minutes)}</span>
         </div>
         <div class="rec-actions">
@@ -2261,45 +2477,94 @@
   $("#btn-add-role").addEventListener("click", () => openRoleModal(null));
 
   function openRoleModal(r) {
-    const permsHtml = buildCameraChecklistHtml(r ? r.camera_ids : []);
+    const permsHtml = buildCameraChecklistHtml(r ? r.camera_ids : [], r ? r.archive_camera_ids : []);
     openModal(
-      r ? `Редактировать роль: ${r.name}` : "Новая роль (заготовка)",
+      r ? `Редактировать роль: ${r.name}` : "Новая роль (группа доступа)",
       `
       <form id="role-form">
-        <label>Название роли
-          <input type="text" name="name" value="${esc(r ? r.name : "")}" placeholder="Например: Охрана / Склад / Руководитель" required />
-        </label>
-        <label>Описание (опционально)
-          <input type="text" name="description" value="${esc(r ? r.description : "")}" placeholder="Краткое описание прав" />
-        </label>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">
-          <label class="perm-item">
-            <input type="checkbox" name="allow_hd" ${!r || r.allow_hd ? "checked" : ""} />
-            Разрешить HD-поток и переключение SD ↔ HD
+        <div class="form-row">
+          <label>Название роли / группы
+            <input type="text" name="name" value="${esc(r ? r.name : "")}" placeholder="Например: Охрана / Просмотр архива" required />
           </label>
-          <label class="perm-item">
-            <input type="checkbox" name="allow_reorder" ${!r || r.allow_reorder ? "checked" : ""} />
-            Разрешить перетаскивание камер и изменение раскладки сетки
-          </label>
-          <label class="perm-item">
-            <input type="checkbox" name="allow_fullscreen" ${!r || r.allow_fullscreen ? "checked" : ""} />
-            Разрешить полноэкранный режим
+          <label>Описание (опционально)
+            <input type="text" name="description" value="${esc(r ? r.description : "")}" placeholder="Краткое описание прав" />
           </label>
         </div>
+
+        <div class="rbac-section-title">Права и возможности</div>
+        <div class="perm-switch-grid">
+          <label class="perm-switch-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">HD-поток (SD ↔ HD)</span>
+              <span class="perm-switch-sub">Переключение качества видео</span>
+            </span>
+            <span class="ui-switch">
+              <input type="checkbox" name="allow_hd" ${!r || r.allow_hd ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
+
+          <label class="perm-switch-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">Управление сеткой</span>
+              <span class="perm-switch-sub">Перетаскивание камер и раскладка</span>
+            </span>
+            <span class="ui-switch">
+              <input type="checkbox" name="allow_reorder" ${!r || r.allow_reorder ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
+
+          <label class="perm-switch-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">Полный экран</span>
+              <span class="perm-switch-sub">Разворачивание и зум колесом</span>
+            </span>
+            <span class="ui-switch">
+              <input type="checkbox" name="allow_fullscreen" ${!r || r.allow_fullscreen ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
+
+          <label class="perm-switch-card accent-archive">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">&#128339; Доступ к архиву (общий)</span>
+              <span class="perm-switch-sub">Открывает раздел «Архив» и таймлайн</span>
+            </span>
+            <span class="ui-switch cyan">
+              <input type="checkbox" name="allow_archive" id="role-allow-arch" ${r && r.allow_archive ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
+
+          <label class="perm-switch-card accent-archive" id="role-dl-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">&#11015; Скачивание записей (MP4)</span>
+              <span class="perm-switch-sub">Экспорт клипов (удаление запрещено всем)</span>
+            </span>
+            <span class="ui-switch cyan">
+              <input type="checkbox" name="allow_archive_download" id="role-allow-arch-dl" ${r && r.allow_archive_download ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
+        </div>
+
         <div class="form-row">
-          <label style="margin-bottom:12px">Переименование камер
+          <label style="margin-bottom:8px">Переименование камер
             <select name="rename_mode">
               <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
               <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
               <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
             </select>
           </label>
-          <label style="margin-bottom:12px">Время сессии
+          <label style="margin-bottom:8px">Время сессии
             <select name="session_ttl_minutes">${buildTtlOptionsHtml(r ? r.session_ttl_minutes : 10080)}</select>
           </label>
         </div>
-        <div style="font-size:13px;color:var(--muted);margin-bottom:6px">Камеры в этой роли:</div>
+
+        <div class="rbac-section-title">Камеры: Просмотр и Архив</div>
         ${permsHtml}
+
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">Отмена</button>
           <button type="submit" class="btn primary">Сохранить роль</button>
@@ -2308,20 +2573,42 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
-        wireChecklistGroupButtons(body);
+        const archCb = body.querySelector("#role-allow-arch");
+        const dlCb = body.querySelector("#role-allow-arch-dl");
+        const dlCard = body.querySelector("#role-dl-card");
+
+        const syncArchUi = () => {
+          dlCb.disabled = !archCb.checked;
+          if (!archCb.checked) dlCb.checked = false;
+          dlCard.style.opacity = archCb.checked ? "1" : "0.45";
+        };
+        archCb.onchange = syncArchUi;
+        syncArchUi();
+
+        wireChecklistGroupButtons(body, () => {
+          if (!archCb.checked) {
+            archCb.checked = true;
+            syncArchUi();
+          }
+        });
+
         body.querySelector("#role-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
-          const camIds = Array.from(body.querySelectorAll(".cam-perm-cb:checked")).map((cb) => Number(cb.value));
+          const camIds = Array.from(body.querySelectorAll(".cam-view-cb:checked")).map((cb) => Number(cb.value));
+          const archIds = Array.from(body.querySelectorAll(".cam-arch-cb:checked")).map((cb) => Number(cb.value));
           const payload = {
             name: fd.get("name"),
             description: fd.get("description") || "",
             allow_hd: fd.get("allow_hd") === "on",
             allow_reorder: fd.get("allow_reorder") === "on",
             allow_fullscreen: fd.get("allow_fullscreen") === "on",
+            allow_archive: archCb.checked,
+            allow_archive_download: archCb.checked && dlCb.checked,
             rename_mode: fd.get("rename_mode") || "none",
             session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
             camera_ids: camIds,
+            archive_camera_ids: archIds,
           };
           try {
             if (r) {
@@ -2337,7 +2624,8 @@
             alert(err.message);
           }
         };
-      }
+      },
+      { wide: true }
     );
   }
 
@@ -2347,17 +2635,40 @@
 
     for (const u of state.adminUsers) {
       const roleObj = u.custom_role_id ? state.adminRoles.find((r) => r.id === u.custom_role_id) : null;
+      const roleArchCnt = roleObj && Array.isArray(roleObj.archive_camera_ids) ? roleObj.archive_camera_ids.length : 0;
+      const userArchCnt = Array.isArray(u.archive_camera_ids) ? u.archive_camera_ids.length : 0;
+
       const accessText =
         u.role === "admin"
-          ? '<span class="badge blue">Все камеры (Админ)</span>'
+          ? '<span class="badge blue">Все камеры + архив</span>'
           : roleObj
-          ? `<span class="badge blue">Роль: ${roleObj.camera_ids.length} кам.</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} доп.</span>` : ""}`
-          : `<span class="badge gray">${u.camera_ids.length} из ${state.adminCameras.length}</span>`;
+          ? `<span class="badge blue">Роль: ${roleObj.camera_ids.length} кам.</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} доп.</span>` : ""}${roleArchCnt + userArchCnt > 0 ? ` <span class="badge cyan">Архив: ${new Set([...(roleObj.archive_camera_ids || []), ...(u.archive_camera_ids || [])]).size}</span>` : ""}`
+          : `<span class="badge gray">${u.camera_ids.length} из ${state.adminCameras.length}</span>${userArchCnt > 0 ? ` <span class="badge cyan">Архив: ${userArchCnt}</span>` : ""}`;
 
       const effHd = u.role === "admin" || (roleObj ? roleObj.allow_hd : u.allow_hd);
       const effRen = u.role === "admin" ? "global" : roleObj ? roleObj.rename_mode : u.rename_mode;
+      let effArch = false;
+      let effDl = false;
+      if (u.role === "admin") {
+        effArch = true;
+        effDl = true;
+      } else if (u.archive_override !== null && u.archive_override !== undefined) {
+        effArch = Number(u.archive_override) >= 1;
+        effDl = Number(u.archive_override) >= 2;
+      } else if (roleObj) {
+        effArch = Boolean(roleObj.allow_archive);
+        effDl = Boolean(roleObj.allow_archive && roleObj.allow_archive_download);
+      } else {
+        effArch = Boolean(u.allow_archive);
+        effDl = Boolean(u.allow_archive && u.allow_archive_download);
+      }
 
       const hdBadge = effHd ? '<span class="badge green">HD</span>' : '<span class="badge gray">Только SD</span>';
+      const archBadge = effArch
+        ? effDl
+          ? '<span class="badge cyan">Архив + MP4</span>'
+          : '<span class="badge cyan">Архив (просм.)</span>'
+        : "";
       const renBadge =
         effRen === "global"
           ? '<span class="badge blue">Имя: общее</span>'
@@ -2381,7 +2692,7 @@
         <td><b>${esc(u.username)}</b></td>
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
-        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${renBadge} ${ttlBadge}</td>
+        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${archBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
           <button class="btn small btn-edit">Права / Изменить</button>
@@ -2409,14 +2720,43 @@
   $("#btn-add-user").addEventListener("click", () => openUserModal(null));
 
   function openUserModal(u) {
-    const permsHtml = buildCameraChecklistHtml(u ? u.camera_ids : []);
-    const roleOptions =
-      `<option value="">— Индивидуальные права —</option>` +
-      state.adminRoles
-        .map((r) => `<option value="${r.id}" ${u && u.custom_role_id === r.id ? "selected" : ""}>${esc(r.name)} (${r.camera_ids.length} кам.)</option>`)
-        .join("");
+    const permsHtml = buildCameraChecklistHtml(u ? u.camera_ids : [], u ? u.archive_camera_ids : []);
+    const selectedRoleId = u && u.custom_role_id ? String(u.custom_role_id) : "";
+    const hasCustomRole = Boolean(selectedRoleId);
 
-    const hasCustomRole = Boolean(u && u.custom_role_id);
+    // Visual Role Picker Cards
+    const roleCardsHtml = [
+      `
+        <div class="role-pick-card ${!hasCustomRole ? "selected" : ""}" data-role-id="">
+          <div class="role-pick-card-top">
+            <span class="role-pick-name">Индивидуальные права</span>
+            <span class="role-pick-check">&#10003;</span>
+          </div>
+          <div class="role-pick-desc">Настроить каждую камеру, HD и архив вручную</div>
+          <div class="role-pick-pills"><span class="badge gray">Свой набор</span></div>
+        </div>
+      `,
+      ...state.adminRoles.map((r) => {
+        const isSel = selectedRoleId === String(r.id);
+        const aCnt = (r.archive_camera_ids || []).length;
+        return `
+          <div class="role-pick-card ${isSel ? "selected" : ""}" data-role-id="${r.id}">
+            <div class="role-pick-card-top">
+              <span class="role-pick-name">${esc(r.name)}</span>
+              <span class="role-pick-check">&#10003;</span>
+            </div>
+            ${r.description ? `<div class="role-pick-desc">${esc(r.description)}</div>` : ""}
+            <div class="role-pick-pills">
+              <span class="badge blue">${r.camera_ids.length} кам.</span>
+              <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD" : "SD"}</span>
+              ${r.allow_archive ? `<span class="badge cyan">Архив${aCnt ? ` (${aCnt})` : ""}${r.allow_archive_download ? " + MP4" : ""}</span>` : `<span class="badge gray">Без архива</span>`}
+            </div>
+          </div>
+        `;
+      }),
+    ].join("");
+
+    const curOv = u && u.archive_override !== null && u.archive_override !== undefined ? String(u.archive_override) : "role";
 
     openModal(
       u ? `Пользователь: ${u.username}` : "Новый пользователь",
@@ -2449,20 +2789,85 @@
             <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
           </label>
         </div>
-        <label class="perm-item" style="margin-bottom:10px">
-          <input type="checkbox" name="is_active" ${!u || u.is_active ? "checked" : ""} />
-          Учётная запись активна
+
+        <label class="perm-switch-card" style="margin-bottom:10px">
+          <span class="perm-switch-info">
+            <span class="perm-switch-title">Учётная запись активна</span>
+            <span class="perm-switch-sub">Выключите, чтобы временно заблокировать вход</span>
+          </span>
+          <span class="ui-switch">
+            <input type="checkbox" name="is_active" ${!u || u.is_active ? "checked" : ""} />
+            <span class="ui-switch-slider"></span>
+          </span>
         </label>
+
         <div id="user-perms-section" class="${u && u.role === "admin" ? "hidden" : ""}">
-          <label style="margin-bottom:12px">Заготовка роли
-            <select name="custom_role_id" id="user-custom-role-sel">${roleOptions}</select>
-          </label>
+          <div class="rbac-section-title">Группа доступа (Роль)</div>
+          <input type="hidden" name="custom_role_id" id="user-custom-role-val" value="${esc(selectedRoleId)}" />
+          <div class="role-picker-grid" id="user-role-picker">${roleCardsHtml}</div>
+
+          <!-- Archive override when a Role is picked -->
+          <div id="user-role-arch-override" class="${hasCustomRole ? "" : "hidden"}">
+            <div class="rbac-section-title">Доступ к архиву (для этого пользователя)</div>
+            <div class="seg-pills" id="user-arch-ov-pills">
+              <label class="seg-pill ${curOv === "role" ? "active" : ""}">
+                <input type="radio" name="arch_ov" value="role" ${curOv === "role" ? "checked" : ""} />
+                <span>Как в роли</span>
+              </label>
+              <label class="seg-pill ${curOv === "0" ? "active" : ""}">
+                <input type="radio" name="arch_ov" value="0" ${curOv === "0" ? "checked" : ""} />
+                <span>Запретить</span>
+              </label>
+              <label class="seg-pill ${curOv === "1" ? "active" : ""}">
+                <input type="radio" name="arch_ov" value="1" ${curOv === "1" ? "checked" : ""} />
+                <span>Только просмотр</span>
+              </label>
+              <label class="seg-pill ${curOv === "2" ? "active" : ""}">
+                <input type="radio" name="arch_ov" value="2" ${curOv === "2" ? "checked" : ""} />
+                <span>Просмотр + MP4</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Individual switches when no Role is picked -->
           <div id="user-individual-flags" class="${hasCustomRole ? "hidden" : ""}">
-            <label class="perm-item" style="margin-bottom:10px">
-              <input type="checkbox" name="allow_hd" ${!u || u.allow_hd ? "checked" : ""} />
-              Разрешить HD-поток и переключение SD ↔ HD
-            </label>
-            <label style="margin-bottom:12px">Переименование камер
+            <div class="rbac-section-title">Индивидуальные права</div>
+            <div class="perm-switch-grid">
+              <label class="perm-switch-card">
+                <span class="perm-switch-info">
+                  <span class="perm-switch-title">HD-поток (SD ↔ HD)</span>
+                  <span class="perm-switch-sub">Переключение качества видео</span>
+                </span>
+                <span class="ui-switch">
+                  <input type="checkbox" name="allow_hd" ${!u || u.allow_hd ? "checked" : ""} />
+                  <span class="ui-switch-slider"></span>
+                </span>
+              </label>
+
+              <label class="perm-switch-card accent-archive">
+                <span class="perm-switch-info">
+                  <span class="perm-switch-title">&#128339; Доступ к архиву (общий)</span>
+                  <span class="perm-switch-sub">Открывает раздел «Архив» и таймлайн</span>
+                </span>
+                <span class="ui-switch cyan">
+                  <input type="checkbox" name="allow_archive" id="user-allow-arch" ${u && u.allow_archive ? "checked" : ""} />
+                  <span class="ui-switch-slider"></span>
+                </span>
+              </label>
+
+              <label class="perm-switch-card accent-archive" id="user-dl-card">
+                <span class="perm-switch-info">
+                  <span class="perm-switch-title">&#11015; Скачивание записей (MP4)</span>
+                  <span class="perm-switch-sub">Без права удаления записей</span>
+                </span>
+                <span class="ui-switch cyan">
+                  <input type="checkbox" name="allow_archive_download" id="user-allow-arch-dl" ${u && u.allow_archive_download ? "checked" : ""} />
+                  <span class="ui-switch-slider"></span>
+                </span>
+              </label>
+            </div>
+
+            <label style="margin-bottom:10px">Переименование камер
               <select name="rename_mode">
                 <option value="none" ${!u || u.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
                 <option value="personal" ${u && u.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
@@ -2470,11 +2875,13 @@
               </select>
             </label>
           </div>
-          <div id="user-cams-label" style="font-size:13px;color:var(--muted);margin-bottom:6px">
-            ${hasCustomRole ? "Дополнительные камеры (сверх выбранной роли):" : "Доступ к камерам:"}
+
+          <div class="rbac-section-title" id="user-cams-label">
+            ${hasCustomRole ? "Дополнительные камеры (сверх выбранной роли)" : "Камеры: Просмотр и Архив"}
           </div>
           ${permsHtml}
         </div>
+
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">Отмена</button>
           <button type="submit" class="btn primary">Сохранить</button>
@@ -2485,33 +2892,72 @@
         body.querySelector("#cancel-modal").onclick = closeModal;
         const roleSel = body.querySelector("#user-role-sel");
         const permsSec = body.querySelector("#user-perms-section");
-        const customRoleSel = body.querySelector("#user-custom-role-sel");
+        const customRoleInput = body.querySelector("#user-custom-role-val");
         const indivFlags = body.querySelector("#user-individual-flags");
+        const roleArchOv = body.querySelector("#user-role-arch-override");
         const camsLabel = body.querySelector("#user-cams-label");
         const ttlWrap = body.querySelector("#user-ttl-wrap");
 
+        const userArchCb = body.querySelector("#user-allow-arch");
+        const userDlCb = body.querySelector("#user-allow-arch-dl");
+        const userDlCard = body.querySelector("#user-dl-card");
+
+        const syncUserArchUi = () => {
+          userDlCb.disabled = !userArchCb.checked;
+          if (!userArchCb.checked) userDlCb.checked = false;
+          userDlCard.style.opacity = userArchCb.checked ? "1" : "0.45";
+        };
+        userArchCb.onchange = syncUserArchUi;
+        syncUserArchUi();
+
         const syncUserRoleVisibility = () => {
           const isAdminRole = roleSel.value === "admin";
-          const picked = Boolean(customRoleSel.value);
+          const picked = Boolean(customRoleInput.value);
           permsSec.classList.toggle("hidden", isAdminRole);
           indivFlags.classList.toggle("hidden", picked);
+          roleArchOv.classList.toggle("hidden", !picked);
           ttlWrap.classList.toggle("hidden", !isAdminRole && picked);
           camsLabel.textContent = picked
-            ? "Дополнительные камеры (сверх выбранной роли):"
-            : "Доступ к камерам:";
+            ? "Дополнительные камеры (сверх выбранной роли)"
+            : "Камеры: Просмотр и Архив";
         };
 
-        roleSel.onchange = syncUserRoleVisibility;
-        customRoleSel.onchange = syncUserRoleVisibility;
+        body.querySelectorAll("#user-role-picker .role-pick-card").forEach((card) => {
+          card.onclick = () => {
+            body.querySelectorAll("#user-role-picker .role-pick-card").forEach((c) => c.classList.remove("selected"));
+            card.classList.add("selected");
+            customRoleInput.value = card.dataset.roleId || "";
+            syncUserRoleVisibility();
+          };
+        });
 
-        wireChecklistGroupButtons(body);
+        body.querySelectorAll("#user-arch-ov-pills .seg-pill").forEach((pill) => {
+          pill.onclick = () => {
+            body.querySelectorAll("#user-arch-ov-pills .seg-pill").forEach((p) => p.classList.remove("active"));
+            pill.classList.add("active");
+            pill.querySelector("input").checked = true;
+          };
+        });
+
+        roleSel.onchange = syncUserRoleVisibility;
+
+        wireChecklistGroupButtons(body, () => {
+          if (!customRoleInput.value && !userArchCb.checked) {
+            userArchCb.checked = true;
+            syncUserArchUi();
+          }
+        });
 
         body.querySelector("#user-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
-          const camIds = Array.from(body.querySelectorAll(".cam-perm-cb:checked")).map((cb) => Number(cb.value));
+          const camIds = Array.from(body.querySelectorAll(".cam-view-cb:checked")).map((cb) => Number(cb.value));
+          const archIds = Array.from(body.querySelectorAll(".cam-arch-cb:checked")).map((cb) => Number(cb.value));
           const pass = fd.get("password") || "";
-          const customRoleVal = fd.get("custom_role_id");
+          const customRoleVal = customRoleInput.value;
+          const ovVal = fd.get("arch_ov") || "role";
+          const archiveOverride = customRoleVal && ovVal !== "role" ? Number(ovVal) : null;
+
           try {
             if (u) {
               const payload = {
@@ -2523,8 +2969,13 @@
                 is_active: fd.get("is_active") === "on",
                 allow_hd: fd.get("allow_hd") === "on",
                 rename_mode: fd.get("rename_mode") || "none",
+                allow_archive: userArchCb.checked,
+                allow_archive_download: userArchCb.checked && userDlCb.checked,
+                archive_override: archiveOverride,
+                clear_archive_override: archiveOverride === null,
                 session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                 camera_ids: camIds,
+                archive_camera_ids: archIds,
               };
               if (pass) payload.password = pass;
               await api(`/api/admin/users/${u.id}`, { method: "PUT", body: JSON.stringify(payload) });
@@ -2542,8 +2993,12 @@
                   is_active: fd.get("is_active") === "on",
                   allow_hd: fd.get("allow_hd") === "on",
                   rename_mode: fd.get("rename_mode") || "none",
+                  allow_archive: userArchCb.checked,
+                  allow_archive_download: userArchCb.checked && userDlCb.checked,
+                  archive_override: archiveOverride,
                   session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                   camera_ids: camIds,
+                  archive_camera_ids: archIds,
                 }),
               });
               showToast("Пользователь создан");
@@ -2554,7 +3009,8 @@
             alert(err.message);
           }
         };
-      }
+      },
+      { wide: true }
     );
   }
 

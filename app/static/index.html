@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=23" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -75,6 +75,7 @@
         </span>
         <nav class="nav-tabs">
           <button class="nav-btn active" data-view="live">Мониторинг</button>
+          <button class="nav-btn hidden" id="nav-archive-btn" data-view="archive">Архив</button>
           <button class="nav-btn hidden" id="nav-admin-btn" data-view="admin">Настройки</button>
         </nav>
       </div>
@@ -148,6 +149,105 @@
           </div>
         </div>
       </section>
+    </main>
+
+    <!-- Archive View (Frigate-Style History & Timeline) -->
+    <main id="view-archive" class="archive-layout hidden">
+      <!-- Left Sidebar: Cameras with archive availability -->
+      <aside class="cam-sidebar archive-sidebar">
+        <div class="sidebar-top archive-sidebar-hdr">
+          <div style="font-size:12px;font-weight:600;color:var(--text)">Камеры архива</div>
+          <div class="small-text muted">Прямой просмотр с регистратора</div>
+        </div>
+        <div id="archive-cam-list" class="sidebar-cam-list"></div>
+      </aside>
+
+      <!-- Center Stage: Video Player + Frigate Controls -->
+      <section class="archive-stage">
+        <div class="archive-stage-header">
+          <div class="archive-cam-meta">
+            <span id="archive-cam-title" class="archive-cam-title">Выберите камеру слева</span>
+            <span id="archive-cam-badge" class="badge gray hidden"></span>
+          </div>
+          <div class="archive-clock-pill" id="archive-current-ts">--.--.---- --:--:--</div>
+        </div>
+
+        <div class="archive-video-wrap" id="archive-video-wrap">
+          <video id="archive-video" playsinline></video>
+          <div id="archive-overlay" class="archive-overlay">Выберите камеру с поддержкой архива</div>
+          <button class="hover-btn archive-zoom-pill hidden" id="arch-btn-zoom-reset" title="Сбросить зум (1×)">1×</button>
+        </div>
+
+        <div class="archive-controls-bar">
+          <div class="arch-ctrl-group">
+            <button class="btn small" id="arch-btn-back30" title="Назад 30 сек">⏮ -30с</button>
+            <button class="btn small" id="arch-btn-back10" title="Назад 10 сек">⏪ -10с</button>
+            <button class="btn small primary" id="arch-btn-play" title="Пауза / Воспроизведение">▶</button>
+            <button class="btn small" id="arch-btn-fwd10" title="Вперёд 10 сек">+10с ⏩</button>
+            <button class="btn small" id="arch-btn-fwd30" title="Вперёд 30 сек">+30с ⏭</button>
+          </div>
+
+          <div class="arch-ctrl-group">
+            <div class="btn-group" id="arch-speed-group" title="Скорость воспроизведения">
+              <button class="btn small" data-speed="0.5">0.5×</button>
+              <button class="btn small active" data-speed="1">1×</button>
+              <button class="btn small" data-speed="2">2×</button>
+              <button class="btn small" data-speed="4">4×</button>
+            </div>
+            <button class="btn small hidden" id="arch-btn-quality" title="Качество потока архива">SD</button>
+            <button class="btn small" id="arch-btn-mute" title="Звук">🔇</button>
+            <button class="btn small" id="arch-btn-snap" title="Снимок кадра (JPG)">📷</button>
+            <button class="btn small primary hidden" id="arch-btn-download" title="Скачать фрагмент архива в MP4">⬇ Скачать MP4</button>
+            <button class="btn small" id="arch-btn-fs" title="Полный экран (зум колесом мыши)">⛶</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Rail: Calendar + Frigate Vertical Interactive Timeline -->
+      <aside class="archive-rail">
+        <div class="arch-calendar-card">
+          <div class="arch-cal-nav">
+            <button class="btn small" id="arch-cal-prev" title="Предыдущий месяц">◀</button>
+            <span id="arch-cal-month-label" class="arch-cal-month"></span>
+            <button class="btn small" id="arch-cal-next" title="Следующий месяц">▶</button>
+          </div>
+          <div class="arch-cal-weekdays">
+            <span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span>
+          </div>
+          <div id="arch-cal-grid" class="arch-cal-grid"></div>
+        </div>
+
+        <div class="arch-timeline-toolbar">
+          <div class="btn-group" id="arch-zoom-group" title="Масштаб шкалы времени">
+            <button class="btn small active" data-zoom="1">24ч</button>
+            <button class="btn small" data-zoom="4">6ч</button>
+            <button class="btn small" data-zoom="12">2ч</button>
+          </div>
+          <div class="arch-jump-wrap">
+            <input type="time" id="arch-jump-time" step="1" title="Перейти к точному времени" />
+            <button class="btn small" id="arch-btn-latest" title="К последней записи дня">Последн.</button>
+          </div>
+        </div>
+
+        <div class="arch-timeline-legend">
+          <span><i class="leg-dot leg-cont"></i> Запись</span>
+          <span><i class="leg-dot leg-mot"></i> Движение / Тревога</span>
+          <span id="arch-seg-summary" class="muted" style="margin-left:auto"></span>
+        </div>
+
+        <div class="arch-timeline-scroll" id="arch-timeline-scroll">
+          <div class="arch-timeline-track" id="arch-timeline-track">
+            <div class="arch-tl-ruler" id="arch-tl-ruler"></div>
+            <div class="arch-tl-bars" id="arch-tl-bars"></div>
+            <div class="arch-tl-playhead hidden" id="arch-tl-playhead">
+              <span class="arch-tl-playhead-tag" id="arch-tl-playhead-tag">00:00:00</span>
+            </div>
+            <div class="arch-tl-hover hidden" id="arch-tl-hover">
+              <span class="arch-tl-hover-tag" id="arch-tl-hover-tag">00:00:00</span>
+            </div>
+          </div>
+        </div>
+      </aside>
     </main>
 
     <!-- Admin View -->
@@ -255,7 +355,8 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/player.js?v=22"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/player.js?v=23"></script>
+  <script src="/static/archive.js?v=23"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>
