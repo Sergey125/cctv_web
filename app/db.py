@@ -76,9 +76,14 @@ VENDOR_PRESETS: Dict[str, Dict[str, str]] = {
         "sub": "rtsp://{user}:{pass}@{host}:{port}/mode=real&idc={ch}&ids=2",
     },
     "altcam": {
-        "label": "AltCam (/{ch}0 — основной поток)",
+        "label": "AltCam (/{ch}0 — HD, H.264 SD)",
         "main": "rtsp://{user}:{pass}@{host}:{port}/{ch}0",
-        "sub": "",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/{ch}{altcam_sub}",
+    },
+    "altcam_sub1": {
+        "label": "AltCam (/{ch}0 — HD, /{ch}1 — SD)",
+        "main": "rtsp://{user}:{pass}@{host}:{port}/{ch}0",
+        "sub": "rtsp://{user}:{pass}@{host}:{port}/{ch}1",
     },
     "devline": {
         "label": "Линия / DevLine (порт 9784)",
@@ -157,6 +162,7 @@ def build_rtsp_url(
     # URL-encode credentials for user:pass@ syntax, keep raw for query params if needed
     u_enc = quote(username or "", safe="")
     p_enc = quote(password or "", safe="")
+    altcam_sub = "1" if channel == 1 else "2"
     return (
         tpl.replace("{host}", host.strip())
         .replace("{port}", str(port))
@@ -164,6 +170,7 @@ def build_rtsp_url(
         .replace("{pass}", p_enc)
         .replace("{ch2}", f"{channel:02d}")
         .replace("{ch0}", str(max(0, channel - 1)))
+        .replace("{altcam_sub}", altcam_sub)
         .replace("{ch}", str(channel))
     )
 
