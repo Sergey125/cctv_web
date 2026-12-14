@@ -1671,13 +1671,141 @@
 
   $("#btn-add-recorder").addEventListener("click", () => openRecorderModal(null));
 
+  $("#btn-discover-devices").addEventListener("click", () => {
+    // Suggest subnets based on existing recorders (or default 192.168.1.0/24)
+    const guessedSubnets = [
+      ...new Set(
+        state.adminRecorders
+          .map((r) => {
+            const parts = String(r.host || "").split(".");
+            return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}.0/24` : null;
+          })
+          .filter(Boolean)
+      ),
+    ];
+    const defaultSubnets = guessedSubnets.length ? guessedSubnets.join(", ") : "192.168.1.0/24";
+
+    openModal(
+      "Поиск регистраторов и камер в сети",
+      `
+      <form id="discover-form">
+        <label>Подсети или диапазоны IP (через запятую, до 1024 адресов)
+          <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 192.168.4.0/24" required />
+        </label>
+        <div class="modal-actions" style="margin-top:8px;margin-bottom:14px">
+          <button type="button" class="btn" id="cancel-modal">Закрыть</button>
+          <button type="submit" class="btn primary" id="btn-run-discover">Начать поиск</button>
+        </div>
+      </form>
+      <div id="discover-results" class="small-text muted">Укажите подсеть и нажмите «Начать поиск» — сервер просканирует порты RTSP (554, 9784) и определит бренд.</div>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const resBox = body.querySelector("#discover-results");
+        const runBtn = body.querySelector("#btn-run-discover");
+
+        body.querySelector("#discover-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const subnets = new FormData(e.target).get("subnets");
+          runBtn.disabled = true;
+          runBtn.textContent = "Сканирование...";
+          resBox.innerHTML = `<div class="muted">Сканирование подсети, подождите 2–5 секунд...</div>`;
+          try {
+            const res = await api("/api/admin/discover", {
+              method: "POST",
+              body: JSON.stringify({ subnets }),
+            });
+            if (!res.devices || res.devices.length === 0) {
+              resBox.innerHTML = `<div class="muted">Проверено адресов: ${res.scanned}. Устройств с открытым RTSP не найдено.</div>`;
+              return;
+            }
+            resBox.innerHTML = `
+              <div class="muted" style="margin-bottom:8px">Проверено адресов: ${res.scanned} • Найдено устройств: <b>${res.devices.length}</b></div>
+              <div style="display:flex;flex-direction:column;gap:8px">
+                ${res.devices
+                  .map(
+                    (d, i) => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px">
+                    <div>
+                      <div><b>${esc(d.host)}:${d.rtsp_port}</b> — <span class="badge blue">${esc(d.detected_brand)}</span></div>
+                      <div class="muted" style="font-size:11px;margin-top:2px">${esc(d.server_banner)}</div>
+                    </div>
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
+                      ${
+                        d.already_added
+                          ? '<span class="badge green">Уже добавлен</span>'
+                          : `<button type="button" class="btn small primary btn-pick-rec" data-idx="${i}">+ Регистратор</button>
+                             <button type="button" class="btn small btn-pick-cam" data-idx="${i}">+ Камера</button>`
+                      }
+                    </div>
+                  </div>`
+                  )
+                  .join("")}
+              </div>
+            `;
+            resBox.querySelectorAll(".btn-pick-rec").forEach((btn) => {
+              btn.onclick = () => {
+                const d = res.devices[Number(btn.dataset.idx)];
+                closeModal();
+                openRecorderModal({
+                  id: null,
+                  name: `${d.detected_brand} (${d.host})`,
+                  host: d.host,
+                  rtsp_port: d.rtsp_port,
+                  username: "admin",
+                  has_password: false,
+                  vendor_preset: d.vendor_preset,
+                  custom_main_tpl: "",
+                  custom_sub_tpl: "",
+                });
+              };
+            });
+            resBox.querySelectorAll(".btn-pick-cam").forEach((btn) => {
+              btn.onclick = () => {
+                const d = res.devices[Number(btn.dataset.idx)];
+                const preset = state.presets[d.vendor_preset] || state.presets.xm || {};
+                const fill = (tpl) =>
+                  (tpl || "")
+                    .replaceAll("{host}", d.host)
+                    .replaceAll("{port}", String(d.rtsp_port))
+                    .replaceAll("{user}", "admin")
+                    .replaceAll("{pass}", "")
+                    .replaceAll("{ch2}", "01")
+                    .replaceAll("{ch0}", "0")
+                    .replaceAll("{altcam_sub}", "1")
+                    .replaceAll("{ch}", "1");
+                closeModal();
+                openCameraModal({
+                  id: null,
+                  recorder_id: null,
+                  name: `${d.detected_brand} (${d.host})`,
+                  channel: 1,
+                  sort_order: 0,
+                  rtsp_url: fill(preset.main),
+                  rtsp_sub_url: fill(preset.sub),
+                  enabled: 1,
+                });
+              };
+            });
+          } catch (err) {
+            resBox.innerHTML = `<div class="error-msg">${esc(err.message)}</div>`;
+          } finally {
+            runBtn.disabled = false;
+            runBtn.textContent = "Начать поиск";
+          }
+        };
+      }
+    );
+  });
+
   function openRecorderModal(rec) {
+    const isEdit = Boolean(rec && rec.id);
     const presetOptions = Object.entries(state.presets)
       .map(([k, v]) => `<option value="${esc(k)}" ${rec && rec.vendor_preset === k ? "selected" : ""}>${esc(v.label)}</option>`)
       .join("");
 
     openModal(
-      rec ? "Редактировать регистратор" : "Добавить регистратор",
+      isEdit ? "Редактировать регистратор" : "Добавить регистратор",
       `
       <form id="rec-form">
         <label>Название
@@ -1685,10 +1813,13 @@
         </label>
         <div class="form-row">
           <label>IP-адрес или хост
-            <input type="text" name="host" value="${esc(rec ? rec.host : "")}" placeholder="192.168.1.100" required />
+            <div style="display:flex;gap:6px;margin-top:4px">
+              <input type="text" name="host" id="rec-host-input" value="${esc(rec ? rec.host : "")}" placeholder="192.168.1.100" style="margin-top:0" required />
+              <button type="button" class="btn small" id="btn-detect-preset" title="Автоматически определить порт и бренд по IP">Определить</button>
+            </div>
           </label>
           <label>RTSP-порт
-            <input type="number" name="rtsp_port" value="${rec ? rec.rtsp_port : 554}" min="1" max="65535" required />
+            <input type="number" name="rtsp_port" id="rec-port-input" value="${rec ? rec.rtsp_port : 554}" min="1" max="65535" required />
           </label>
         </div>
         <div class="form-row">
@@ -1697,7 +1828,7 @@
           </label>
           <label>Пароль регистратора
             ${
-              rec
+              isEdit
                 ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
                      <input type="password" name="password" id="rec-pass-input" value="" placeholder="Не изменяется" autocomplete="new-password" disabled />
                    </div>
@@ -1732,6 +1863,40 @@
         const customBox = body.querySelector("#custom-tpl-box");
         sel.onchange = () => customBox.classList.toggle("hidden", sel.value !== "custom");
 
+        const detectBtn = body.querySelector("#btn-detect-preset");
+        if (detectBtn) {
+          detectBtn.onclick = async () => {
+            const hostVal = (body.querySelector("#rec-host-input").value || "").trim();
+            if (!hostVal) {
+              alert("Сначала введите IP-адрес");
+              return;
+            }
+            const orig = detectBtn.textContent;
+            detectBtn.disabled = true;
+            detectBtn.textContent = "...";
+            try {
+              const res = await api("/api/admin/discover", {
+                method: "POST",
+                body: JSON.stringify({ subnets: hostVal }),
+              });
+              if (res.devices && res.devices.length > 0) {
+                const d = res.devices[0];
+                body.querySelector("#rec-port-input").value = d.rtsp_port;
+                sel.value = d.vendor_preset;
+                customBox.classList.toggle("hidden", sel.value !== "custom");
+                showToast(`Определён: ${d.detected_brand} (порт ${d.rtsp_port})`);
+              } else {
+                showToast("Не удалось определить — RTSP-порты (554/9784) не ответили");
+              }
+            } catch (err) {
+              alert(err.message);
+            } finally {
+              detectBtn.disabled = false;
+              detectBtn.textContent = orig;
+            }
+          };
+        }
+
         const chgPassCb = body.querySelector("#rec-change-pass-cb");
         const passInput = body.querySelector("#rec-pass-input");
         if (chgPassCb && passInput) {
@@ -1750,14 +1915,14 @@
             host: fd.get("host"),
             rtsp_port: Number(fd.get("rtsp_port")) || 554,
             username: fd.get("username") || "",
-            password: !rec || (chgPassCb && chgPassCb.checked) ? (fd.get("password") || "") : "",
-            clear_password: Boolean(rec && chgPassCb && chgPassCb.checked && !(fd.get("password") || "")),
+            password: !isEdit || (chgPassCb && chgPassCb.checked) ? (fd.get("password") || "") : "",
+            clear_password: Boolean(isEdit && chgPassCb && chgPassCb.checked && !(fd.get("password") || "")),
             vendor_preset: fd.get("vendor_preset"),
             custom_main_tpl: fd.get("custom_main_tpl") || "",
             custom_sub_tpl: fd.get("custom_sub_tpl") || "",
           };
           try {
-            if (rec) {
+            if (isEdit) {
               await api(`/api/admin/recorders/${rec.id}?rebuild_urls=true`, {
                 method: "PUT",
                 body: JSON.stringify(payload),
@@ -1894,6 +2059,7 @@
   $("#btn-add-camera").addEventListener("click", () => openCameraModal(null));
 
   function openCameraModal(cam) {
+    const isEditCam = Boolean(cam && cam.id);
     const recOpts =
       `<option value="">— Отдельная камера —</option>` +
       state.adminRecorders
@@ -1901,7 +2067,7 @@
         .join("");
 
     openModal(
-      cam ? "Редактировать камеру" : "Добавить камеру",
+      isEditCam ? "Редактировать камеру" : "Добавить камеру",
       `
       <form id="cam-form">
         <div class="form-row">
@@ -1952,7 +2118,7 @@
             enabled: fd.get("enabled") === "on",
           };
           try {
-            if (cam) {
+            if (isEditCam) {
               await api(`/api/admin/cameras/${cam.id}`, { method: "PUT", body: JSON.stringify(payload) });
               showToast("Камера обновлена");
             } else {

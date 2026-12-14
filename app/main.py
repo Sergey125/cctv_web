@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -539,6 +540,164 @@ def _sanitize_camera(cam: dict) -> dict:
     out["rtsp_url"] = mask_rtsp_url(decrypt_secret(out.get("rtsp_url")))
     out["rtsp_sub_url"] = mask_rtsp_url(decrypt_secret(out.get("rtsp_sub_url")))
     return out
+
+
+# ---------- Admin: Network Discovery ----------
+
+class DiscoverRequest(BaseModel):
+    subnets: str = Field(min_length=3, max_length=512)
+
+
+def _expand_targets(subnets_str: str, max_hosts: int = 1024) -> List[str]:
+    ips: List[str] = []
+    seen = set()
+    parts = [p.strip() for p in re.split(r"[,;\s]+", subnets_str) if p.strip()]
+    for part in parts:
+        try:
+            if "-" in part and "/" not in part:
+                # Support 192.168.1.1-254
+                base, end_s = part.rsplit("-", 1)
+                if "." in end_s:
+                    start_ip = ipaddress.IPv4Address(base.strip())
+                    end_ip = ipaddress.IPv4Address(end_s.strip())
+                    for ip_int in range(int(start_ip), int(end_ip) + 1):
+                        s = str(ipaddress.IPv4Address(ip_int))
+                        if s not in seen:
+                            seen.add(s)
+                            ips.append(s)
+                        if len(ips) >= max_hosts:
+                            return ips
+                else:
+                    prefix, start_last = base.strip().rsplit(".", 1)
+                    for last in range(int(start_last), int(end_s.strip()) + 1):
+                        if 0 <= last <= 255:
+                            s = f"{prefix}.{last}"
+                            if s not in seen:
+                                seen.add(s)
+                                ips.append(s)
+                            if len(ips) >= max_hosts:
+                                return ips
+            elif "/" in part:
+                net = ipaddress.ip_network(part, strict=False)
+                for host in net.hosts():
+                    s = str(host)
+                    if s not in seen:
+                        seen.add(s)
+                        ips.append(s)
+                    if len(ips) >= max_hosts:
+                        return ips
+            else:
+                ip = ipaddress.IPv4Address(part)
+                s = str(ip)
+                if s not in seen:
+                    seen.add(s)
+                    ips.append(s)
+        except Exception:
+            continue
+    return ips
+
+
+async def _tcp_open(host: str, port: int, timeout: float = 0.65) -> bool:
+    try:
+        conn = asyncio.open_connection(host, port)
+        reader, writer = await asyncio.wait_for(conn, timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+async def _rtsp_server_banner(host: str, port: int, timeout: float = 1.2) -> str:
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        req = f"OPTIONS rtsp://{host}:{port}/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: CCTVWeb\r\n\r\n"
+        writer.write(req.encode("ascii"))
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(1024), timeout=timeout)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        text = data.decode(errors="replace")
+        m = re.search(r"(?i)^Server:\s*(.+)$", text, re.MULTILINE)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
+@app.post("/api/admin/discover")
+async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)):
+    targets = _expand_targets(body.subnets, max_hosts=1024)
+    if not targets:
+        raise HTTPException(
+            status_code=400,
+            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.13.1-254",
+        )
+
+    with get_db() as conn:
+        existing_hosts = {r["host"].strip() for r in conn.execute("SELECT host FROM recorders").fetchall()}
+
+    sem = asyncio.Semaphore(80)
+    found: List[Dict[str, Any]] = []
+
+    async def probe_host(ip: str):
+        async with sem:
+            p554, p9784 = await asyncio.gather(_tcp_open(ip, 554, 0.6), _tcp_open(ip, 9784, 0.6))
+            if not p554 and not p9784:
+                return
+
+            if p9784 and not p554:
+                found.append(
+                    {
+                        "host": ip,
+                        "rtsp_port": 9784,
+                        "vendor_preset": "devline",
+                        "detected_brand": "Линия / DevLine",
+                        "server_banner": "DevLine RTSP :9784",
+                        "already_added": ip in existing_hosts,
+                    }
+                )
+                return
+
+            # Port 554 is open: inspect RTSP Server banner and vendor media ports in parallel
+            banner, p34567, p37777 = await asyncio.gather(
+                _rtsp_server_banner(ip, 554, 1.2),
+                _tcp_open(ip, 34567, 0.5),
+                _tcp_open(ip, 37777, 0.5),
+            )
+            bl = banner.lower()
+            if "qv rtsp" in bl or "qualvision" in bl:
+                preset, brand = "tantos_qv", "Tantos (QV RTSP)"
+            elif "dahua" in bl or p37777:
+                preset, brand = "dahua", "Dahua"
+            elif "hikvision" in bl or "hiwatch" in bl:
+                preset, brand = "hikvision", "Hikvision / HiWatch"
+            elif p34567:
+                preset, brand = "xm", "XM / Xiongmai"
+            elif bl.strip() == "rtsp server":
+                preset, brand = "altcam", "AltCam"
+            else:
+                preset, brand = "xm", f"RTSP ({banner})" if banner else "RTSP-устройство"
+
+            found.append(
+                {
+                    "host": ip,
+                    "rtsp_port": 554,
+                    "vendor_preset": preset,
+                    "detected_brand": brand,
+                    "server_banner": banner or "RTSP :554",
+                    "already_added": ip in existing_hosts,
+                }
+            )
+
+    await asyncio.gather(*(probe_host(ip) for ip in targets))
+    found.sort(key=lambda x: tuple(int(p) for p in x["host"].split(".")))
+    return {"scanned": len(targets), "devices": found}
 
 
 # ---------- Admin: Recorders ----------

@@ -169,7 +169,10 @@
       <section id="admin-tab-recorders" class="admin-panel">
         <div class="panel-header">
           <h2>Регистраторы (NVR / DVR)</h2>
-          <button class="btn primary" id="btn-add-recorder">+ Добавить регистратор</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="btn-discover-devices">Поиск в сети</button>
+            <button class="btn primary" id="btn-add-recorder">+ Добавить регистратор</button>
+          </div>
         </div>
         <p class="muted small-text" style="margin-bottom:14px">
           Укажите логин, пароль и тип протокола регистратора, затем нажмите <b>«Автопоиск каналов»</b> или <b>«Вручную (1..N)»</b>.
@@ -252,7 +255,7 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/player.js?v=21"></script>
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/player.js?v=22"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>
