@@ -1212,41 +1212,67 @@ async def auto_detect_channels(recorder_id: int, max_channels: int = Query(defau
     auth_failed = False
     consecutive_misses = 0
 
-    for ch in range(1, max_channels + 1):
-        url = build_rtsp_url(
-            rec_dict["vendor_preset"],
-            rec_dict["host"],
-            rec_dict["rtsp_port"],
-            rec_dict["username"],
-            rec_pass,
-            ch,
-            "main",
-            rec_dict["custom_main_tpl"],
-            rec_dict["custom_sub_tpl"],
-        )
-        code, cbase = await asyncio.to_thread(_probe_rtsp_describe, url, rec_dict["username"], rec_pass)
-        if code == 200:
-            # Guard against NVRs that ignore channel number and return the same Content-Base for every path
-            # (AltCam legitimately returns Content-Base /0 for stream 0 on each channel, and 551 for empty channels)
-            if rec_dict["vendor_preset"] != "altcam":
-                if cbase and cbase in seen_bases:
-                    break
-                if cbase:
-                    seen_bases.add(cbase)
-            detected.append(ch)
-            consecutive_misses = 0
-        elif code == 401 and ch == 1:
-            auth_failed = True
-            break
-        elif code == 0 and ch == 1:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Не удалось подключиться к {rec_dict['host']}:{rec_dict['rtsp_port']} — проверьте IP и доступность порта",
+    # For DevLine, pull active channels and real camera names directly from HTTP API (:9786/cameras)
+    devline_names: Dict[int, str] = {}
+    if rec_dict["vendor_preset"] == "devline":
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                r = await client.get(
+                    f"http://{rec_dict['host']}:9786/cameras",
+                    auth=(rec_dict["username"], rec_pass),
+                    headers={"Accept": "application/json"},
+                )
+                if r.status_code == 200:
+                    api_channels = []
+                    for item in r.json():
+                        if isinstance(item, dict) and item.get("uri"):
+                            m = re.search(r"/cameras/(\d+)$", str(item["uri"]))
+                            if m:
+                                ch_num = int(m.group(1)) + 1
+                                api_channels.append(ch_num)
+                                if item.get("name"):
+                                    devline_names[ch_num] = str(item["name"])
+                    if api_channels:
+                        detected = sorted(set(api_channels))
+        except Exception:
+            pass
+
+    if not detected:
+        for ch in range(1, max_channels + 1):
+            url = build_rtsp_url(
+                rec_dict["vendor_preset"],
+                rec_dict["host"],
+                rec_dict["rtsp_port"],
+                rec_dict["username"],
+                rec_pass,
+                ch,
+                "main",
+                rec_dict["custom_main_tpl"],
+                rec_dict["custom_sub_tpl"],
             )
-        else:
-            consecutive_misses += 1
-            if ch >= 4 and consecutive_misses >= 4:
+            code, cbase = await asyncio.to_thread(_probe_rtsp_describe, url, rec_dict["username"], rec_pass)
+            if code == 200:
+                # Guard against NVRs that ignore channel number and return the same Content-Base for every path
+                # (AltCam legitimately returns Content-Base /0 for stream 0 on each channel, and 551 for empty channels)
+                if rec_dict["vendor_preset"] != "altcam":
+                    if cbase and cbase in seen_bases:
+                        break
+                    if cbase:
+                        seen_bases.add(cbase)
+                detected.append(ch)
+                consecutive_misses = 0
+            elif code == 401 and ch == 1:
+                auth_failed = True
                 break
+            elif code == 0 and ch == 1:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Не удалось подключиться к {rec_dict['host']}:{rec_dict['rtsp_port']} — проверьте IP и доступность порта",
+                )
+            else:
+                consecutive_misses += 1
+                if ch >= 4 and consecutive_misses >= 4:
+                    break
 
     if auth_failed:
         raise HTTPException(
@@ -1259,25 +1285,6 @@ async def auto_detect_channels(recorder_id: int, max_channels: int = Query(defau
             status_code=404,
             detail="Активные каналы не найдены. Попробуйте выбрать другой шаблон RTSP в настройках регистратора.",
         )
-
-    # For DevLine, optionally pull real camera names for newly discovered channels only
-    devline_names: Dict[int, str] = {}
-    if rec_dict["vendor_preset"] == "devline":
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                r = await client.get(
-                    f"http://{rec_dict['host']}:9786/cameras",
-                    auth=(rec_dict["username"], rec_pass),
-                    headers={"Accept": "application/json"},
-                )
-                if r.status_code == 200:
-                    for item in r.json():
-                        if isinstance(item, dict) and item.get("uri") and item.get("name"):
-                            m = re.search(r"/cameras/(\d+)$", str(item["uri"]))
-                            if m:
-                                devline_names[int(m.group(1)) + 1] = str(item["name"])
-        except Exception:
-            pass
 
     created = 0
     with get_db() as conn:

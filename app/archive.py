@@ -821,6 +821,7 @@ async def _stream_altcam_mp4(
                 "-fflags", "+genpts",
                 "-f", "hevc", "-r", str(fps), "-i", "pipe:0",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p",
+                "-flush_packets", "1",
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1",
             ]
@@ -830,6 +831,7 @@ async def _stream_altcam_mp4(
                 "-fflags", "+genpts",
                 "-f", "h264", "-r", str(fps), "-i", "pipe:0",
                 "-c:v", "copy",
+                "-flush_packets", "1",
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-f", "mp4", "pipe:1",
             ]

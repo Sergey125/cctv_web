@@ -54,7 +54,11 @@
     speed: 1,
     segmentDuration: 300, // 5 min per stream chunk
     playStartSec: null, // seconds from midnight where current <video> stream begins
+    mediaBaseOffset: 0, // buffered.start(0) offset (e.g. 0.5s on DevLine fMP4)
     currentSec: null,
+    playSessionId: 0,
+    abortCtrl: null,
+    objectUrl: null,
     draggingTl: false,
     // Digital zoom in fullscreen
     dz: 1,
@@ -106,12 +110,23 @@
   }
 
   function stopVideo() {
+    arch.playSessionId += 1;
+    if (arch.abortCtrl) {
+      try { arch.abortCtrl.abort(); } catch {}
+      arch.abortCtrl = null;
+    }
     const video = $("#archive-video");
-    if (!video) return;
-    video.pause();
-    video.removeAttribute("src");
-    video.load();
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    if (arch.objectUrl) {
+      try { URL.revokeObjectURL(arch.objectUrl); } catch {}
+      arch.objectUrl = null;
+    }
     arch.playStartSec = null;
+    arch.mediaBaseOffset = 0;
     updatePlayBtn();
   }
 
@@ -462,7 +477,44 @@
     return { sec: Math.max(last.start, last.end - 30), seg: last };
   }
 
-  function playFromSecond(sec, autoSnap = false) {
+  function findBytes(haystack, needle) {
+    outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+      for (let j = 0; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) continue outer;
+      }
+      return i;
+    }
+    return -1;
+  }
+
+  function detectMp4Mime(buf) {
+    const hex2 = (b) => b.toString(16).padStart(2, "0");
+    let vCodec = "avc1.4d002a";
+    const avccIdx = findBytes(buf, [0x61, 0x76, 0x63, 0x43]); // "avcC"
+    if (avccIdx !== -1 && avccIdx + 8 < buf.length) {
+      const p = buf[avccIdx + 5];
+      const c = buf[avccIdx + 6];
+      const l = buf[avccIdx + 7];
+      vCodec = `avc1.${hex2(p)}${hex2(c)}${hex2(l)}`;
+    }
+    const hasAudio = findBytes(buf, [0x6d, 0x70, 0x34, 0x61]) !== -1; // "mp4a"
+    if (hasAudio) {
+      const withAudio = `video/mp4; codecs="${vCodec}, mp4a.40.2"`;
+      if (window.MediaSource && MediaSource.isTypeSupported(withAudio)) return withAudio;
+    }
+    const videoOnly = `video/mp4; codecs="${vCodec}"`;
+    if (window.MediaSource && MediaSource.isTypeSupported(videoOnly)) return videoOnly;
+    return 'video/mp4; codecs="avc1.4d002a"';
+  }
+
+  function concatUint8(a, b) {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  async function playFromSecond(sec, autoSnap = false) {
     const cam = getSelectedCam();
     const video = $("#archive-video");
     if (!cam || !video) return;
@@ -473,7 +525,13 @@
       if (found) targetSec = found.sec;
     }
 
+    stopVideo();
+    const sessionId = arch.playSessionId;
+    const ctrl = new AbortController();
+    arch.abortCtrl = ctrl;
+
     arch.playStartSec = targetSec;
+    arch.mediaBaseOffset = 0;
     arch.currentSec = targetSec;
     updateClockDisplay(targetSec);
 
@@ -482,11 +540,139 @@
     const url = `/api/archive/${cam.id}/stream?start=${encodeURIComponent(startParam)}&duration=${arch.segmentDuration}&quality=${q}&_=${Date.now()}`;
 
     setOverlay(`Загрузка записи с ${secToHMS(targetSec)}...`);
-    video.pause();
-    video.src = url;
-    video.playbackRate = arch.speed;
-    video.load();
-    video.play().catch(() => {});
+
+    // Fallback to direct <video src> only if MediaSource is unavailable
+    if (!window.MediaSource) {
+      video.src = url;
+      video.playbackRate = arch.speed;
+      video.load();
+      video.play().catch(() => {});
+      return;
+    }
+
+    try {
+      const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
+      if (sessionId !== arch.playSessionId) return;
+      if (!resp.ok || !resp.body) {
+        setOverlay(`Ошибка загрузки записи (HTTP ${resp.status})`);
+        return;
+      }
+
+      const reader = resp.body.getReader();
+      let initBuf = new Uint8Array(0);
+      let streamDone = false;
+
+      // Read initial bytes until we have the moov/avcC header (or stream ends)
+      while (initBuf.length < 2048 || (findBytes(initBuf, [0x61, 0x76, 0x63, 0x43]) === -1 && initBuf.length < 65536)) {
+        const { value, done } = await reader.read();
+        if (sessionId !== arch.playSessionId) {
+          try { reader.cancel(); } catch {}
+          return;
+        }
+        if (value && value.length) initBuf = concatUint8(initBuf, value);
+        if (done) {
+          streamDone = true;
+          break;
+        }
+      }
+
+      if (initBuf.length === 0) {
+        setOverlay(`На ${secToHMS(targetSec)} записи нет — выберите синий участок на шкале`);
+        return;
+      }
+
+      const mime = detectMp4Mime(initBuf);
+      const ms = new MediaSource();
+      const objUrl = URL.createObjectURL(ms);
+      arch.objectUrl = objUrl;
+      video.src = objUrl;
+
+      await new Promise((resolve, reject) => {
+        ms.addEventListener("sourceopen", resolve, { once: true });
+        ms.addEventListener("error", reject, { once: true });
+      });
+      if (sessionId !== arch.playSessionId || ms.readyState !== "open") return;
+
+      const sb = ms.addSourceBuffer(mime);
+      const queue = [initBuf];
+      let startedPlayback = false;
+      let readerFinished = streamDone;
+
+      const tryFinish = () => {
+        if (readerFinished && queue.length === 0 && !sb.updating && ms.readyState === "open") {
+          try { ms.endOfStream(); } catch {}
+        }
+      };
+
+      const pumpQueue = () => {
+        if (sessionId !== arch.playSessionId || ms.readyState !== "open" || sb.updating) return;
+        if (queue.length > 0) {
+          const next = queue.shift();
+          try {
+            sb.appendBuffer(next);
+          } catch (err) {
+            if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0) {
+              // Trim old buffer behind currentTime
+              const removeEnd = Math.max(sb.buffered.start(0), video.currentTime - 15);
+              if (removeEnd > sb.buffered.start(0) + 1) {
+                queue.unshift(next);
+                try { sb.remove(sb.buffered.start(0), removeEnd); } catch {}
+              }
+            }
+          }
+        } else {
+          tryFinish();
+        }
+      };
+
+      sb.addEventListener("updateend", () => {
+        if (sessionId !== arch.playSessionId) return;
+        if (sb.buffered.length > 0) {
+          const bStart = sb.buffered.start(0);
+          if (!startedPlayback) {
+            arch.mediaBaseOffset = bStart;
+            if (video.currentTime < bStart) {
+              video.currentTime = bStart + 0.01;
+            }
+            startedPlayback = true;
+            video.playbackRate = arch.speed;
+            video.play().catch(() => {});
+            setOverlay(null);
+          } else if (video.currentTime < bStart - 0.05) {
+            video.currentTime = bStart + 0.01;
+          }
+        }
+        pumpQueue();
+      });
+
+      pumpQueue();
+
+      while (!readerFinished) {
+        const { value, done } = await reader.read();
+        if (sessionId !== arch.playSessionId) {
+          try { reader.cancel(); } catch {}
+          return;
+        }
+        if (value && value.length) {
+          // Backpressure if queue gets large (> 6 MB)
+          while (queue.length > 64 && sessionId === arch.playSessionId) {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          if (sessionId !== arch.playSessionId) return;
+          queue.push(value);
+          pumpQueue();
+        }
+        if (done) {
+          readerFinished = true;
+          tryFinish();
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (sessionId === arch.playSessionId) {
+        setOverlay("Ошибка воспроизведения архива: " + (err ? err.message : ""));
+      }
+    }
   }
 
   function seekRelative(deltaSec) {
@@ -501,10 +687,10 @@
       video.buffered &&
       video.buffered.length > 0
     ) {
-      const rel = targetSec - arch.playStartSec;
+      const rel = targetSec - arch.playStartSec + (arch.mediaBaseOffset || 0);
       const bStart = video.buffered.start(0);
       const bEnd = video.buffered.end(video.buffered.length - 1);
-      if (rel >= bStart && rel <= bEnd - 1) {
+      if (rel >= bStart && rel <= bEnd - 0.5) {
         video.currentTime = rel;
         arch.currentSec = targetSec;
         updateClockDisplay(targetSec);
@@ -623,12 +809,14 @@
     });
     video.addEventListener("timeupdate", () => {
       if (arch.playStartSec === null || Number.isNaN(video.currentTime)) return;
-      arch.currentSec = Math.min(86399, arch.playStartSec + video.currentTime);
+      const elapsed = Math.max(0, video.currentTime - (arch.mediaBaseOffset || 0));
+      arch.currentSec = Math.min(86399, arch.playStartSec + elapsed);
       updateClockDisplay(arch.currentSec);
     });
     video.addEventListener("ended", () => {
       if (arch.playStartSec === null) return;
-      const nextSec = Math.floor(arch.playStartSec + Math.max(10, video.currentTime || arch.segmentDuration));
+      const elapsed = Math.max(10, (video.currentTime || arch.segmentDuration) - (arch.mediaBaseOffset || 0));
+      const nextSec = Math.floor(arch.playStartSec + elapsed);
       if (nextSec < 86380) {
         const nextSeg = findSegmentAtOrAfter(nextSec);
         if (nextSeg && nextSeg.sec > arch.playStartSec + 2) {
@@ -852,7 +1040,7 @@
       if (!arch.draggingTl) return;
       arch.draggingTl = false;
       if (arch.selectedCamId && arch.currentSec !== null) {
-        playFromSecond(arch.currentSec, false);
+        playFromSecond(arch.currentSec, true);
       }
     });
   }
