@@ -48,11 +48,10 @@
 
 ---
 
-## Быстрое развёртывание (Dockge / Portainer / Docker Compose)
+## Способы развёртывания
 
-Никаких локальных файлов и `git clone` не требуется — достаточно одного `compose.yaml`.
-
-### 1. Dockge или Portainer
+### Способ 1. Dockge или Portainer (Web editor — за 1 минуту)
+Никаких локальных файлов и `git clone` не требуется — достаточно одного `compose.yaml`:
 * **Dockge:** `+ Compose` → имя `cctv-web` → вставьте конфиг ниже → **Deploy**.
 * **Portainer:** `Stacks` → `+ Add stack` → имя `cctv-web` → `Web editor` → вставьте конфиг ниже → **Deploy the stack**.
 
@@ -100,7 +99,54 @@ networks:
     driver: bridge
 ```
 
-### 2. Первый вход
+### Способ 2. Portainer напрямую из GitHub (Repository)
+1. Откройте **Portainer → Stacks → `+ Add stack`** → **Name:** `cctv-web`.
+2. Выберите **Build method → Repository**:
+   * **Repository URL:** `https://github.com/Sergey125/cctv_web`
+   * **Repository reference:** `refs/heads/main`
+   * **Compose path:** `compose.yaml`
+3. Нажмите **Deploy the stack**.
+
+### Способ 3. Linux через терминал (Docker Compose, без `git clone`)
+```bash
+mkdir -p /opt/cctv-web && cd /opt/cctv-web
+curl -fsSLO https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
+docker compose up -d
+```
+*(Если нужно запустить на другом порту, например `8085`: `APP_PORT=8085 docker compose up -d`.)*
+
+### Способ 4. Локальная сборка из исходников (для своих доработок)
+```bash
+git clone https://github.com/Sergey125/cctv_web.git cctv-web
+cd cctv-web
+docker build -t ghcr.io/sergey125/cctv_web:latest ./app
+docker compose up -d --pull never
+```
+
+### Способ 5. Доступ по HTTPS через Nginx (Reverse Proxy)
+Для работы видеопотоков через HTTPS обязательно проксирование WebSocket:
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name cctv.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/cctv.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cctv.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+    }
+}
+```
+
+### Первый вход
 Откройте **`http://<IP-сервера>:8080`**:
 * **Чистая установка:** придумайте логин, ФИО и пароль администратора — `SECRET_KEY` сгенерируется автоматически внутри volume `cctv_data`.
 * **Перенос со старого сервера:** нажмите прямо на экране первого запуска **«Восстановить из файла бэкапа (.json)»**.
