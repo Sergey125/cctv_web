@@ -607,7 +607,21 @@
       const pumpQueue = () => {
         if (sessionId !== arch.playSessionId || ms.readyState !== "open" || sb.updating) return;
         if (queue.length > 0) {
-          const next = queue.shift();
+          // Batch queued chunks into one appendBuffer call (faster & fewer MSE stalls)
+          let next;
+          if (queue.length === 1) {
+            next = queue.shift();
+          } else {
+            let total = 0;
+            for (const c of queue) total += c.byteLength;
+            next = new Uint8Array(total);
+            let off = 0;
+            while (queue.length) {
+              const c = queue.shift();
+              next.set(c, off);
+              off += c.byteLength;
+            }
+          }
           try {
             sb.appendBuffer(next);
           } catch (err) {

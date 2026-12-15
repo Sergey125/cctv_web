@@ -741,6 +741,7 @@ async def _stream_altcam_mp4(
     start_dt: datetime,
     duration_sec: int,
     file_type: int = 5,
+    download: bool = False,
 ) -> AsyncGenerator[bytes, None]:
     ch0 = max(0, int(channel) - 1)
     _, sid = await _altcam_login(host, user, plain_pass, force_new=True)
@@ -815,6 +816,11 @@ async def _stream_altcam_mp4(
         if not first_payload:
             return
 
+        movflags = (
+            "frag_keyframe+empty_moov+default_base_moof"
+            if download
+            else "frag_every_frame+empty_moov+default_base_moof"
+        )
         if is_hevc:
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -822,7 +828,7 @@ async def _stream_altcam_mp4(
                 "-f", "hevc", "-r", str(fps), "-i", "pipe:0",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p",
                 "-flush_packets", "1",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-movflags", movflags,
                 "-f", "mp4", "pipe:1",
             ]
         else:
@@ -832,7 +838,7 @@ async def _stream_altcam_mp4(
                 "-f", "h264", "-r", str(fps), "-i", "pipe:0",
                 "-c:v", "copy",
                 "-flush_packets", "1",
-                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-movflags", movflags,
                 "-f", "mp4", "pipe:1",
             ]
 
@@ -903,14 +909,20 @@ async def _stream_altcam_mp4(
                 pass
 
 
-async def _stream_rtsp_ffmpeg_mp4(rtsp_url: str, duration_sec: int) -> AsyncGenerator[bytes, None]:
+async def _stream_rtsp_ffmpeg_mp4(rtsp_url: str, duration_sec: int, download: bool = False) -> AsyncGenerator[bytes, None]:
+    movflags = (
+        "frag_keyframe+empty_moov+default_base_moof"
+        if download
+        else "frag_every_frame+empty_moov+default_base_moof"
+    )
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         "-rtsp_transport", "tcp",
         "-i", rtsp_url,
         "-t", str(max(5, min(1800, int(duration_sec)))),
         "-c:v", "copy", "-an",
-        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-flush_packets", "1",
+        "-movflags", movflags,
         "-f", "mp4", "pipe:1",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -957,7 +969,7 @@ def build_archive_stream_response(
     if driver == "devline":
         gen = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality)
     elif driver == "altcam_longse":
-        gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5)
+        gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download)
     elif driver == "hikvision":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -965,7 +977,7 @@ def build_archive_stream_response(
         st_s = start_dt.strftime("%Y%m%dT%H%M%SZ")
         en_s = end_dt.strftime("%Y%m%dT%H%M%SZ")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/Streaming/tracks/{int(channel)}01?starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur)
+        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download)
     elif driver == "dahua":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -973,7 +985,7 @@ def build_archive_stream_response(
         st_s = start_dt.strftime("%Y_%m_%d_%H_%M_%S")
         en_s = end_dt.strftime("%Y_%m_%d_%H_%M_%S")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/cam/playback?channel={int(channel)}&starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur)
+        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download)
     else:
         raise HTTPException(
             status_code=501,
