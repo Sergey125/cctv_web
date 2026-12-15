@@ -4,9 +4,9 @@
   <p><strong>Лёгкий веб-сервер видеонаблюдения (VMS) для объединения регистраторов и IP-камер в одном окне браузера</strong></p>
 
   <p>
-    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.1.3-3b82f6?style=flat-square" alt="Version 1.1.3" /></a>
+    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.2.1-3b82f6?style=flat-square" alt="Version 1.2.1" /></a>
     <a href="https://github.com/Sergey125/cctv_web/pkgs/container/cctv_web"><img src="https://img.shields.io/badge/GHCR-docker%20image-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Image" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/FastAPI-Python%203.12-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
     <img src="https://img.shields.io/badge/streaming-go2rtc%20MSE-111827?style=flat-square" alt="go2rtc" />
   </p>
@@ -22,7 +22,7 @@
 
 | Бренд / Платформа | Основной поток (HD) | Субпоток (SD) | Автопоиск каналов | Прямой архив |
 | :--- | :---: | :---: | :---: | :---: |
-| **Tantos** (QV RTSP Server) | `/mode=real&idc={ch}&ids=1` | `/mode=real&idc={ch}&ids=2` | Да | Нет (только live) |
+| **Tantos** (Qualvision / QV RTSP) | `/mode=real&idc={ch}&ids=1` | `/mode=real&idc={ch}&ids=2` | Да | **Да** (TCP `:34567` → MP4) |
 | **AltCam** (Longse) | `/{ch}0` | `/11`, `/22`, `/32` (H.264) или `/{ch}1` | Да | **Да** (API + WS → MP4) |
 | **Линия / DevLine** (порт `9784`) | `ffmpeg:rtsp://.../main#video=copy` | `ffmpeg:rtsp://.../sub#video=copy` | Да (+ имена из API) | **Да** (RPC + MP4) |
 | **Hikvision / HiWatch / Ezviz** | `/Streaming/Channels/{ch}01` | `/Streaming/Channels/{ch}02` | Да | **Да** (ISAPI + RTSP) |
@@ -185,6 +185,22 @@ server {
 
 ---
 
+## English Overview
+
+**CCTV Web** is a lightweight, self-hosted web VMS (Video Management System) built with **FastAPI**, **go2rtc**, and **Docker** that unifies IP cameras and NVRs from multiple vendors into a single modern browser interface — no ActiveX/IE plugins, no per-channel licenses, and **zero server-side video storage** (direct NVR archive playback).
+
+* **Direct NVR Archive Playback (Frigate-style UI):** calendar, interactive 24h/6h/2h vertical timeline, instant scrubbing, playback speed (`0.5×–4×`), JPG snapshots, and zero-reencode MP4 clip export directly from **Tantos / Qualvision (`:34567`)**, **AltCam / Longse (HTTP + WS)**, **DevLine / Линия (HTTP JSON-RPC + MP4)**, **Hikvision (ISAPI)**, and **Dahua (CGI)**.
+* **Live Multi-Camera Grid:** `1×1` to `6×6` layouts, drag-and-drop, saved view presets, tour/carousel mode, live browser recording (`.webm`), audio toggle, and fullscreen digital zoom.
+* **Network Auto-Discovery & 19 RTSP Presets:** Tantos, AltCam, DevLine, Hikvision, HiWatch, Ezviz, Dahua, RVi, IMOU, Uniview, XM/XMEye, TVT, TRASSIR, Reolink, TP-Link Tapo/VIGI, Axis, Wisenet, Tiandy, Novicam.
+* **Role-Based Access Control (RBAC):** per-camera View & Archive permissions, HD/SD restrictions, MP4 export gating, configurable session TTL, and encrypted portable backups.
+* **1-Minute Deploy:** ready-to-run Docker image (`ghcr.io/sergey125/cctv_web:latest`) for **Dockge**, **Portainer**, and **Docker Compose**.
+
+---
+
 ## Лицензия
 
 Проект распространяется под лицензией [MIT License](LICENSE).
+
+---
+
+<sub>Ключевые слова / Keywords: видеонаблюдение, веб-интерфейс для камер, объединение видеорегистраторов, просмотр архива без ActiveX, Tantos архив браузер, Qualvision 34567, AltCam Longse архив, Линия DevLine web, Hikvision, Dahua, RTSP, go2rtc, MSE, Docker VMS, Portainer, Dockge, self-hosted CCTV NVR viewer, Frigate-style timeline.</sub>
