@@ -28,6 +28,178 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
+# ---------- Tantos / Qualvision TCP :34567 Protocol ----------
+
+def _qv_pack_time(dt: datetime) -> int:
+    return (
+        ((dt.year - 2000) << 26)
+        | (dt.month << 22)
+        | (dt.day << 17)
+        | (dt.hour << 12)
+        | (dt.minute << 6)
+        | dt.second
+    )
+
+
+def _qv_make_hdr(b0: int, b1: int = 0, b2: int = 0, b3: int = 0, plen: int = 0, extra: bytes = b"") -> bytes:
+    h = bytearray(32)
+    h[0], h[1], h[2], h[3] = b0, b1, b2, b3
+    struct.pack_into("<I", h, 4, plen)
+    if extra:
+        h[8 : 8 + min(24, len(extra))] = extra[:24]
+    return bytes(h)
+
+
+async def _qv_recv_pkt(reader: asyncio.StreamReader, timeout: float = 6.0) -> Tuple[bytes, bytes]:
+    hdr = await asyncio.wait_for(reader.readexactly(32), timeout=timeout)
+    plen = struct.unpack_from("<I", hdr, 4)[0]
+    if plen > 16 * 1024 * 1024:
+        raise RuntimeError(f"QV packet too large: {plen}")
+    body = await asyncio.wait_for(reader.readexactly(plen), timeout=timeout) if plen > 0 else b""
+    return hdr, body
+
+
+async def _qv_login(
+    host: str,
+    username: str,
+    password: str,
+    port: int = 34567,
+    timeout: float = 4.0,
+) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter, int]:
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+    try:
+        cred = f"{username}&&{password}".encode("utf-8")
+        login_extra = b"\xffC0006" + b"\x00" * 10 + b"\x04\x01\x00\x00\x00\x00\xa1\xaa"
+        writer.write(_qv_make_hdr(0x0A, 0x00, 0x01, 0x50, len(cred), login_extra) + cred)
+        writer.write(_qv_make_hdr(0xA0, 0x00, 0x01, 0x50, len(cred), login_extra) + cred)
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        hdr, _ = await _qv_recv_pkt(reader, timeout=timeout)
+        if hdr[0] != 0xB0:
+            raise RuntimeError(f"QV unexpected login reply 0x{hdr[0]:02x}")
+        if hdr[8] != 0:
+            raise PermissionError("Tantos / Qualvision отклонил логин/пароль")
+        session_id = struct.unpack_from("<I", hdr, 16)[0]
+        return reader, writer, session_id
+    except Exception:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        raise
+
+
+async def _qv_query_days(
+    host: str,
+    username: str,
+    password: str,
+    channel: int,
+    year: int,
+    month: int,
+) -> List[int]:
+    last_day = calendar.monthrange(year, month)[1]
+    ch0 = max(0, int(channel) - 1)
+    ch_mask = (1 << ch0) if ch0 < 32 else 0xFF
+    reader, writer, _ = await _qv_login(host, username, password, timeout=4.0)
+    try:
+        req = bytearray(68)
+        struct.pack_into("<II", req, 0, 0x3E, 60)
+        struct.pack_into("<III", req, 12, year, month, 1)
+        struct.pack_into("<II", req, 44, 23, ch_mask)
+        writer.write(_qv_make_hdr(0, 0, 0, 0, len(req)) + bytes(req))
+        await asyncio.wait_for(writer.drain(), timeout=4.0)
+        _, rb = await _qv_recv_pkt(reader, timeout=5.0)
+        if len(rb) < 12:
+            return []
+        mask = struct.unpack_from("<I", rb, 8)[0]
+        return [d for d in range(1, last_day + 1) if (mask >> (d - 1)) & 1]
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+def _qv_parse_rec_filename(fn: str) -> Optional[Dict[str, Any]]:
+    # Format: 00_2026-12-15-09-00-05_2026-12-15-09-03-17_00_01_21889025_334_00_01_134531
+    parts = fn.strip().split("_")
+    if len(parts) < 7:
+        return None
+    try:
+        st = datetime.strptime(parts[1], "%Y-%m-%d-%H-%M-%S")
+        en = datetime.strptime(parts[2], "%Y-%m-%d-%H-%M-%S")
+        rec_id = int(parts[5])
+        file_idx = int(parts[6])
+        return {"start": st, "end": en, "rec_id": rec_id, "file_idx": file_idx}
+    except Exception:
+        return None
+
+
+async def _qv_query_records(
+    host: str,
+    username: str,
+    password: str,
+    channel: int,
+    start_dt: datetime,
+    end_dt: datetime,
+    max_pages: int = 25,
+) -> List[Dict[str, Any]]:
+    ch0 = max(0, int(channel) - 1)
+    reader, writer, _ = await _qv_login(host, username, password, timeout=4.0)
+    results: List[Dict[str, Any]] = []
+    seen_ids = set()
+    cur = start_dt
+    try:
+        for _ in range(max_pages):
+            if cur >= end_dt:
+                break
+            req = bytearray(172)
+            struct.pack_into("<II", req, 0, 0x3D, 164)
+            req[8] = ch0 & 0xFF
+            req[9] = 0x17  # all record types
+            struct.pack_into(
+                "<IIIIIII", req, 12,
+                cur.year, cur.month, cur.day, 0, cur.hour, cur.minute, cur.second,
+            )
+            struct.pack_into(
+                "<IIIIIII", req, 44,
+                end_dt.year, end_dt.month, end_dt.day, 0, end_dt.hour, end_dt.minute, end_dt.second,
+            )
+            writer.write(_qv_make_hdr(0, 0, 0, 0, len(req)) + bytes(req))
+            await asyncio.wait_for(writer.drain(), timeout=4.0)
+            _, rb = await _qv_recv_pkt(reader, timeout=6.0)
+            if len(rb) < 8:
+                break
+            sublen = struct.unpack_from("<I", rb, 4)[0]
+            nrecs = sublen // 164
+            if nrecs <= 0:
+                break
+            last_end = cur
+            for i in range(nrecs):
+                off = 8 + i * 164
+                if off + 164 > len(rb):
+                    break
+                rec_bytes = rb[off : off + 164]
+                fn = rec_bytes[68:].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                parsed = _qv_parse_rec_filename(fn)
+                if not parsed:
+                    continue
+                if parsed["rec_id"] not in seen_ids:
+                    seen_ids.add(parsed["rec_id"])
+                    results.append(parsed)
+                if parsed["end"] > last_end:
+                    last_end = parsed["end"]
+            if nrecs < 80:
+                break
+            cur = last_end if last_end > cur else (cur + timedelta(seconds=1))
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+    results.sort(key=lambda r: r["start"])
+    return results
+
+
 # ---------- AltCam / Longse Session Cache & Auth ----------
 
 _ALTCAM_SESSIONS: Dict[Tuple[str, str], Tuple[str, float]] = {}
@@ -242,6 +414,25 @@ async def probe_recorder_archive(
         except Exception:
             pass
 
+    # 2b. Tantos / Qualvision binary TCP protocol on port 34567
+    if vendor_preset in ("tantos", "tantos_qv", "xm", "xm_auth", "custom", "generic_h264"):
+        try:
+            today = date.today()
+            await _qv_query_days(host, username, password, 1, today.year, today.month)
+            return {
+                "archive_support": "full",
+                "archive_driver": "tantos_qv",
+                "archive_note": "Tantos / Qualvision TCP :34567 (календарь, таймлайн, просмотр, экспорт)",
+            }
+        except PermissionError:
+            return {
+                "archive_support": "partial",
+                "archive_driver": "tantos_qv",
+                "archive_note": "Tantos / Qualvision :34567 найден, проверьте логин/пароль",
+            }
+        except Exception:
+            pass
+
     # 3. Hikvision ISAPI ContentMgmt + RTSP Playback
     if vendor_preset in ("hikvision", "custom", "generic_h264"):
         try:
@@ -428,6 +619,13 @@ async def get_archive_days(
                 continue
         return sorted(found_days)
 
+    if driver == "tantos_qv":
+        try:
+            return await _qv_query_days(host, user, plain_pass, channel, year, month)
+        except Exception as exc:
+            logger.debug("Tantos QV query_days error: %s", exc)
+            return []
+
     if driver == "hikvision":
         search_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <CMSearchDescription>
@@ -594,6 +792,24 @@ async def get_archive_timeline(
                     segments.append({"start": st, "end": en, "type": seg_type})
             except Exception:
                 continue
+
+    elif driver == "tantos_qv":
+        day_start = datetime(d.year, d.month, d.day, 0, 0, 0)
+        day_end = datetime(d.year, d.month, d.day, 23, 59, 59)
+        try:
+            recs = await _qv_query_records(host, user, plain_pass, channel, day_start, day_end, max_pages=25)
+            for r in recs:
+                st = r["start"]
+                en = r["end"]
+                if en < day_start or st > day_end:
+                    continue
+                s_sec = 0 if st < day_start else (st.hour * 3600 + st.minute * 60 + st.second)
+                e_sec = 86400 if en > day_end else (en.hour * 3600 + en.minute * 60 + en.second)
+                if e_sec <= s_sec:
+                    e_sec = min(86400, s_sec + 1)
+                segments.append({"start": s_sec, "end": e_sec, "type": "continuous"})
+        except Exception as exc:
+            logger.debug("Tantos QV timeline error: %s", exc)
 
     elif driver == "hikvision":
         search_xml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -1014,6 +1230,191 @@ async def _stream_rtsp_ffmpeg_mp4(
                 pass
 
 
+async def _stream_tantos_qv_mp4(
+    host: str,
+    user: str,
+    plain_pass: str,
+    channel: int,
+    start_dt: datetime,
+    duration_sec: int,
+    download: bool = False,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
+) -> AsyncGenerator[bytes, None]:
+    ch0 = max(0, int(channel) - 1)
+    ch_mask = 1 << (ch0 & 0x07)
+    dur = max(5, min(1800, int(duration_sec)))
+    end_dt = start_dt + timedelta(seconds=dur)
+
+    async def should_stop() -> bool:
+        if cancel_ev and cancel_ev.is_set():
+            return True
+        if request and await request.is_disconnected():
+            return True
+        return False
+
+    # Find matching recording segments around [start_dt, end_dt]
+    search_from = start_dt - timedelta(minutes=10)
+    search_to = end_dt + timedelta(minutes=2)
+    try:
+        all_recs = await _qv_query_records(host, user, plain_pass, channel, search_from, search_to, max_pages=10)
+    except Exception as exc:
+        logger.debug("Tantos QV stream search error: %s", exc)
+        return
+
+    recs = [r for r in all_recs if r["end"] > start_dt and r["start"] < end_dt]
+    if not recs:
+        # If exact timestamp falls in a brief gap, pick nearest upcoming segment within window
+        recs = [r for r in all_recs if r["start"] >= start_dt and r["start"] < end_dt]
+    if not recs:
+        return
+
+    proc: Optional[asyncio.subprocess.Process] = None
+    feeder_task: Optional[asyncio.Task] = None
+    ctrl_writer: Optional[asyncio.StreamWriter] = None
+    data_writer: Optional[asyncio.StreamWriter] = None
+
+    try:
+        if await should_stop():
+            return
+
+        ctrl_reader, ctrl_writer, session_id = await _qv_login(host, user, plain_pass, timeout=5.0)
+        data_reader, data_writer = await asyncio.wait_for(asyncio.open_connection(host, 34567), timeout=5.0)
+
+        f1_extra = bytearray(24)
+        struct.pack_into("<I", f1_extra, 0, session_id)
+        f1_extra[4] = 0x02
+        f1_extra[5] = 0x11
+        data_writer.write(_qv_make_hdr(0xF1, 0, 0, 0, 0, bytes(f1_extra)))
+        await asyncio.wait_for(data_writer.drain(), timeout=4.0)
+        await asyncio.sleep(0.02)
+
+        movflags = (
+            "frag_keyframe+empty_moov+default_base_moof"
+            if download
+            else "frag_every_frame+empty_moov+default_base_moof"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-fflags", "+genpts+discardcorrupt",
+            "-f", "h264", "-r", "25",
+            "-i", "pipe:0",
+            "-t", str(dur),
+            "-c:v", "copy", "-an",
+            "-flush_packets", "1",
+            "-movflags", movflags,
+            "-f", "mp4", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def _feed_qv() -> None:
+            assert proc is not None and proc.stdin is not None
+            assert ctrl_writer is not None
+            frames_written = 0
+            max_frames = int(dur * 30) + 50
+            try:
+                for idx, rec in enumerate(recs):
+                    if await should_stop() or frames_written >= max_frames:
+                        break
+                    seek_dt = max(start_dt, rec["start"]) if idx == 0 else rec["start"]
+                    seg_end = min(end_dt, rec["end"])
+                    if seek_dt >= seg_end:
+                        continue
+
+                    c2_extra = bytearray(24)
+                    c2_extra[0] = ch_mask
+                    struct.pack_into("<H", c2_extra, 1, seek_dt.year)
+                    c2_extra[3] = seek_dt.month
+                    c2_extra[4] = seek_dt.day
+                    c2_extra[5] = seek_dt.hour
+                    c2_extra[6] = seek_dt.minute
+                    c2_extra[7] = seek_dt.second
+                    struct.pack_into("<I", c2_extra, 9, rec["rec_id"])
+                    struct.pack_into("<H", c2_extra, 14, rec["file_idx"] & 0xFFFF)
+                    c2_extra[19] = 0x01
+                    struct.pack_into("<I", c2_extra, 20, _qv_pack_time(rec["end"]))
+                    ctrl_writer.write(_qv_make_hdr(0xC2, 0, 0, 0, 0, bytes(c2_extra)))
+                    await asyncio.wait_for(ctrl_writer.drain(), timeout=4.0)
+
+                    end_packed = _qv_pack_time(seg_end)
+                    saw_video = False
+                    while not await should_stop() and frames_written < max_frames:
+                        try:
+                            fh, fb = await _qv_recv_pkt(data_reader, timeout=4.0)
+                        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
+                            break
+                        if fh[:4] != b"\xbb\x11\xee\x00":
+                            continue
+                        if len(fb) == 0:
+                            # End of segment marker from NVR
+                            break
+                        if len(fb) < 24:
+                            continue
+                        sm = fb[:4]
+                        if sm not in (b"\x00\x00\x01\xe1", b"\x00\x00\x01\xe0"):
+                            continue
+                        # Wait for first I-frame before feeding ffmpeg
+                        if not saw_video and sm != b"\x00\x00\x01\xe1":
+                            continue
+                        saw_video = True
+                        sub_len = struct.unpack_from("<I", fb, 4)[0]
+                        ts_packed = struct.unpack_from("<I", fb, 8)[0]
+                        payload = fb[20 : 20 + sub_len]
+                        if payload:
+                            proc.stdin.write(payload)
+                            await proc.stdin.drain()
+                            frames_written += 1
+                        if ts_packed >= end_packed and frames_written > 10:
+                            break
+            except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+                pass
+            except Exception as exc:
+                logger.debug("Tantos QV feeder ended: %s", exc)
+            finally:
+                try:
+                    if proc and proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+
+        feeder_task = asyncio.create_task(_feed_qv())
+        assert proc.stdout is not None
+        while True:
+            if await should_stop():
+                break
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    break
+                continue
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        # Kill ffmpeg synchronously FIRST so CancelledError / generator close never leaks a zombie
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if feeder_task is not None and not feeder_task.done():
+            feeder_task.cancel()
+        for w in (data_writer, ctrl_writer):
+            if w is not None:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+
+
 def build_archive_stream_response(
     rec: Dict[str, Any],
     plain_pass: str,
@@ -1050,6 +1451,8 @@ def build_archive_stream_response(
         gen = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality, request=request, cancel_ev=cancel_ev)
     elif driver == "altcam_longse":
         gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download, request=request, cancel_ev=cancel_ev)
+    elif driver == "tantos_qv":
+        gen = _stream_tantos_qv_mp4(host, user, plain_pass, channel, start_dt, dur, download=download, request=request, cancel_ev=cancel_ev)
     elif driver == "hikvision":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")

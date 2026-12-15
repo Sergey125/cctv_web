@@ -1009,13 +1009,14 @@
           item.title = "Клик — вкл/выкл • Перетащите на любую ячейку сетки";
 
           const hasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
+          const sdActive = isPlaying && curQ === "sub";
+          const hdActive = isPlaying && curQ === "main";
           item.innerHTML = `
             <span class="status-dot ${st}" id="sb-dot-${cam.id}"></span>
             <span class="cam-item-name">${esc(cam.name)}</span>
             <span class="inline-actions">
-              ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${isPlaying && curQ === "sub" ? "is-active" : ""}" title="Субпоток (SD)">SD</button>` : ""}
-              ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${isPlaying && curQ === "main" ? "is-active" : ""}" title="Основной поток (HD)">HD</button>` : ""}
-              <button class="mini-act-btn stop-btn btn-cam-stop" title="Остановить поток">&#9632;</button>
+              ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${sdActive ? "is-active" : ""}" title="${sdActive ? "Нажмите ещё раз, чтобы остановить поток" : "Субпоток (SD)"}">SD</button>` : ""}
+              ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${hdActive ? "is-active" : ""}" title="${hdActive ? "Нажмите ещё раз, чтобы остановить поток" : "Основной поток (HD)"}">HD</button>` : ""}
               ${hasArch ? `<button class="mini-act-btn btn-sb-arch" title="Открыть архив камеры">&#128339;</button>` : ""}
               ${canRename ? `<button class="mini-act-btn btn-sb-rename" title="${renameTitle}">&#9998;</button>` : ""}
             </span>
@@ -1033,20 +1034,24 @@
           if (sdBtn) {
             sdBtn.addEventListener("click", (e) => {
               e.stopPropagation();
-              startSingleCameraQuality(cam.id, "sub");
+              if (sdActive) {
+                stopSingleCamera(cam.id);
+              } else {
+                startSingleCameraQuality(cam.id, "sub");
+              }
             });
           }
           const hdBtn = item.querySelector(".btn-cam-hd");
           if (hdBtn) {
             hdBtn.addEventListener("click", (e) => {
               e.stopPropagation();
-              startSingleCameraQuality(cam.id, "main");
+              if (hdActive) {
+                stopSingleCamera(cam.id);
+              } else {
+                startSingleCameraQuality(cam.id, "main");
+              }
             });
           }
-          item.querySelector(".btn-cam-stop").addEventListener("click", (e) => {
-            e.stopPropagation();
-            stopSingleCamera(cam.id);
-          });
 
           const renBtn = item.querySelector(".btn-sb-rename");
           if (renBtn) {
