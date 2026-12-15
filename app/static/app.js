@@ -1777,7 +1777,7 @@
       `
       <form id="discover-form">
         <label>Подсети или диапазоны IP (через запятую, до 1024 адресов)
-          <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 192.168.4.0/24" required />
+          <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 10.0.0.0/24" required />
         </label>
         <div class="modal-actions" style="margin-top:8px;margin-bottom:14px">
           <button type="button" class="btn" id="cancel-modal">Закрыть</button>

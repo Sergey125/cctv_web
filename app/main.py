@@ -812,7 +812,7 @@ async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)
     if not targets:
         raise HTTPException(
             status_code=400,
-            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.13.1-254",
+            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.1.1-254",
         )
 
     with get_db() as conn:
