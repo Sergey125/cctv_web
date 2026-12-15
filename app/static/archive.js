@@ -392,24 +392,55 @@
     badge.classList.remove("hidden", "green", "amber", "gray");
     if (cam.archive_support === "full") {
       badge.classList.add("green");
-      badge.textContent = cam.archive_driver === "devline" ? "Линия MP4" : cam.archive_driver === "altcam_longse" ? "AltCam H.264" : cam.archive_driver.toUpperCase();
+      badge.textContent =
+        cam.archive_driver === "devline"
+          ? "Линия MP4"
+          : cam.archive_driver === "altcam_longse"
+          ? "AltCam H.264"
+          : cam.archive_driver === "tantos_qv"
+          ? "Tantos H.264"
+          : cam.archive_driver.toUpperCase();
     } else {
       badge.classList.add("amber");
       badge.textContent = "Частично";
     }
 
-    // Quality toggle only for DevLine when HD is allowed
-    const qBtn = $("#arch-btn-quality");
-    const showQuality = cam.archive_driver === "devline" && canHd();
-    qBtn.classList.toggle("hidden", !showQuality);
-    if (!canHd()) arch.quality = "sub";
-    qBtn.textContent = arch.quality === "main" ? "HD" : "SD";
+    // Quality selector (SD / HD) only when recorder supports both archive streams and user has HD permission
+    const qGroup = $("#arch-quality-group");
+    const supportsDualStream = cam.archive_driver === "devline";
+    const showQuality = supportsDualStream && canHd();
+    if (qGroup) qGroup.classList.toggle("hidden", !showQuality);
+    if (!supportsDualStream) {
+      arch.quality = "main";
+    } else if (!canHd()) {
+      arch.quality = "sub";
+    }
+    $$("#arch-quality-group button").forEach((b) =>
+      b.classList.toggle("active", b.dataset.quality === arch.quality)
+    );
 
     // Download button strictly gated by allow_archive_download
     $("#arch-btn-download").classList.toggle("hidden", !canDownload());
 
-    setOverlay("Загрузка календаря и шкалы времени...");
-    const days = await loadCalendarDays(cam.id, arch.calYear, arch.calMonth);
+    setOverlay("Загрузка архива...");
+    const initDate = arch.selectedDate;
+    // Fetch calendar days and today's timeline IN PARALLEL so playback starts immediately
+    const [days, initTl] = await Promise.all([
+      loadCalendarDays(cam.id, arch.calYear, arch.calMonth),
+      api(`/api/archive/${cam.id}/timeline?date=${initDate}`).catch(() => null),
+    ]);
+    if (arch.selectedCamId !== cam.id) return;
+
+    const initSegs = (initTl && initTl.segments) || [];
+    if (initSegs.length > 0) {
+      arch.segments = initSegs;
+      renderTimeline();
+      const lastSeg = arch.segments[arch.segments.length - 1];
+      const startSec = Math.max(lastSeg.start, lastSeg.end - 120);
+      scrollTimelineToSec(startSec);
+      playFromSecond(startSec);
+      return;
+    }
 
     // If selected date has no recordings, jump to the latest recorded day in this month
     const curD = Number(arch.selectedDate.split("-")[2]);
@@ -420,9 +451,14 @@
       const latestDay = Math.max(...Array.from(days));
       arch.selectedDate = `${arch.calYear}-${pad(arch.calMonth)}-${pad(latestDay)}`;
       renderCalendar();
+      await selectDate(arch.selectedDate);
+    } else {
+      arch.segments = [];
+      arch.currentSec = null;
+      renderTimeline();
+      updateClockDisplay(null);
+      setOverlay(`Записей за ${fmtDateRu(initDate)} нет`);
     }
-
-    await selectDate(arch.selectedDate);
   }
 
   async function selectDate(isoDate) {
@@ -563,7 +599,7 @@
       let streamDone = false;
 
       // Read initial bytes until we have the moov/avcC header (or stream ends)
-      while (initBuf.length < 2048 || (findBytes(initBuf, [0x61, 0x76, 0x63, 0x43]) === -1 && initBuf.length < 65536)) {
+      while (initBuf.length < 512 || (findBytes(initBuf, [0x61, 0x76, 0x63, 0x43]) === -1 && initBuf.length < 65536)) {
         const { value, done } = await reader.read();
         if (sessionId !== arch.playSessionId) {
           try { reader.cancel(); } catch {}
@@ -662,9 +698,36 @@
               if (mb) mb.textContent = "🔇";
               video.play().catch(() => {});
             });
-            setOverlay(null);
+            // Keep overlay until an actual video frame renders; if MSE stalls with 0 decoded frames,
+            // fall back automatically to native <video src> demuxer.
+            if (video.readyState >= 2 && video.videoWidth > 0) {
+              setOverlay(null);
+            } else {
+              setTimeout(() => {
+                if (sessionId !== arch.playSessionId) return;
+                const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+                const noFrames = video.videoWidth === 0 || (q && q.totalVideoFrames === 0 && video.readyState < 3);
+                if (noFrames && video.readyState < 3) {
+                  try { ctrl.abort(); } catch {}
+                  if (arch.objectUrl) {
+                    try { URL.revokeObjectURL(arch.objectUrl); } catch {}
+                    arch.objectUrl = null;
+                  }
+                  video.src = url;
+                  video.playbackRate = arch.speed;
+                  video.load();
+                  video.play().catch(() => {
+                    video.muted = true;
+                    video.play().catch(() => {});
+                  });
+                }
+              }, 4000);
+            }
           } else if (video.currentTime < bStart - 0.05) {
             video.currentTime = bStart + 0.01;
+          } else if (!sb.updating && video.currentTime - bStart > 60) {
+            // Drop already-watched media to keep memory low
+            try { sb.remove(bStart, video.currentTime - 30); return; } catch {}
           }
         }
         pumpQueue();
@@ -679,9 +742,20 @@
           return;
         }
         if (value && value.length) {
-          // Backpressure if queue gets large (> 6 MB)
-          while (queue.length > 64 && sessionId === arch.playSessionId) {
-            await new Promise((r) => setTimeout(r, 80));
+          // Backpressure: some NVRs (Tantos) push archive much faster than realtime.
+          // Stop reading while the queue is large OR we already have > 40s buffered ahead,
+          // so TCP backpressure throttles ffmpeg/NVR and MSE never hits QuotaExceeded.
+          const aheadSec = () => {
+            try {
+              if (!sb.buffered.length) return 0;
+              return sb.buffered.end(sb.buffered.length - 1) - video.currentTime;
+            } catch { return 0; }
+          };
+          while (
+            sessionId === arch.playSessionId &&
+            (queue.length > 64 || (startedPlayback && aheadSec() > 40))
+          ) {
+            await new Promise((r) => setTimeout(r, 150));
           }
           if (sessionId !== arch.playSessionId) return;
           queue.push(value);
@@ -894,13 +968,19 @@
       };
     });
 
-    // Quality toggle
-    $("#arch-btn-quality").onclick = () => {
-      if (!canHd()) return;
-      arch.quality = arch.quality === "sub" ? "main" : "sub";
-      $("#arch-btn-quality").textContent = arch.quality === "main" ? "HD" : "SD";
-      if (arch.currentSec !== null) playFromSecond(arch.currentSec, false);
-    };
+    // Quality selector (SD / HD)
+    $$("#arch-quality-group button").forEach((btn) => {
+      btn.onclick = () => {
+        const nextQ = btn.dataset.quality === "main" ? "main" : "sub";
+        if (nextQ === "main" && !canHd()) return;
+        if (arch.quality === nextQ) return;
+        arch.quality = nextQ;
+        $$("#arch-quality-group button").forEach((b) =>
+          b.classList.toggle("active", b.dataset.quality === arch.quality)
+        );
+        if (arch.currentSec !== null) playFromSecond(arch.currentSec, false);
+      };
+    });
 
     // Mute toggle
     video.muted = true;
@@ -1131,6 +1211,27 @@
     },
     stop() {
       stopVideo();
+    },
+    // Programmatic helpers (used by diagnostics / automation)
+    playAt(sec, quality) {
+      if (quality === "main" || quality === "sub") arch.quality = canHd() ? quality : "sub";
+      return playFromSecond(sec, true);
+    },
+    state() {
+      const v = $("#archive-video");
+      return {
+        camId: arch.selectedCamId,
+        date: arch.selectedDate,
+        quality: arch.quality,
+        segments: arch.segments.length,
+        readyState: v ? v.readyState : -1,
+        paused: v ? v.paused : null,
+        currentTime: v ? v.currentTime : 0,
+        width: v ? v.videoWidth : 0,
+        height: v ? v.videoHeight : 0,
+        overlay: ($("#archive-overlay") && !$("#archive-overlay").classList.contains("hidden"))
+          ? $("#archive-overlay").textContent : null,
+      };
     },
   };
 })();

@@ -194,7 +194,10 @@
               <button class="btn small" data-speed="2">2×</button>
               <button class="btn small" data-speed="4">4×</button>
             </div>
-            <button class="btn small hidden" id="arch-btn-quality" title="Качество потока архива">SD</button>
+            <div class="btn-group hidden" id="arch-quality-group" title="Выбор потока архива (SD / HD), если поддерживается регистратором">
+              <button class="btn small active" data-quality="sub">SD</button>
+              <button class="btn small" data-quality="main">HD</button>
+            </div>
             <button class="btn small" id="arch-btn-mute" title="Звук">🔇</button>
             <button class="btn small" id="arch-btn-snap" title="Снимок кадра (JPG)">📷</button>
             <button class="btn small primary hidden" id="arch-btn-download" title="Скачать фрагмент архива в MP4">⬇ Скачать MP4</button>
@@ -356,7 +359,7 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="/static/player.js?v=26"></script>
-  <script src="/static/archive.js?v=26"></script>
+  <script src="/static/archive.js?v=29"></script>
   <script src="/static/app.js?v=27"></script>
 </body>
 </html>
