@@ -812,7 +812,7 @@ async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)
     if not targets:
         raise HTTPException(
             status_code=400,
-            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.13.1-254",
+            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.1.1-254",
         )
 
     with get_db() as conn:
@@ -1205,7 +1205,12 @@ def _probe_rtsp_describe(rtsp_url: str, username: str, password: str, timeout: f
 
 
 @app.post("/api/admin/recorders/{recorder_id}/auto-detect")
-async def auto_detect_channels(recorder_id: int, max_channels: int = Query(default=32, ge=1, le=64), _=Depends(require_admin)):
+async def auto_detect_channels(
+    recorder_id: int,
+    max_channels: int = Query(default=32, ge=1, le=64),
+    refresh_names: bool = Query(default=False),
+    _=Depends(require_admin),
+):
     with get_db() as conn:
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
         if not rec:
@@ -1293,10 +1298,12 @@ async def auto_detect_channels(recorder_id: int, max_channels: int = Query(defau
         )
 
     created = 0
+    renamed = 0
+    _default_name_re = re.compile(r"^(канал|камера|channel|camera)\s*\d+$", re.I)
     with get_db() as conn:
         existing_map = {
-            r["channel"]: r["id"]
-            for r in conn.execute("SELECT id, channel FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
+            r["channel"]: (r["id"], r["name"] or "")
+            for r in conn.execute("SELECT id, channel, name FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
         }
         for ch in detected:
             main_u = build_rtsp_url(
@@ -1322,11 +1329,25 @@ async def auto_detect_channels(recorder_id: int, max_channels: int = Query(defau
                 rec_dict["custom_sub_tpl"],
             )
             if ch in existing_map:
-                # Preserve existing camera name, permissions, and aliases — only refresh RTSP URLs
-                conn.execute(
-                    "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
-                    (encrypt_secret(main_u), encrypt_secret(sub_u), existing_map[ch]),
+                cam_id, cur_name = existing_map[ch]
+                nvr_name = (devline_names.get(ch) or "").strip()
+                should_rename = bool(
+                    nvr_name
+                    and nvr_name != cur_name
+                    and (refresh_names or _default_name_re.match(cur_name.strip()))
                 )
+                if should_rename:
+                    conn.execute(
+                        "UPDATE cameras SET name = ?, rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
+                        (nvr_name, encrypt_secret(main_u), encrypt_secret(sub_u), cam_id),
+                    )
+                    renamed += 1
+                else:
+                    # Preserve custom camera name, permissions, and aliases — only refresh RTSP URLs
+                    conn.execute(
+                        "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
+                        (encrypt_secret(main_u), encrypt_secret(sub_u), cam_id),
+                    )
                 continue
             cname = devline_names.get(ch, f"Канал {ch}")
             conn.execute(
@@ -1339,7 +1360,7 @@ async def auto_detect_channels(recorder_id: int, max_channels: int = Query(defau
             created += 1
 
     await sync_all_streams()
-    return {"ok": True, "detected_channels": detected, "created": created}
+    return {"ok": True, "detected_channels": detected, "created": created, "renamed": renamed}
 
 
 # ---------- Admin: Cameras ----------

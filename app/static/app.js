@@ -1700,6 +1700,7 @@
         </div>
         <div class="rec-actions">
           <button class="btn small primary btn-auto">Автопоиск каналов</button>
+          ${rec.vendor_preset === "devline" ? `<button class="btn small btn-pull-names" title="Подтянуть актуальные названия камер напрямую с Линии">Имена с Линии</button>` : ""}
           <button class="btn small btn-probe-arch" title="Опросить регистратор на поддержку просмотра архива">Проверить архив</button>
           <button class="btn small btn-gen">Вручную (1..N)</button>
           <button class="btn small btn-edit">Изменить</button>
@@ -1731,7 +1732,8 @@
         btn.textContent = "Поиск...";
         try {
           const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, { method: "POST" });
-          showToast(`Найдено каналов: ${res.detected_channels.length} (добавлено новых: ${res.created})`);
+          const renNote = res.renamed ? `, обновлено имён: ${res.renamed}` : "";
+          showToast(`Найдено каналов: ${res.detected_channels.length} (новых: ${res.created}${renNote})`);
           loadAdminData();
         } catch (err) {
           alert(err.message);
@@ -1740,6 +1742,26 @@
           btn.textContent = orig;
         }
       };
+      const pullNamesBtn = card.querySelector(".btn-pull-names");
+      if (pullNamesBtn) {
+        pullNamesBtn.onclick = async (e) => {
+          if (!confirm(`Обновить общие названия камер регистратора «${rec.name}» с сервера Линия?`)) return;
+          const btn = e.currentTarget;
+          const orig = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "Загрузка...";
+          try {
+            const res = await api(`/api/admin/recorders/${rec.id}/auto-detect?refresh_names=true`, { method: "POST" });
+            showToast(`Имена обновлены: ${res.renamed || 0} (всего каналов: ${res.detected_channels.length})`);
+            loadAdminData();
+          } catch (err) {
+            alert(err.message);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        };
+      }
       card.querySelector(".btn-gen").onclick = () => openGenerateChannelsModal(rec);
       card.querySelector(".btn-edit").onclick = () => openRecorderModal(rec);
       card.querySelector(".btn-del").onclick = async () => {
@@ -1777,7 +1799,7 @@
       `
       <form id="discover-form">
         <label>Подсети или диапазоны IP (через запятую, до 1024 адресов)
-          <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 192.168.4.0/24" required />
+          <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 10.0.0.0/24" required />
         </label>
         <div class="modal-actions" style="margin-top:8px;margin-bottom:14px">
           <button type="button" class="btn" id="cancel-modal">Закрыть</button>
