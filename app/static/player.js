@@ -22,11 +22,11 @@ class CCTVPlayer {
   start() {
     if (this.destroyed) return;
     this.cleanupConnection();
-    this.onStatus("connecting", "Подключение...");
+    this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
 
     const MS = window.MediaSource || window.ManagedMediaSource;
     if (!MS) {
-      this.onStatus("error", "Браузер не поддерживает MSE");
+      this.onStatus("error", window.CctvI18n.t("Браузер не поддерживает MSE", "Browser does not support MSE"));
       return;
     }
 
@@ -74,7 +74,7 @@ class CCTVPlayer {
         if (msg.type === "mse" && msg.value) {
           this.initMediaSource(MS, msg.value);
         } else if (msg.type === "error") {
-          this.onStatus("error", msg.value || "Ошибка потока");
+          this.onStatus("error", msg.value || window.CctvI18n.t("Ошибка потока", "Stream error"));
           ws.close();
         }
         return;
@@ -91,7 +91,7 @@ class CCTVPlayer {
 
     ws.onclose = () => {
       if (this.destroyed || this.ws !== ws) return;
-      this.onStatus("error", "Нет сигнала — переподключение...");
+      this.onStatus("error", window.CctvI18n.t("Нет сигнала — переподключение...", "No signal — reconnecting..."));
       this.scheduleReconnect();
     };
   }
@@ -128,7 +128,7 @@ class CCTVPlayer {
           this.video.play().catch(() => {});
           this.flushQueue();
         } catch (err) {
-          this.onStatus("error", "Кодек не поддерживается браузером");
+          this.onStatus("error", window.CctvI18n.t("Кодек не поддерживается браузером", "Browser does not support this codec"));
         }
       },
       { once: true }

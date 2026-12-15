@@ -1,0 +1,205 @@
+/* Language selection is local to this browser. Russian remains the default. */
+(() => {
+  const storageKey = "cctv_language";
+  let language = "ru";
+  try {
+    if (localStorage.getItem(storageKey) === "en") language = "en";
+  } catch {
+    // Browser storage can be disabled. Keep the default locale.
+  }
+  const staticEnglish = {
+  "CCTV Web — Мониторинг": "CCTV Web — Monitoring",
+  "Первичная настройка": "Initial setup",
+  "Создайте учётную запись администратора для первого входа": "Create an administrator account to sign in for the first time",
+  "Логин администратора": "Administrator username",
+  "Имя (опционально)": "First name (optional)",
+  "Иван": "John",
+  "Фамилия (опционально)": "Last name (optional)",
+  "Иванов": "Smith",
+  "Пароль (минимум 4 символа)": "Password (at least 4 characters)",
+  "Повторите пароль": "Repeat password",
+  "Создать администратора и войти": "Create administrator and sign in",
+  "или": "or",
+  "Восстановить из файла бэкапа (.json)": "Restore from backup file (.json)",
+  "Единый просмотр регистраторов и камер": "One interface for recorders and cameras",
+  "Логин": "Username",
+  "Пароль": "Password",
+  "Войти": "Sign in",
+  "Мониторинг": "Monitoring",
+  "Архив": "Archive",
+  "Настройки": "Settings",
+  "Язык интерфейса": "Interface language",
+  "Личные настройки": "Personal settings",
+  "Сменить пароль": "Change password",
+  "Выйти": "Sign out",
+  "Фильтр по регистратору": "Filter by recorder",
+  "Все регистраторы": "All recorders",
+  "Запустить все (SD)": "Start all (SD)",
+  "Запустить все (HD)": "Start all (HD)",
+  "Переключить SD ↔ HD": "Switch SD ↔ HD",
+  "Остановить все потоки": "Stop all streams",
+  "Сетка:": "Grid:",
+  "Предыдущая страница": "Previous page",
+  "Стр. 1 / 1": "Page 1 / 1",
+  "Следующая страница": "Next page",
+  "Автопереключение страниц (Карусель / Тур)": "Auto-advance pages (Carousel / Tour)",
+  "Тур": "Tour",
+  "Интервал карусели": "Carousel interval",
+  "10с": "10s",
+  "20с": "20s",
+  "30с": "30s",
+  "60с": "60s",
+  "Сохранённые виды (раскладки)": "Saved views (layouts)",
+  "— Виды —": "— Views —",
+  "Сохранить текущую раскладку как вид": "Save the current layout as a view",
+  "Удалить выбранный вид": "Delete selected view",
+  "Активно: 0": "Active: 0",
+  "Очистить все ячейки": "Clear all cells",
+  "Очистить": "Clear",
+  "Камеры архива": "Archive cameras",
+  "Прямой просмотр с регистратора": "Direct playback from recorder",
+  "Выберите камеру слева": "Select a camera on the left",
+  "Выберите камеру с поддержкой архива": "Select an archive-capable camera",
+  "Сбросить зум (1×)": "Reset zoom (1×)",
+  "Назад 30 сек": "Back 30 sec",
+  "⏮ -30с": "⏮ -30s",
+  "Назад 10 сек": "Back 10 sec",
+  "⏪ -10с": "⏪ -10s",
+  "Пауза / Воспроизведение": "Pause / Play",
+  "Вперёд 10 сек": "Forward 10 sec",
+  "+10с ⏩": "+10s ⏩",
+  "Вперёд 30 сек": "Forward 30 sec",
+  "+30с ⏭": "+30s ⏭",
+  "Скорость воспроизведения": "Playback speed",
+  "Выбор потока архива (SD / HD), если поддерживается регистратором": "Select archive stream (SD / HD), if supported by the recorder",
+  "Звук": "Audio",
+  "Снимок кадра (JPG)": "Take snapshot (JPG)",
+  "Скачать фрагмент архива в MP4": "Download archive clip as MP4",
+  "⬇ Скачать MP4": "⬇ Download MP4",
+  "Полный экран (зум колесом мыши)": "Full screen (scroll to zoom)",
+  "Предыдущий месяц": "Previous month",
+  "Следующий месяц": "Next month",
+  "Пн": "Mon",
+  "Вт": "Tue",
+  "Ср": "Wed",
+  "Чт": "Thu",
+  "Пт": "Fri",
+  "Сб": "Sat",
+  "Вс": "Sun",
+  "Масштаб шкалы времени": "Timeline zoom",
+  "24ч": "24h",
+  "6ч": "6h",
+  "2ч": "2h",
+  "Перейти к точному времени": "Jump to specific time",
+  "К последней записи дня": "Jump to the last recording of the day",
+  "Последн.": "Latest",
+  "Запись": "Recording",
+  "Движение / Тревога": "Motion / Alarm",
+  "Регистраторы": "Recorders",
+  "Камеры": "Cameras",
+  "Роли": "Roles",
+  "Пользователи и права": "Users and permissions",
+  "Скачать резервную копию всех настроек (JSON)": "Download full settings backup (JSON)",
+  "Выгрузить настройки": "Export settings",
+  "Восстановить настройки из JSON-файла": "Restore settings from a JSON file",
+  "Загрузить настройки": "Import settings",
+  "Синхронизировать go2rtc": "Sync go2rtc",
+  "Регистраторы (NVR / DVR)": "Recorders (NVR / DVR)",
+  "Поиск в сети": "Find on network",
+  "+ Добавить регистратор": "+ Add recorder",
+  "Укажите логин, пароль и тип протокола регистратора, затем нажмите": "Enter the recorder username, password and protocol, then click",
+  "«Автопоиск каналов»": "“Discover channels”",
+  "«Вручную (1..N)»": "“Manual (1..N)”",
+  "Камеры / Каналы": "Cameras / Channels",
+  "+ Добавить камеру вручную": "+ Add camera manually",
+  "Регистратор": "Recorder",
+  "Общее название": "Shared name",
+  "Личные названия": "Personal names",
+  "Канал": "Channel",
+  "Статус": "Status",
+  "Действия": "Actions",
+  "+ Создать роль": "+ Create role",
+  "Создайте роль с нужными камерами и правами, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.": "Create a role with the desired cameras and permissions, then assign it to users. Editing a role updates access for all users assigned to it.",
+  "Пользователи и права доступа": "Users and access permissions",
+  "+ Добавить пользователя": "+ Add user",
+  "Имя и фамилия": "Full name",
+  "Роль": "Role",
+  "Доступные камеры": "Accessible cameras"
+};
+  const t = (ru, en) => language === "en" ? en : ru;
+  const errorEnglish = {
+  "Первичная настройка уже выполнена": "Initial setup has already been completed",
+  "Неверный логин или пароль": "Invalid username or password",
+  "Пользователь отключён": "This user is disabled",
+  "Текущий пароль указан неверно": "The current password is incorrect",
+  "Нет доступа к камере": "You do not have access to this camera",
+  "У вас нет прав на переименование камер": "You do not have permission to rename cameras",
+  "Камера не найдена": "Camera not found",
+  "Название не может быть пустым": "The name cannot be empty",
+  "Не удалось получить кадр с камеры": "Could not capture a frame from the camera",
+  "go2rtc недоступен": "go2rtc is unavailable",
+  "У вас нет прав на просмотр архива этой камеры": "You do not have permission to view this camera’s archive",
+  "У вас нет прав на скачивание записей из архива": "You do not have permission to download archive recordings",
+  "Архив доступен только для камер, привязанных к регистратору": "Archives are available only for cameras linked to a recorder",
+  "Регистратор не найден": "Recorder not found",
+  "Этот регистратор не поддерживает просмотр архива": "This recorder does not support archive playback",
+  "Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.1.1-254": "Invalid subnet format. Example: 192.168.1.0/24 or 192.168.1.1-254",
+  "Регистратор отклонил логин/пароль (401 Unauthorized). Проверьте учётные данные регистратора.": "The recorder rejected the credentials (401 Unauthorized). Check the recorder’s username and password.",
+  "Активные каналы не найдены. Попробуйте выбрать другой шаблон RTSP в настройках регистратора.": "No active channels found. Try a different RTSP template in the recorder settings.",
+  "Роль с таким названием уже существует": "A role with this name already exists",
+  "Роль не найдена": "Role not found",
+  "Пользователь с таким логином уже существует": "A user with this username already exists",
+  "Пользователь не найден": "User not found",
+  "Нельзя отключить самого себя": "You cannot disable your own account",
+  "Нельзя снять права admin с самого себя": "You cannot remove your own administrator permissions",
+  "Нельзя удалить самого себя": "You cannot delete your own account",
+  "В файле настроек должен быть хотя бы один активный администратор": "The settings file must contain at least one active administrator",
+  "Этот бэкап защищён паролем — введите пароль": "This backup is password-protected. Enter its password.",
+  "Неверный пароль от файла бэкапа": "Incorrect backup password",
+  "Требуется авторизация": "Authentication required",
+  "Недостаточно прав (нужна роль admin)": "Insufficient permissions (administrator role required)",
+  "Некорректный год или месяц": "Invalid year or month",
+  "Некорректная дата (формат YYYY-MM-DD)": "Invalid date (use YYYY-MM-DD)",
+  "Некорректное время начала (YYYY-MM-DDTHH:MM:SS)": "Invalid start time (use YYYY-MM-DDTHH:MM:SS)"
+};
+  const error = value => language === "en" && Object.hasOwn(errorEnglish, value)
+    ? errorEnglish[value] : value;
+  window.CctvI18n = Object.freeze({language, t, error});
+  document.documentElement.lang = language;
+
+  // This runs before application scripts, so it only sees the static UI,
+  // never user-entered names or data fetched from the server.
+  if (language === "en") {
+    const translate = value => value.replace(/\S.*\S|\S/s, text =>
+      Object.hasOwn(staticEnglish, text) ? staticEnglish[text] : text);
+    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT, {
+      acceptNode: node => node.parentElement.closest("script, style")
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    let node;
+    while ((node = walker.nextNode())) node.nodeValue = translate(node.nodeValue);
+    for (const element of document.querySelectorAll("[title], [placeholder], [aria-label], [alt]")) {
+      for (const attr of ["title", "placeholder", "aria-label", "alt"]) {
+        if (element.hasAttribute(attr)) element.setAttribute(attr, translate(element.getAttribute(attr)));
+      }
+    }
+  }
+
+  for (const select of document.querySelectorAll("[data-cctv-language]")) {
+    select.value = language;
+    select.setAttribute("aria-label", t("Язык интерфейса", "Interface language"));
+    select.title = t("Смена языка перезагрузит страницу", "Changing language reloads the page");
+    select.addEventListener("change", () => {
+      const next = select.value;
+      if (next !== "ru" && next !== "en" || next === language) return;
+      try {
+        localStorage.setItem(storageKey, next);
+      } catch {
+        select.value = language;
+        window.alert(t("Браузер не разрешает сохранить язык.", "The browser would not save the selected language."));
+        return;
+      }
+      window.location.reload();
+    });
+  }
+})();

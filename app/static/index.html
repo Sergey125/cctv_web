@@ -9,12 +9,13 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=23" />
+  <link rel="stylesheet" href="/static/style.css?v=24" />
 </head>
 <body>
   <!-- First-run Setup View -->
   <div id="setup-view" class="login-wrapper hidden">
     <div class="login-card">
+      <select data-cctv-language class="btn small" aria-label="Язык интерфейса"><option value="ru">RU</option><option value="en">EN</option></select>
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
         <img src="/static/favicon-32.png?v=20" alt="" width="28" height="28" style="border-radius:6px" />
         <h1 style="margin:0">Первичная настройка</h1>
@@ -50,6 +51,7 @@
   <!-- Login View -->
   <div id="login-view" class="login-wrapper hidden">
     <div class="login-card">
+      <select data-cctv-language class="btn small" aria-label="Язык интерфейса"><option value="ru">RU</option><option value="en">EN</option></select>
       <h1>CCTV Web</h1>
       <p class="muted">Единый просмотр регистраторов и камер</p>
       <form id="login-form">
@@ -76,13 +78,12 @@
         <nav class="nav-tabs">
           <button class="nav-btn active" data-view="live">Мониторинг</button>
           <button class="nav-btn hidden" id="nav-archive-btn" data-view="archive">Архив</button>
-          <button class="nav-btn hidden" id="nav-admin-btn" data-view="admin">Настройки</button>
+          <button class="nav-btn" data-view="settings">Настройки</button>
         </nav>
       </div>
       <div class="topbar-right">
         <span id="live-clock" class="user-badge" style="font-variant-numeric:tabular-nums;color:var(--text)"></span>
         <span id="current-user-label" class="user-badge"></span>
-        <button class="btn small" id="btn-change-pass">Пароль</button>
         <button class="btn small danger" id="btn-logout">Выйти</button>
       </div>
     </header>
@@ -253,94 +254,102 @@
       </aside>
     </main>
 
-    <!-- Admin View -->
-    <main id="view-admin" class="view-section hidden">
-      <div class="admin-tabs">
-        <button class="tab-btn active" data-admin-tab="recorders">Регистраторы</button>
-        <button class="tab-btn" data-admin-tab="cameras">Камеры</button>
-        <button class="tab-btn" data-admin-tab="roles">Роли</button>
-        <button class="tab-btn" data-admin-tab="users">Пользователи и права</button>
-        <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
-          <button class="btn small" id="btn-export-settings" title="Скачать резервную копию всех настроек (JSON)">Выгрузить настройки</button>
-          <button class="btn small" id="btn-import-settings" title="Восстановить настройки из JSON-файла">Загрузить настройки</button>
-          <input type="file" id="import-file-input" accept=".json,application/json" class="hidden" />
-          <button class="btn small" id="btn-force-sync">Синхронизировать go2rtc</button>
-        </div>
-      </div>
-
-      <!-- Recorders Tab -->
-      <section id="admin-tab-recorders" class="admin-panel">
-        <div class="panel-header">
-          <h2>Регистраторы (NVR / DVR)</h2>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn" id="btn-discover-devices">Поиск в сети</button>
-            <button class="btn primary" id="btn-add-recorder">+ Добавить регистратор</button>
+    <main id="view-settings" class="view-section hidden">
+      <section class="panel-header">
+        <h2>Личные настройки</h2>
+        <label class="settings-language"><span>Язык интерфейса</span>
+          <select data-cctv-language class="btn small" aria-label="Язык интерфейса"><option value="ru">RU</option><option value="en">EN</option></select>
+        </label>
+        <button class="btn" id="btn-change-pass">Сменить пароль</button>
+      </section>
+      <div id="admin-settings" class="hidden">
+        <div class="admin-tabs">
+          <button class="tab-btn active" data-admin-tab="recorders">Регистраторы</button>
+          <button class="tab-btn" data-admin-tab="cameras">Камеры</button>
+          <button class="tab-btn" data-admin-tab="roles">Роли</button>
+          <button class="tab-btn" data-admin-tab="users">Пользователи и права</button>
+          <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn small" id="btn-export-settings" title="Скачать резервную копию всех настроек (JSON)">Выгрузить настройки</button>
+            <button class="btn small" id="btn-import-settings" title="Восстановить настройки из JSON-файла">Загрузить настройки</button>
+            <input type="file" id="import-file-input" accept=".json,application/json" class="hidden" />
+            <button class="btn small" id="btn-force-sync">Синхронизировать go2rtc</button>
           </div>
         </div>
-        <p class="muted small-text" style="margin-bottom:14px">
-          Укажите логин, пароль и тип протокола регистратора, затем нажмите <b>«Автопоиск каналов»</b> или <b>«Вручную (1..N)»</b>.
-        </p>
-        <div id="recorders-list" class="card-list"></div>
-      </section>
 
-      <!-- Cameras Tab -->
-      <section id="admin-tab-cameras" class="admin-panel hidden">
-        <div class="panel-header">
-          <h2>Камеры / Каналы</h2>
-          <button class="btn primary" id="btn-add-camera">+ Добавить камеру вручную</button>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Регистратор</th>
-                <th>Общее название</th>
-                <th>Личные названия</th>
-                <th>Канал</th>
-                <th>Статус</th>
-                <th>Действия</th>
-              </tr>
-            </thead>
-            <tbody id="cameras-tbody"></tbody>
-          </table>
-        </div>
-      </section>
+        <!-- Recorders Tab -->
+        <section id="admin-tab-recorders" class="admin-panel">
+          <div class="panel-header">
+            <h2>Регистраторы (NVR / DVR)</h2>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn" id="btn-discover-devices">Поиск в сети</button>
+              <button class="btn primary" id="btn-add-recorder">+ Добавить регистратор</button>
+            </div>
+          </div>
+          <p class="muted small-text" style="margin-bottom:14px">
+            Укажите логин, пароль и тип протокола регистратора, затем нажмите <b>«Автопоиск каналов»</b> или <b>«Вручную (1..N)»</b>.
+          </p>
+          <div id="recorders-list" class="card-list"></div>
+        </section>
 
-      <!-- Roles Tab -->
-      <section id="admin-tab-roles" class="admin-panel hidden">
-        <div class="panel-header">
-          <h2>Роли</h2>
-          <button class="btn primary" id="btn-add-role">+ Создать роль</button>
-        </div>
-        <p class="muted small-text" style="margin-bottom:14px">
-          Создайте роль с нужными камерами и правами, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.
-        </p>
-        <div id="roles-list" class="card-list"></div>
-      </section>
+        <!-- Cameras Tab -->
+        <section id="admin-tab-cameras" class="admin-panel hidden">
+          <div class="panel-header">
+            <h2>Камеры / Каналы</h2>
+            <button class="btn primary" id="btn-add-camera">+ Добавить камеру вручную</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Регистратор</th>
+                  <th>Общее название</th>
+                  <th>Личные названия</th>
+                  <th>Канал</th>
+                  <th>Статус</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="cameras-tbody"></tbody>
+            </table>
+          </div>
+        </section>
 
-      <!-- Users Tab -->
-      <section id="admin-tab-users" class="admin-panel hidden">
-        <div class="panel-header">
-          <h2>Пользователи и права доступа</h2>
-          <button class="btn primary" id="btn-add-user">+ Добавить пользователя</button>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Логин</th>
-                <th>Имя и фамилия</th>
-                <th>Роль</th>
-                <th>Статус</th>
-                <th>Доступные камеры</th>
-                <th>Действия</th>
-              </tr>
-            </thead>
-            <tbody id="users-tbody"></tbody>
-          </table>
-        </div>
-      </section>
+        <!-- Roles Tab -->
+        <section id="admin-tab-roles" class="admin-panel hidden">
+          <div class="panel-header">
+            <h2>Роли</h2>
+            <button class="btn primary" id="btn-add-role">+ Создать роль</button>
+          </div>
+          <p class="muted small-text" style="margin-bottom:14px">
+            Создайте роль с нужными камерами и правами, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.
+          </p>
+          <div id="roles-list" class="card-list"></div>
+        </section>
+
+        <!-- Users Tab -->
+        <section id="admin-tab-users" class="admin-panel hidden">
+          <div class="panel-header">
+            <h2>Пользователи и права доступа</h2>
+            <button class="btn primary" id="btn-add-user">+ Добавить пользователя</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Логин</th>
+                  <th>Имя и фамилия</th>
+                  <th>Роль</th>
+                  <th>Статус</th>
+                  <th>Доступные камеры</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </main>
   </div>
 
@@ -358,8 +367,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/player.js?v=26"></script>
-  <script src="/static/archive.js?v=29"></script>
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/i18n.js?v=1"></script>
+  <script src="/static/player.js?v=27"></script>
+  <script src="/static/archive.js?v=30"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>

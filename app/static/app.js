@@ -31,7 +31,8 @@
     const tick = () => {
       const now = new Date();
       const pad = (n) => String(n).padStart(2, "0");
-      el.textContent = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+      const sep = window.CctvI18n.t(".", "/");
+      el.textContent = `${pad(now.getDate())}${sep}${pad(now.getMonth() + 1)}${sep}${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
     };
     tick();
     setInterval(tick, 1000);
@@ -66,12 +67,12 @@
     });
     if (res.status === 401 && !url.startsWith("/api/auth/login")) {
       showLogin();
-      throw new Error("Требуется авторизация");
+      throw new Error(window.CctvI18n.t("Требуется авторизация", "Authentication required"));
     }
     let data = null;
     try { data = await res.json(); } catch {}
     if (!res.ok) {
-      throw new Error((data && data.detail) || `Ошибка HTTP ${res.status}`);
+      throw new Error((data && data.detail) || `${window.CctvI18n.t("Ошибка HTTP", "HTTP error")} ${res.status}`);
     }
     return data;
   }
@@ -266,10 +267,10 @@
       window.CCTVArchive.init({ api, showToast, openModal, closeModal });
     }
     const roleLabel =
-      user.role === "admin" ? "Админ" : user.custom_role_name ? user.custom_role_name : "Пользователь";
+      user.role === "admin" ? window.CctvI18n.t("Админ", "Admin") : user.custom_role_name ? user.custom_role_name : window.CctvI18n.t("Пользователь", "User");
     const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
     $("#current-user-label").textContent = `${fullName || user.username} (${roleLabel})`;
-    $("#nav-admin-btn").classList.toggle("hidden", user.role !== "admin");
+    $("#admin-settings").classList.toggle("hidden", user.role !== "admin");
     $("#nav-archive-btn").classList.toggle("hidden", !canUseArchive());
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
@@ -305,7 +306,7 @@
     const pwd = $("#setup-password").value;
     const pwd2 = $("#setup-password2").value;
     if (pwd !== pwd2) {
-      errEl.textContent = "Пароли не совпадают";
+      errEl.textContent = window.CctvI18n.t("Пароли не совпадают", "Passwords do not match");
       errEl.classList.remove("hidden");
       return;
     }
@@ -320,9 +321,9 @@
         }),
       });
       await showApp(user);
-      showToast("Администратор создан");
+      showToast(window.CctvI18n.t("Администратор создан", "Administrator created"));
     } catch (err) {
-      errEl.textContent = err.message;
+      errEl.textContent = window.CctvI18n.error(err.message);
       errEl.classList.remove("hidden");
     }
   });
@@ -341,7 +342,7 @@
       const text = await file.text();
       const parsed = JSON.parse(text);
       if (parsed.encrypted_with_passphrase) {
-        const pwd = prompt("Этот файл бэкапа защищён паролем. Введите пароль:");
+        const pwd = prompt(window.CctvI18n.t("Этот файл бэкапа защищён паролем. Введите пароль:", "This backup is password-protected. Enter its password:"));
         if (pwd === null) return;
         parsed.backup_password = pwd;
       }
@@ -350,9 +351,9 @@
         body: JSON.stringify(parsed),
       });
       showLogin();
-      showToast(`Бэкап восстановлен (рег. ${res.recorders}, кам. ${res.cameras}, польз. ${res.users}). Войдите под своей учётной записью.`);
+      showToast(`${window.CctvI18n.t("Бэкап восстановлен (рег.", "Backup restored (recorders")} ${res.recorders}${window.CctvI18n.t(", кам.", ", cameras")} ${res.cameras}${window.CctvI18n.t(", польз.", ", users")} ${res.users}${window.CctvI18n.t("). Войдите под своей учётной записью.", "). Sign in with your account.")}`);
     } catch (err) {
-      errEl.textContent = "Ошибка восстановления: " + err.message;
+      errEl.textContent = window.CctvI18n.t("Ошибка восстановления: ", "Restore failed: ") + window.CctvI18n.error(err.message);
       errEl.classList.remove("hidden");
     }
   });
@@ -371,7 +372,7 @@
       });
       await showApp(user);
     } catch (err) {
-      errEl.textContent = err.message;
+      errEl.textContent = window.CctvI18n.error(err.message);
       errEl.classList.remove("hidden");
     }
   });
@@ -383,18 +384,18 @@
 
   $("#btn-change-pass").addEventListener("click", () => {
     openModal(
-      "Смена пароля",
+      window.CctvI18n.t("Смена пароля", "Change password"),
       `
       <form id="chg-pass-form">
-        <label>Текущий пароль
+        <label>${window.CctvI18n.t("Текущий пароль", "Current password")}
           <input type="password" name="current_password" required />
         </label>
-        <label>Новый пароль (минимум 4 символа)
+        <label>${window.CctvI18n.t("Новый пароль (минимум 4 символа)", "New password (at least 4 characters)")}
           <input type="password" name="new_password" minlength="4" required />
         </label>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Сохранить</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
         </div>
       </form>
       `,
@@ -412,9 +413,9 @@
               }),
             });
             closeModal();
-            showToast("Пароль обновлён");
+            showToast(window.CctvI18n.t("Пароль обновлён", "Password updated"));
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       }
@@ -426,7 +427,7 @@
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $("#view-live").classList.toggle("hidden", view !== "live");
     $("#view-archive").classList.toggle("hidden", view !== "archive");
-    $("#view-admin").classList.toggle("hidden", view !== "admin");
+    $("#view-settings").classList.toggle("hidden", view !== "settings");
 
     if (view !== "archive" && window.CCTVArchive) {
       window.CCTVArchive.stop();
@@ -445,12 +446,12 @@
           await window.CCTVArchive.open({ user: state.user, cameras: cams, cameraId: targetCamId });
         }
       } catch (err) {
-        showToast(err.message);
+        showToast(window.CctvI18n.error(err.message));
       }
-    } else if (view === "admin") {
+    } else if (view === "settings") {
       stopTour();
       destroyAllPlayers();
-      loadAdminData();
+      if (state.user.role === "admin") loadAdminData();
     }
   }
 
@@ -494,7 +495,7 @@
     if (!sel) return;
     const views = getSavedViews();
     const names = Object.keys(views);
-    sel.innerHTML = `<option value="">— Виды (${names.length}) —</option>`;
+    sel.innerHTML = `<option value="">${window.CctvI18n.t("— Виды (", "— Views (")}${names.length}) —</option>`;
     for (const name of names) {
       const opt = document.createElement("option");
       opt.value = name;
@@ -527,11 +528,11 @@
     ensureSlotCapacity();
     saveLayout();
     renderAllLive();
-    showToast(`Загружен вид «${name}»`);
+    showToast(`${window.CctvI18n.t("Загружен вид «", "Loaded view “")}${name}»`);
   });
 
   $("#btn-view-save").addEventListener("click", () => {
-    const name = prompt("Название вида (раскладки):", "");
+    const name = prompt(window.CctvI18n.t("Название вида (раскладки):", "View (layout) name:"), "");
     if (!name || !name.trim()) return;
     const clean = name.trim();
     const views = getSavedViews();
@@ -542,19 +543,19 @@
     };
     setSavedViews(views);
     populateViewsSelect(clean);
-    showToast(`Вид «${clean}» сохранён`);
+    showToast(`${window.CctvI18n.t("Вид «", "View “")}${clean}${window.CctvI18n.t("» сохранён", "” saved")}`);
   });
 
   $("#btn-view-del").addEventListener("click", () => {
     const sel = $("#views-select");
     const name = sel.value;
     if (!name) return;
-    if (!confirm(`Удалить сохранённый вид «${name}»?`)) return;
+    if (!confirm(`${window.CctvI18n.t("Удалить сохранённый вид «", "Delete saved view “")}${name}»?`)) return;
     const views = getSavedViews();
     delete views[name];
     setSavedViews(views);
     populateViewsSelect("");
-    showToast(`Вид «${name}» удалён`);
+    showToast(`${window.CctvI18n.t("Вид «", "View “")}${name}${window.CctvI18n.t("» удалён", "” deleted")}`);
   });
 
   // ---------- Carousel / Tour Mode ----------
@@ -565,7 +566,7 @@
     const btn = $("#btn-tour-toggle");
     if (btn) {
       btn.classList.remove("active");
-      btn.textContent = "Тур";
+      btn.textContent = window.CctvI18n.t("Тур", "Tour");
     }
   }
 
@@ -573,14 +574,14 @@
     stopTour();
     const pages = totalPages();
     if (pages <= 1) {
-      showToast("Для тура нужно больше 1 страницы (уменьшите сетку, например 2×2 или 3×3)");
+      showToast(window.CctvI18n.t("Для тура нужно больше 1 страницы (уменьшите сетку, например 2×2 или 3×3)", "A tour requires more than one page. Try a smaller grid, such as 2×2 or 3×3."));
       return;
     }
     const sec = Number($("#tour-interval").value) || 20;
     state.tourRunning = true;
     const btn = $("#btn-tour-toggle");
     btn.classList.add("active");
-    btn.textContent = `Тур (${sec}с)`;
+    btn.textContent = `${window.CctvI18n.t("Тур (", "Tour (")}${sec}${window.CctvI18n.t("с)", "s)")}`;
     state.tourTimer = setInterval(() => {
       const p = totalPages();
       if (p <= 1) {
@@ -591,13 +592,13 @@
       renderGrid();
       updateGridBar();
     }, sec * 1000);
-    showToast(`Карусель запущена (каждые ${sec} сек.)`);
+    showToast(`${window.CctvI18n.t("Карусель запущена (каждые", "Carousel started (every")} ${sec} ${window.CctvI18n.t("сек.)", "sec)")}`);
   }
 
   $("#btn-tour-toggle").addEventListener("click", () => {
     if (state.tourRunning) {
       stopTour();
-      showToast("Карусель остановлена");
+      showToast(window.CctvI18n.t("Карусель остановлена", "Carousel stopped"));
     } else {
       startTour();
     }
@@ -620,7 +621,7 @@
       populateViewsSelect();
       renderAllLive();
     } catch (err) {
-      showToast(err.message);
+      showToast(window.CctvI18n.error(err.message));
     }
   }
 
@@ -628,7 +629,7 @@
     const sel = $("#filter-recorder");
     const names = [...new Set(state.cameras.map((c) => c.recorder_name))];
     const prev = state.recorderFilter;
-    sel.innerHTML = `<option value="all">Все регистраторы (${state.cameras.length})</option>`;
+    sel.innerHTML = `<option value="all">${window.CctvI18n.t("Все регистраторы (", "All recorders (")}${state.cameras.length})</option>`;
     for (const name of names) {
       const cnt = state.cameras.filter((c) => c.recorder_name === name).length;
       const opt = document.createElement("option");
@@ -678,7 +679,7 @@
     state.camStatuses.clear();
     saveLayout();
     renderAllLive();
-    showToast("Сетка очищена");
+    showToast(window.CctvI18n.t("Сетка очищена", "Grid cleared"));
   });
 
   // Bottom sidebar batch buttons
@@ -720,7 +721,7 @@
     ensureSlotCapacity();
     saveLayout();
     renderAllLive();
-    showToast(quality === "sub" ? `Запущено (SD): ${filtered.length} кам.` : `Запущено (HD): ${filtered.length} кам.`);
+    showToast(quality === "sub" ? `${window.CctvI18n.t("Запущено (SD):", "Started (SD):")} ${filtered.length} ${window.CctvI18n.t("кам.", "cameras")}` : `${window.CctvI18n.t("Запущено (HD):", "Started (HD):")} ${filtered.length} ${window.CctvI18n.t("кам.", "cameras")}`);
   }
 
   $("#btn-start-all-sub").addEventListener("click", () => startVisibleOrAll("sub"));
@@ -729,7 +730,7 @@
   $("#btn-toggle-all-quality").addEventListener("click", () => {
     const activeSlots = state.slots.filter((s) => s && s.playing);
     if (activeSlots.length === 0) {
-      showToast("Нет активных потоков");
+      showToast(window.CctvI18n.t("Нет активных потоков", "No active streams"));
       return;
     }
     const mostlySub = activeSlots.filter((s) => s.quality === "sub").length >= activeSlots.length / 2;
@@ -740,7 +741,7 @@
     }
     saveLayout();
     renderAllLive();
-    showToast(targetQ === "sub" ? "Переключено на SD (субпоток)" : "Переключено на HD (основной поток)");
+    showToast(targetQ === "sub" ? window.CctvI18n.t("Переключено на SD (субпоток)", "Switched to SD (substream)") : window.CctvI18n.t("Переключено на HD (основной поток)", "Switched to HD (main stream)"));
   });
 
   $("#btn-stop-all").addEventListener("click", () => {
@@ -750,7 +751,7 @@
     }
     state.camStatuses.clear();
     renderAllLive();
-    showToast("Все потоки остановлены");
+    showToast(window.CctvI18n.t("Все потоки остановлены", "All streams stopped"));
   });
 
   function findSlotByCameraId(camId) {
@@ -815,12 +816,12 @@
       b.classList.toggle("active", Number(b.dataset.size) === state.gridSize)
     );
     const pages = totalPages();
-    $("#page-indicator").textContent = `Стр. ${state.page + 1} / ${pages}`;
+    $("#page-indicator").textContent = `${window.CctvI18n.t("Стр.", "Page")} ${state.page + 1} / ${pages}`;
     $("#btn-page-prev").disabled = state.page <= 0;
     $("#btn-page-next").disabled = state.page >= pages - 1;
 
     const playingCount = state.slots.filter((s) => s && s.playing).length;
-    $("#active-streams-count").textContent = `Активно: ${playingCount}`;
+    $("#active-streams-count").textContent = `${window.CctvI18n.t("Активно:", "Active:")} ${playingCount}`;
   }
 
   function startRecorderCameras(recName, quality) {
@@ -855,7 +856,7 @@
     ensureSlotCapacity();
     saveLayout();
     renderAllLive();
-    showToast(`${recName}: запущено ${cams.length} кам. (${effectiveQuality === "sub" ? "SD" : "HD"})`);
+    showToast(`${recName}${window.CctvI18n.t(": запущено", ": started")} ${cams.length} ${window.CctvI18n.t("кам. (", "cameras (")}${effectiveQuality === "sub" ? "SD" : "HD"})`);
   }
 
   function stopRecorderCameras(recName) {
@@ -867,7 +868,7 @@
       }
     }
     renderAllLive();
-    showToast(`${recName}: потоки остановлены`);
+    showToast(`${recName}${window.CctvI18n.t(": потоки остановлены", ": streams stopped")}`);
   }
 
   function startSingleCameraQuality(camId, quality) {
@@ -934,8 +935,8 @@
           const ov = cell.querySelector(".cell-overlay");
           const psBtn = cell.querySelector(".btn-play-stop");
           if (dot) dot.className = "status-dot";
-          if (ov) { ov.textContent = "Поток остановлен"; ov.classList.remove("hidden"); }
-          if (psBtn) { psBtn.innerHTML = "&#9654;"; psBtn.title = "Запустить поток"; }
+          if (ov) { ov.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped"); ov.classList.remove("hidden"); }
+          if (psBtn) { psBtn.innerHTML = "&#9654;"; psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream"); }
         }
         updateGridBar();
         renderSidebar();
@@ -955,7 +956,7 @@
         : state.cameras.filter((c) => c.recorder_name === state.recorderFilter);
 
     if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">Нет доступных камер</div>`;
+      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">${window.CctvI18n.t("Нет доступных камер", "No accessible cameras")}</div>`;
       return;
     }
 
@@ -968,7 +969,7 @@
     const allowHd = canUseHd();
     const renameMode = getRenameMode();
     const canRename = renameMode !== "none";
-    const renameTitle = renameMode === "personal" ? "Переименовать (только для себя)" : "Переименовать (для всех)";
+    const renameTitle = renameMode === "personal" ? window.CctvI18n.t("Переименовать (только для себя)", "Rename (only for me)") : window.CctvI18n.t("Переименовать (для всех)", "Rename (for everyone)");
 
     for (const [recName, cams] of groups.entries()) {
       const collapsed = state.collapsedRecorders.has(recName);
@@ -985,9 +986,9 @@
         <span class="tree-arrow">${collapsed ? "&#9656;" : "&#9662;"}</span>
         <span class="tree-rec-name" title="${esc(recName)} (${cams.length})">${esc(recName)}</span>
         <span class="inline-actions">
-          ${showRecSd ? `<button class="mini-act-btn btn-rec-sd" title="Запустить все камеры регистратора (SD)">SD</button>` : ""}
-          ${showRecHd ? `<button class="mini-act-btn btn-rec-hd" title="Запустить все камеры регистратора (HD)">HD</button>` : ""}
-          <button class="mini-act-btn stop-btn btn-rec-stop" title="Остановить все камеры регистратора">&#9632;</button>
+          ${showRecSd ? `<button class="mini-act-btn btn-rec-sd" title="${window.CctvI18n.t("Запустить все камеры регистратора (SD)", "Start all cameras on this recorder (SD)")}">SD</button>` : ""}
+          ${showRecHd ? `<button class="mini-act-btn btn-rec-hd" title="${window.CctvI18n.t("Запустить все камеры регистратора (HD)", "Start all cameras on this recorder (HD)")}">HD</button>` : ""}
+          <button class="mini-act-btn stop-btn btn-rec-stop" title="${window.CctvI18n.t("Остановить все камеры регистратора", "Stop all cameras on this recorder")}">&#9632;</button>
         </span>
       `;
       const recSdBtn = header.querySelector(".btn-rec-sd");
@@ -1033,7 +1034,7 @@
           item.className = `sidebar-cam-item ${isPlaying ? "playing" : ""}`;
           item.draggable = true;
           item.dataset.camId = cam.id;
-          item.title = "Клик — вкл/выкл • Перетащите на любую ячейку сетки";
+          item.title = window.CctvI18n.t("Клик — вкл/выкл • Перетащите на любую ячейку сетки", "Click to toggle • Drag to a grid cell");
 
           const hasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
           const sdActive = isPlaying && curQ === "sub";
@@ -1042,9 +1043,9 @@
             <span class="status-dot ${st}" id="sb-dot-${cam.id}"></span>
             <span class="cam-item-name">${esc(cam.name)}</span>
             <span class="inline-actions">
-              ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${sdActive ? "is-active" : ""}" title="${sdActive ? "Нажмите ещё раз, чтобы остановить поток" : "Субпоток (SD)"}">SD</button>` : ""}
-              ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${hdActive ? "is-active" : ""}" title="${hdActive ? "Нажмите ещё раз, чтобы остановить поток" : "Основной поток (HD)"}">HD</button>` : ""}
-              ${hasArch ? `<button class="mini-act-btn btn-sb-arch" title="Открыть архив камеры">&#128339;</button>` : ""}
+              ${cam.has_sub ? `<button class="mini-act-btn btn-cam-sd ${sdActive ? "is-active" : ""}" title="${sdActive ? window.CctvI18n.t("Нажмите ещё раз, чтобы остановить поток", "Click again to stop the stream") : window.CctvI18n.t("Субпоток (SD)", "Substream (SD)")}">SD</button>` : ""}
+              ${allowHd || !cam.has_sub ? `<button class="mini-act-btn btn-cam-hd ${hdActive ? "is-active" : ""}" title="${hdActive ? window.CctvI18n.t("Нажмите ещё раз, чтобы остановить поток", "Click again to stop the stream") : window.CctvI18n.t("Основной поток (HD)", "Main stream (HD)")}">HD</button>` : ""}
+              ${hasArch ? `<button class="mini-act-btn btn-sb-arch" title="${window.CctvI18n.t("Открыть архив камеры", "Open camera archive")}">&#128339;</button>` : ""}
               ${canRename ? `<button class="mini-act-btn btn-sb-rename" title="${renameTitle}">&#9998;</button>` : ""}
             </span>
           `;
@@ -1086,8 +1087,8 @@
               e.stopPropagation();
               const promptLabel =
                 renameMode === "personal"
-                  ? "Личное название камеры (оставьте пустым, чтобы вернуть общее):"
-                  : "Общее название камеры (для всех):";
+                  ? window.CctvI18n.t("Личное название камеры (оставьте пустым, чтобы вернуть общее):", "Personal camera name (leave blank to restore the shared name):")
+                  : window.CctvI18n.t("Общее название камеры (для всех):", "Shared camera name (for everyone):");
               const nextName = prompt(promptLabel, cam.name);
               if (nextName === null) return;
               if (renameMode === "global" && !nextName.trim()) return;
@@ -1097,7 +1098,7 @@
                   body: JSON.stringify({ name: nextName.trim() }),
                 });
                 cam.name = res.name;
-                showToast(renameMode === "personal" ? "Личное название сохранено" : "Общее название обновлено");
+                showToast(renameMode === "personal" ? window.CctvI18n.t("Личное название сохранено", "Personal name saved") : window.CctvI18n.t("Общее название обновлено", "Shared name updated"));
                 renderSidebar();
                 $$(".cell-title").forEach((el) => {
                   const cell = el.closest(".grid-cell");
@@ -1108,7 +1109,7 @@
                   }
                 });
               } catch (err) {
-                alert(err.message);
+                alert(window.CctvI18n.error(err.message));
               }
             });
           }
@@ -1183,8 +1184,8 @@
         cell.innerHTML = `
           <div class="cell-video-wrap">
             <div class="cell-placeholder">
-              <span>Ячейка ${slotIdx + 1}</span>
-              <span style="font-size:11px;opacity:0.7">${canReorder() ? "Перетащите камеру слева" : "Пусто"}</span>
+              <span>${window.CctvI18n.t("Ячейка", "Cell")} ${slotIdx + 1}</span>
+              <span style="font-size:11px;opacity:0.7">${canReorder() ? window.CctvI18n.t("Перетащите камеру слева", "Drag a camera from the left") : window.CctvI18n.t("Пусто", "Empty")}</span>
             </div>
           </div>
         `;
@@ -1209,13 +1210,13 @@
         <div class="cell-video-wrap">
           <video autoplay muted playsinline></video>
           <div class="rec-badge hidden">REC 00:00</div>
-          <div class="cell-overlay">${isPlaying ? "Подключение..." : "Поток остановлен"}</div>
+          <div class="cell-overlay">${isPlaying ? window.CctvI18n.t("Подключение...", "Connecting...") : window.CctvI18n.t("Поток остановлен", "Stream stopped")}</div>
           <div class="cell-hover-bar">
-            <button class="hover-btn btn-h-pause" title="Пауза / Продолжить">&#9208;</button>
-            <button class="hover-btn btn-h-snap" title="Снимок кадра (JPG)">&#128247;</button>
-            <button class="hover-btn btn-h-rec" title="Записать видео на ПК">&#9210;</button>
-            <button class="hover-btn btn-h-mute" title="Включить / выключить звук">&#128263;</button>
-            <button class="hover-btn btn-h-zoom hidden" title="Сбросить цифровой зум (1×)">1×</button>
+            <button class="hover-btn btn-h-pause" title="${window.CctvI18n.t("Пауза / Продолжить", "Pause / Resume")}">&#9208;</button>
+            <button class="hover-btn btn-h-snap" title="${window.CctvI18n.t("Снимок кадра (JPG)", "Take snapshot (JPG)")}">&#128247;</button>
+            <button class="hover-btn btn-h-rec" title="${window.CctvI18n.t("Записать видео на ПК", "Record video to this computer")}">&#9210;</button>
+            <button class="hover-btn btn-h-mute" title="${window.CctvI18n.t("Включить / выключить звук", "Toggle audio")}">&#128263;</button>
+            <button class="hover-btn btn-h-zoom hidden" title="${window.CctvI18n.t("Сбросить цифровой зум (1×)", "Reset digital zoom (1×)")}">1×</button>
           </div>
         </div>
         <div class="cell-footer">
@@ -1224,12 +1225,12 @@
             <span class="cell-title" title="${esc(cam.recorder_name)} — ${esc(cam.name)}">${esc(cam.name)}</span>
           </div>
           <div class="cell-controls">
-            <button class="cam-ctrl-btn btn-play-stop" title="${isPlaying ? "Остановить поток" : "Запустить поток"}">${isPlaying ? "&#9632;" : "&#9654;"}</button>
-            ${cam.has_sub && canUseHd() ? `<button class="cam-ctrl-btn btn-q" title="Переключить SD/HD">${qLabel}</button>` : ""}
-            ${cellHasArch ? `<button class="cam-ctrl-btn btn-cell-arch" title="Архив камеры">&#128339;</button>` : ""}
-            <button class="cam-ctrl-btn btn-reload" title="Переподключить">&#x21bb;</button>
-            ${canFullscreen() ? `<button class="cam-ctrl-btn btn-fs" title="Полный экран">&#x26F6;</button>` : ""}
-            ${canReorder() ? `<button class="cam-ctrl-btn danger-mini btn-remove" title="Убрать из ячейки">&times;</button>` : ""}
+            <button class="cam-ctrl-btn btn-play-stop" title="${isPlaying ? window.CctvI18n.t("Остановить поток", "Stop stream") : window.CctvI18n.t("Запустить поток", "Start stream")}">${isPlaying ? "&#9632;" : "&#9654;"}</button>
+            ${cam.has_sub && canUseHd() ? `<button class="cam-ctrl-btn btn-q" title="${window.CctvI18n.t("Переключить SD/HD", "Switch SD/HD")}">${qLabel}</button>` : ""}
+            ${cellHasArch ? `<button class="cam-ctrl-btn btn-cell-arch" title="${window.CctvI18n.t("Архив камеры", "Camera archive")}">&#128339;</button>` : ""}
+            <button class="cam-ctrl-btn btn-reload" title="${window.CctvI18n.t("Переподключить", "Reconnect")}">&#x21bb;</button>
+            ${canFullscreen() ? `<button class="cam-ctrl-btn btn-fs" title="${window.CctvI18n.t("Полный экран", "Full screen")}">&#x26F6;</button>` : ""}
+            ${canReorder() ? `<button class="cam-ctrl-btn danger-mini btn-remove" title="${window.CctvI18n.t("Убрать из ячейки", "Remove from cell")}">&times;</button>` : ""}
           </div>
         </div>
       `;
@@ -1358,7 +1359,7 @@
       cell.querySelector(".btn-h-snap").addEventListener("click", (e) => {
         e.stopPropagation();
         if (!video.videoWidth || !video.videoHeight) {
-          showToast("Нет активного видео для снимка");
+          showToast(window.CctvI18n.t("Нет активного видео для снимка", "No active video to capture"));
           return;
         }
         const canvas = document.createElement("canvas");
@@ -1374,7 +1375,7 @@
             a.download = `${safeName(cam.name)}_${fileStamp()}.jpg`;
             a.click();
             setTimeout(() => URL.revokeObjectURL(url), 2000);
-            showToast(`Снимок сохранён: ${cam.name}`);
+            showToast(`${window.CctvI18n.t("Снимок сохранён:", "Snapshot saved:")} ${cam.name}`);
           },
           "image/jpeg",
           0.92
@@ -1392,7 +1393,7 @@
         }
         const capture = video.captureStream || video.mozCaptureStream;
         if (!capture || !video.videoWidth) {
-          showToast("Запись недоступна: нет активного потока или браузер не поддерживает captureStream");
+          showToast(window.CctvI18n.t("Запись недоступна: нет активного потока или браузер не поддерживает captureStream", "Recording unavailable: no active stream, or the browser does not support captureStream"));
           return;
         }
         try {
@@ -1422,7 +1423,7 @@
               a.download = `${safeName(cam.name)}_${fileStamp()}.${ext}`;
               a.click();
               setTimeout(() => URL.revokeObjectURL(url), 3000);
-              showToast(`Видео сохранено: ${cam.name}`);
+              showToast(`${window.CctvI18n.t("Видео сохранено:", "Video saved:")} ${cam.name}`);
             }
           };
 
@@ -1447,9 +1448,9 @@
               if (mr.state !== "inactive") mr.stop();
             },
           });
-          showToast(`Запись началась: ${cam.name}`);
+          showToast(`${window.CctvI18n.t("Запись началась:", "Recording started:")} ${cam.name}`);
         } catch (err) {
-          showToast("Не удалось начать запись: " + err.message);
+          showToast(window.CctvI18n.t("Не удалось начать запись: ", "Could not start recording: ") + window.CctvI18n.error(err.message));
         }
       });
 
@@ -1471,7 +1472,7 @@
         if (status === "online") {
           overlay.classList.add("hidden");
         } else {
-          overlay.textContent = text || "Подключение...";
+          overlay.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
           overlay.classList.remove("hidden");
         }
       };
@@ -1562,33 +1563,33 @@
   $("#btn-force-sync").addEventListener("click", async () => {
     try {
       await api("/api/admin/sync", { method: "POST" });
-      showToast("Потоки синхронизированы с go2rtc");
+      showToast(window.CctvI18n.t("Потоки синхронизированы с go2rtc", "Streams synced with go2rtc"));
     } catch (err) {
-      showToast(err.message);
+      showToast(window.CctvI18n.error(err.message));
     }
   });
 
   $("#btn-export-settings").addEventListener("click", () => {
     openModal(
-      "Выгрузить настройки (бэкап)",
+      window.CctvI18n.t("Выгрузить настройки (бэкап)", "Export settings (backup)"),
       `
       <form id="export-form">
         <label class="perm-item" style="margin-bottom:10px">
           <input type="radio" name="exp_mode" value="nopass" checked />
-          <span><b>Без пароля</b> — переносимый файл (ключ встроен, восстановление в 1 клик на любом сервере)</span>
+          <span><b>${window.CctvI18n.t("Без пароля", "No password")}</b> ${window.CctvI18n.t("— переносимый файл (ключ встроен, восстановление в 1 клик на любом сервере)", "— portable file (key included, one-click restore on any server)")}</span>
         </label>
         <label class="perm-item" style="margin-bottom:12px">
           <input type="radio" name="exp_mode" value="pass" />
-          <span><b>Защитить паролем</b> — ключ не сохраняется в файле, при восстановлении потребуется этот пароль</span>
+          <span><b>${window.CctvI18n.t("Защитить паролем", "Protect with a password")}</b> ${window.CctvI18n.t("— ключ не сохраняется в файле, при восстановлении потребуется этот пароль", "— key not stored in the file; restore requires this password")}</span>
         </label>
         <div id="export-pass-wrap" class="hidden">
-          <label>Пароль для шифрования бэкапа
-            <input type="password" name="backup_pass" id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="Минимум 4 символа" />
+          <label>${window.CctvI18n.t("Пароль для шифрования бэкапа", "Backup encryption password")}
+            <input type="password" name="backup_pass" id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="${window.CctvI18n.t("Минимум 4 символа", "At least 4 characters")}" />
           </label>
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Скачать бэкап</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Скачать бэкап", "Download backup")}</button>
         </div>
       </form>
       `,
@@ -1627,9 +1628,9 @@
             a.click();
             setTimeout(() => URL.revokeObjectURL(url), 2000);
             closeModal();
-            showToast(mode === "pass" ? "Защищённый бэкап скачан" : "Переносимый бэкап скачан");
+            showToast(mode === "pass" ? window.CctvI18n.t("Защищённый бэкап скачан", "Protected backup downloaded") : window.CctvI18n.t("Переносимый бэкап скачан", "Portable backup downloaded"));
           } catch (err) {
-            alert("Ошибка выгрузки: " + err.message);
+            alert(window.CctvI18n.t("Ошибка выгрузки: ", "Export failed: ") + window.CctvI18n.error(err.message));
           }
         };
       }
@@ -1644,14 +1645,14 @@
   $("#import-file-input").addEventListener("change", async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
-    if (!confirm("Загрузить настройки из файла? Текущие регистраторы, камеры и пользователи будут заменены.")) {
+    if (!confirm(window.CctvI18n.t("Загрузить настройки из файла? Текущие регистраторы, камеры и пользователи будут заменены.", "Import settings from this file? Current recorders, cameras and users will be replaced."))) {
       return;
     }
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
       if (parsed.encrypted_with_passphrase) {
-        const pwd = prompt("Этот файл бэкапа защищён паролем. Введите пароль:");
+        const pwd = prompt(window.CctvI18n.t("Этот файл бэкапа защищён паролем. Введите пароль:", "This backup is password-protected. Enter its password:"));
         if (pwd === null) return;
         parsed.backup_password = pwd;
       }
@@ -1659,10 +1660,10 @@
         method: "POST",
         body: JSON.stringify(parsed),
       });
-      showToast(`Загружено: рег. ${res.recorders}, кам. ${res.cameras}, польз. ${res.users}`);
+      showToast(`${window.CctvI18n.t("Загружено: рег.", "Imported: recorders")} ${res.recorders}${window.CctvI18n.t(", кам.", ", cameras")} ${res.cameras}${window.CctvI18n.t(", польз.", ", users")} ${res.users}`);
       await loadAdminData();
     } catch (err) {
-      alert("Ошибка импорта: " + err.message);
+      alert(window.CctvI18n.t("Ошибка импорта: ", "Import failed: ") + window.CctvI18n.error(err.message));
     }
   });
 
@@ -1685,7 +1686,7 @@
       renderAdminRoles();
       renderAdminUsers();
     } catch (err) {
-      showToast(err.message);
+      showToast(window.CctvI18n.error(err.message));
     }
   }
 
@@ -1693,7 +1694,7 @@
     const wrap = $("#recorders-list");
     wrap.innerHTML = "";
     if (state.adminRecorders.length === 0) {
-      wrap.innerHTML = `<div class="muted">Регистраторов пока нет. Нажмите «+ Добавить регистратор».</div>`;
+      wrap.innerHTML = `<div class="muted">${window.CctvI18n.t("Регистраторов пока нет. Нажмите «+ Добавить регистратор».", "No recorders yet. Click “+ Add recorder”.")}</div>`;
       return;
     }
 
@@ -1702,12 +1703,12 @@
       const archSup = rec.archive_support || "unknown";
       const archBadge =
         archSup === "full"
-          ? `<span class="badge cyan" title="${esc(rec.archive_note || "")}">Архив: доступен</span>`
+          ? `<span class="badge cyan" title="${esc(rec.archive_note || "")}">${window.CctvI18n.t("Архив: доступен", "Archive available")}</span>`
           : archSup === "partial"
-          ? `<span class="badge amber" title="${esc(rec.archive_note || "")}">Архив: частично</span>`
+          ? `<span class="badge amber" title="${esc(rec.archive_note || "")}">${window.CctvI18n.t("Архив: частично", "Partial archive support")}</span>`
           : archSup === "none"
-          ? `<span class="badge gray" title="${esc(rec.archive_note || "")}">Только живой</span>`
-          : `<span class="badge gray">Архив: не проверен</span>`;
+          ? `<span class="badge gray" title="${esc(rec.archive_note || "")}">${window.CctvI18n.t("Только живой", "Live only")}</span>`
+          : `<span class="badge gray">${window.CctvI18n.t("Архив: не проверен", "Archive not checked")}</span>`;
 
       const card = document.createElement("div");
       card.className = "rec-card";
@@ -1716,22 +1717,22 @@
           <h3>${esc(rec.name)}</h3>
           <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
             ${archBadge}
-            <span class="badge blue">${rec.camera_count} кан.</span>
+            <span class="badge blue">${rec.camera_count} ${window.CctvI18n.t("кан.", "channels")}</span>
           </div>
         </div>
         <div class="rec-meta">
-          <div>Адрес: <b>${esc(rec.host)}:${rec.rtsp_port}</b></div>
-          <div>Логин: <b>${esc(rec.username || "—")}</b> • Пароль: <b>${rec.has_password ? "зашифрован" : "не задан"}</b></div>
-          <div>Протокол: ${esc(presetLabel)}</div>
-          ${rec.archive_note ? `<div style="font-size:12px;color:${archSup === "full" ? "#67e8f9" : archSup === "partial" ? "#fcd34d" : "var(--muted)"}">Архив: ${esc(rec.archive_note)}</div>` : ""}
+          <div>${window.CctvI18n.t("Адрес:", "Address:")} <b>${esc(rec.host)}:${rec.rtsp_port}</b></div>
+          <div>${window.CctvI18n.t("Логин:", "Username:")} <b>${esc(rec.username || "—")}</b> ${window.CctvI18n.t("• Пароль:", "• Password:")} <b>${rec.has_password ? window.CctvI18n.t("зашифрован", "encrypted") : window.CctvI18n.t("не задан", "not set")}</b></div>
+          <div>${window.CctvI18n.t("Протокол:", "Protocol:")} ${esc(presetLabel)}</div>
+          ${rec.archive_note ? `<div style="font-size:12px;color:${archSup === "full" ? "#67e8f9" : archSup === "partial" ? "#fcd34d" : "var(--muted)"}">${window.CctvI18n.t("Архив:", "Archive:")} ${esc(rec.archive_note)}</div>` : ""}
         </div>
         <div class="rec-actions">
-          <button class="btn small primary btn-auto">Автопоиск каналов</button>
-          ${rec.vendor_preset === "devline" ? `<button class="btn small btn-pull-names" title="Подтянуть актуальные названия камер напрямую с Линии">Имена с Линии</button>` : ""}
-          <button class="btn small btn-probe-arch" title="Опросить регистратор на поддержку просмотра архива">Проверить архив</button>
-          <button class="btn small btn-gen">Вручную (1..N)</button>
-          <button class="btn small btn-edit">Изменить</button>
-          <button class="btn small danger btn-del">Удалить</button>
+          <button class="btn small primary btn-auto">${window.CctvI18n.t("Автопоиск каналов", "Discover channels")}</button>
+          ${rec.vendor_preset === "devline" ? `<button class="btn small btn-pull-names" title="${window.CctvI18n.t("Подтянуть актуальные названия камер напрямую с Линии", "Fetch current camera names directly from DevLine")}">${window.CctvI18n.t("Имена с Линии", "Names from DevLine")}</button>` : ""}
+          <button class="btn small btn-probe-arch" title="${window.CctvI18n.t("Опросить регистратор на поддержку просмотра архива", "Check whether the recorder supports archive playback")}">${window.CctvI18n.t("Проверить архив", "Check archive")}</button>
+          <button class="btn small btn-gen">${window.CctvI18n.t("Вручную (1..N)", "Manual (1..N)")}</button>
+          <button class="btn small btn-edit">${window.CctvI18n.t("Изменить", "Edit")}</button>
+          <button class="btn small danger btn-del">${window.CctvI18n.t("Удалить", "Delete")}</button>
         </div>
       `;
 
@@ -1739,13 +1740,13 @@
         const btn = e.currentTarget;
         const orig = btn.textContent;
         btn.disabled = true;
-        btn.textContent = "Опрос...";
+        btn.textContent = window.CctvI18n.t("Опрос...", "Checking...");
         try {
           const res = await api(`/api/admin/recorders/${rec.id}/probe-archive`, { method: "POST" });
-          showToast(res.archive_note || "Проверка архива завершена");
+          showToast(res.archive_note || window.CctvI18n.t("Проверка архива завершена", "Archive check complete"));
           loadAdminData();
         } catch (err) {
-          alert(err.message);
+          alert(window.CctvI18n.error(err.message));
         } finally {
           btn.disabled = false;
           btn.textContent = orig;
@@ -1756,14 +1757,14 @@
         const btn = e.currentTarget;
         const orig = btn.textContent;
         btn.disabled = true;
-        btn.textContent = "Поиск...";
+        btn.textContent = window.CctvI18n.t("Поиск...", "Searching...");
         try {
           const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, { method: "POST" });
-          const renNote = res.renamed ? `, обновлено имён: ${res.renamed}` : "";
-          showToast(`Найдено каналов: ${res.detected_channels.length} (новых: ${res.created}${renNote})`);
+          const renNote = res.renamed ? `${window.CctvI18n.t(", обновлено имён:", ", names updated:")} ${res.renamed}` : "";
+          showToast(`${window.CctvI18n.t("Найдено каналов:", "Channels found:")} ${res.detected_channels.length} ${window.CctvI18n.t("(новых:", "(new:")} ${res.created}${renNote})`);
           loadAdminData();
         } catch (err) {
-          alert(err.message);
+          alert(window.CctvI18n.error(err.message));
         } finally {
           btn.disabled = false;
           btn.textContent = orig;
@@ -1772,17 +1773,17 @@
       const pullNamesBtn = card.querySelector(".btn-pull-names");
       if (pullNamesBtn) {
         pullNamesBtn.onclick = async (e) => {
-          if (!confirm(`Обновить общие названия камер регистратора «${rec.name}» с сервера Линия?`)) return;
+          if (!confirm(`${window.CctvI18n.t("Обновить общие названия камер регистратора «", "Update shared names for cameras on recorder “")}${rec.name}${window.CctvI18n.t("» с сервера Линия?", "” from DevLine?")}`)) return;
           const btn = e.currentTarget;
           const orig = btn.textContent;
           btn.disabled = true;
-          btn.textContent = "Загрузка...";
+          btn.textContent = window.CctvI18n.t("Загрузка...", "Loading...");
           try {
             const res = await api(`/api/admin/recorders/${rec.id}/auto-detect?refresh_names=true`, { method: "POST" });
-            showToast(`Имена обновлены: ${res.renamed || 0} (всего каналов: ${res.detected_channels.length})`);
+            showToast(`${window.CctvI18n.t("Имена обновлены:", "Names updated:")} ${res.renamed || 0} ${window.CctvI18n.t("(всего каналов:", "(total channels:")} ${res.detected_channels.length})`);
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           } finally {
             btn.disabled = false;
             btn.textContent = orig;
@@ -1792,13 +1793,13 @@
       card.querySelector(".btn-gen").onclick = () => openGenerateChannelsModal(rec);
       card.querySelector(".btn-edit").onclick = () => openRecorderModal(rec);
       card.querySelector(".btn-del").onclick = async () => {
-        if (!confirm(`Удалить регистратор «${rec.name}» и все его камеры?`)) return;
+        if (!confirm(`${window.CctvI18n.t("Удалить регистратор «", "Delete recorder “")}${rec.name}${window.CctvI18n.t("» и все его камеры?", "” and all its cameras?")}`)) return;
         try {
           await api(`/api/admin/recorders/${rec.id}`, { method: "DELETE" });
-          showToast("Регистратор удалён");
+          showToast(window.CctvI18n.t("Регистратор удалён", "Recorder deleted"));
           loadAdminData();
         } catch (err) {
-          alert(err.message);
+          alert(window.CctvI18n.error(err.message));
         }
       };
       wrap.appendChild(card);
@@ -1822,18 +1823,18 @@
     const defaultSubnets = guessedSubnets.length ? guessedSubnets.join(", ") : "192.168.1.0/24";
 
     openModal(
-      "Поиск регистраторов и камер в сети",
+      window.CctvI18n.t("Поиск регистраторов и камер в сети", "Find recorders and cameras on the network"),
       `
       <form id="discover-form">
-        <label>Подсети или диапазоны IP (через запятую, до 1024 адресов)
+        <label>${window.CctvI18n.t("Подсети или диапазоны IP (через запятую, до 1024 адресов)", "Subnets or IP ranges (comma-separated, up to 1024 addresses)")}
           <input type="text" name="subnets" value="${esc(defaultSubnets)}" placeholder="192.168.1.0/24, 10.0.0.0/24" required />
         </label>
         <div class="modal-actions" style="margin-top:8px;margin-bottom:14px">
-          <button type="button" class="btn" id="cancel-modal">Закрыть</button>
-          <button type="submit" class="btn primary" id="btn-run-discover">Начать поиск</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Закрыть", "Close")}</button>
+          <button type="submit" class="btn primary" id="btn-run-discover">${window.CctvI18n.t("Начать поиск", "Start search")}</button>
         </div>
       </form>
-      <div id="discover-results" class="small-text muted">Укажите подсеть и нажмите «Начать поиск» — сервер просканирует порты RTSP (554, 9784) и определит бренд.</div>
+      <div id="discover-results" class="small-text muted">${window.CctvI18n.t("Укажите подсеть и нажмите «Начать поиск» — сервер просканирует порты RTSP (554, 9784) и определит бренд.", "Enter a subnet and click “Start search”. The server will check RTSP ports (554, 9784) and identify the brand.")}</div>
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
@@ -1844,19 +1845,19 @@
           e.preventDefault();
           const subnets = new FormData(e.target).get("subnets");
           runBtn.disabled = true;
-          runBtn.textContent = "Сканирование...";
-          resBox.innerHTML = `<div class="muted">Сканирование подсети, подождите 2–5 секунд...</div>`;
+          runBtn.textContent = window.CctvI18n.t("Сканирование...", "Scanning...");
+          resBox.innerHTML = `<div class="muted">${window.CctvI18n.t("Сканирование подсети, подождите 2–5 секунд...", "Scanning the subnet. Please wait 2–5 seconds...")}</div>`;
           try {
             const res = await api("/api/admin/discover", {
               method: "POST",
               body: JSON.stringify({ subnets }),
             });
             if (!res.devices || res.devices.length === 0) {
-              resBox.innerHTML = `<div class="muted">Проверено адресов: ${res.scanned}. Устройств с открытым RTSP не найдено.</div>`;
+              resBox.innerHTML = `<div class="muted">${window.CctvI18n.t("Проверено адресов:", "Addresses checked:")} ${res.scanned}${window.CctvI18n.t(". Устройств с открытым RTSP не найдено.", ". No devices with an open RTSP port found.")}</div>`;
               return;
             }
             resBox.innerHTML = `
-              <div class="muted" style="margin-bottom:8px">Проверено адресов: ${res.scanned} • Найдено устройств: <b>${res.devices.length}</b></div>
+              <div class="muted" style="margin-bottom:8px">${window.CctvI18n.t("Проверено адресов:", "Addresses checked:")} ${res.scanned} ${window.CctvI18n.t("• Найдено устройств:", "• Devices found:")} <b>${res.devices.length}</b></div>
               <div style="display:flex;flex-direction:column;gap:8px">
                 ${res.devices
                   .map(
@@ -1869,9 +1870,9 @@
                     <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
                       ${
                         d.already_added
-                          ? '<span class="badge green">Уже добавлен</span>'
-                          : `<button type="button" class="btn small primary btn-pick-rec" data-idx="${i}">+ Регистратор</button>
-                             <button type="button" class="btn small btn-pick-cam" data-idx="${i}">+ Камера</button>`
+                          ? window.CctvI18n.t("<span class=\"badge green\">Уже добавлен</span>", "<span class=\"badge green\">Already added</span>")
+                          : `<button type="button" class="btn small primary btn-pick-rec" data-idx="${i}">${window.CctvI18n.t("+ Регистратор", "+ Recorder")}</button>
+                             <button type="button" class="btn small btn-pick-cam" data-idx="${i}">${window.CctvI18n.t("+ Камера", "+ Camera")}</button>`
                       }
                     </div>
                   </div>`
@@ -1924,10 +1925,10 @@
               };
             });
           } catch (err) {
-            resBox.innerHTML = `<div class="error-msg">${esc(err.message)}</div>`;
+            resBox.innerHTML = `<div class="error-msg">${esc(window.CctvI18n.error(err.message))}</div>`;
           } finally {
             runBtn.disabled = false;
-            runBtn.textContent = "Начать поиск";
+            runBtn.textContent = window.CctvI18n.t("Начать поиск", "Start search");
           }
         };
       }
@@ -1941,55 +1942,55 @@
       .join("");
 
     openModal(
-      isEdit ? "Редактировать регистратор" : "Добавить регистратор",
+      isEdit ? window.CctvI18n.t("Редактировать регистратор", "Edit recorder") : window.CctvI18n.t("Добавить регистратор", "Add recorder"),
       `
       <form id="rec-form">
-        <label>Название
-          <input type="text" name="name" value="${esc(rec ? rec.name : "")}" placeholder="Например: Tantos (Склад)" required />
+        <label>${window.CctvI18n.t("Название", "Name")}
+          <input type="text" name="name" value="${esc(rec ? rec.name : "")}${window.CctvI18n.t("\" placeholder=\"Например: Tantos (Склад)\" required /", "\" placeholder=\"Example: Tantos (Warehouse)\" required /")}>
         </label>
         <div class="form-row">
-          <label>IP-адрес или хост
+          <label>${window.CctvI18n.t("IP-адрес или хост", "IP address or host")}
             <div style="display:flex;gap:6px;margin-top:4px">
               <input type="text" name="host" id="rec-host-input" value="${esc(rec ? rec.host : "")}" placeholder="192.168.1.100" style="margin-top:0" required />
-              <button type="button" class="btn small" id="btn-detect-preset" title="Автоматически определить порт и бренд по IP">Определить</button>
+              <button type="button" class="btn small" id="btn-detect-preset" title="${window.CctvI18n.t("Автоматически определить порт и бренд по IP", "Detect port and brand by IP address")}">${window.CctvI18n.t("Определить", "Detect")}</button>
             </div>
           </label>
-          <label>RTSP-порт
+          <label>${window.CctvI18n.t("RTSP-порт", "RTSP port")}
             <input type="number" name="rtsp_port" id="rec-port-input" value="${rec ? rec.rtsp_port : 554}" min="1" max="65535" required />
           </label>
         </div>
         <div class="form-row">
-          <label>Логин регистратора
+          <label>${window.CctvI18n.t("Логин регистратора", "Recorder username")}
             <input type="text" name="username" value="${esc(rec ? rec.username : "admin")}" autocomplete="off" />
           </label>
-          <label>Пароль регистратора
+          <label>${window.CctvI18n.t("Пароль регистратора", "Recorder password")}
             ${
               isEdit
                 ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
-                     <input type="password" name="password" id="rec-pass-input" value="" placeholder="Не изменяется" autocomplete="new-password" disabled />
+                     <input type="password" name="password" id="rec-pass-input" value="" placeholder="${window.CctvI18n.t("Не изменяется", "Unchanged")}" autocomplete="new-password" disabled />
                    </div>
                    <label class="perm-item" style="margin-top:6px;font-size:12px;color:var(--muted)">
                      <input type="checkbox" id="rec-change-pass-cb" />
-                     Изменить пароль
+                     ${window.CctvI18n.t("Изменить пароль", "Change password")}
                    </label>`
                 : `<input type="password" name="password" value="" autocomplete="new-password" />`
             }
           </label>
         </div>
-        <label>Шаблон RTSP (бренд / платформа)
+        <label>${window.CctvI18n.t("Шаблон RTSP (бренд / платформа)", "RTSP template (brand / platform)")}
           <select name="vendor_preset" id="rec-preset-select">${presetOptions}</select>
         </label>
         <div id="custom-tpl-box" class="${rec && rec.vendor_preset === "custom" ? "" : "hidden"}">
-          <label>Свой шаблон основного потока ({host}, {port}, {user}, {pass}, {ch}, {ch2})
+          <label>${window.CctvI18n.t("Свой шаблон основного потока ({host}, {port}, {user}, {pass}, {ch}, {ch2})", "Custom main stream template ({host}, {port}, {user}, {pass}, {ch}, {ch2})")}
             <input type="text" name="custom_main_tpl" value="${esc(rec ? rec.custom_main_tpl : "")}" placeholder="rtsp://{user}:{pass}@{host}:{port}/ch{ch}/main" />
           </label>
-          <label>Свой шаблон субпотока (опционально)
+          <label>${window.CctvI18n.t("Свой шаблон субпотока (опционально)", "Custom substream template (optional)")}
             <input type="text" name="custom_sub_tpl" value="${esc(rec ? rec.custom_sub_tpl : "")}" placeholder="rtsp://{user}:{pass}@{host}:{port}/ch{ch}/sub" />
           </label>
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Сохранить</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
         </div>
       </form>
       `,
@@ -2004,7 +2005,7 @@
           detectBtn.onclick = async () => {
             const hostVal = (body.querySelector("#rec-host-input").value || "").trim();
             if (!hostVal) {
-              alert("Сначала введите IP-адрес");
+              alert(window.CctvI18n.t("Сначала введите IP-адрес", "Enter an IP address first"));
               return;
             }
             const orig = detectBtn.textContent;
@@ -2020,12 +2021,12 @@
                 body.querySelector("#rec-port-input").value = d.rtsp_port;
                 sel.value = d.vendor_preset;
                 customBox.classList.toggle("hidden", sel.value !== "custom");
-                showToast(`Определён: ${d.detected_brand} (порт ${d.rtsp_port})`);
+                showToast(`${window.CctvI18n.t("Определён:", "Detected:")} ${d.detected_brand} ${window.CctvI18n.t("(порт", "(port")} ${d.rtsp_port})`);
               } else {
-                showToast("Не удалось определить — RTSP-порты (554/9784) не ответили");
+                showToast(window.CctvI18n.t("Не удалось определить — RTSP-порты (554/9784) не ответили", "Detection failed: RTSP ports (554/9784) did not respond"));
               }
             } catch (err) {
-              alert(err.message);
+              alert(window.CctvI18n.error(err.message));
             } finally {
               detectBtn.disabled = false;
               detectBtn.textContent = orig;
@@ -2064,15 +2065,15 @@
                 method: "PUT",
                 body: JSON.stringify(payload),
               });
-              showToast(`Обновлено • ${savedRec.archive_note || "RTSP обновлены"}`);
+              showToast(`${window.CctvI18n.t("Обновлено •", "Updated •")} ${savedRec.archive_note || window.CctvI18n.t("RTSP обновлены", "RTSP links updated")}`);
             } else {
               savedRec = await api("/api/admin/recorders", { method: "POST", body: JSON.stringify(payload) });
-              showToast(`Регистратор добавлен • ${savedRec.archive_note || ""}`);
+              showToast(`${window.CctvI18n.t("Регистратор добавлен •", "Recorder added •")} ${savedRec.archive_note || ""}`);
             }
             closeModal();
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       }
@@ -2081,24 +2082,24 @@
 
   function openGenerateChannelsModal(rec) {
     openModal(
-      `Создать каналы — ${rec.name}`,
+      `${window.CctvI18n.t("Создать каналы —", "Create channels —")} ${rec.name}`,
       `
       <form id="gen-form">
         <div class="form-row">
-          <label>Количество каналов
+          <label>${window.CctvI18n.t("Количество каналов", "Number of channels")}
             <input type="number" name="count" value="8" min="1" max="64" required />
           </label>
-          <label>Начать с канала №
+          <label>${window.CctvI18n.t("Начать с канала №", "Start at channel no.")}
             <input type="number" name="start_channel" value="1" min="1" max="64" required />
           </label>
         </div>
         <label class="perm-item" style="margin-top:8px">
           <input type="checkbox" name="replace_existing" />
-          Удалить старые каналы этого регистратора и создать заново
+          ${window.CctvI18n.t("Удалить старые каналы этого регистратора и создать заново", "Delete this recorder’s old channels and recreate them")}
         </label>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Создать каналы</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Создать каналы", "Create channels")}</button>
         </div>
       </form>
       `,
@@ -2117,10 +2118,10 @@
               }),
             });
             closeModal();
-            showToast(`Создано каналов: ${res.created}`);
+            showToast(`${window.CctvI18n.t("Создано каналов:", "Channels created:")} ${res.created}`);
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       }
@@ -2131,7 +2132,7 @@
     const tbody = $("#cameras-tbody");
     tbody.innerHTML = "";
     if (state.adminCameras.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" class="muted">Камер пока нет.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">${window.CctvI18n.t("Камер пока нет.", "No cameras yet.")}</td></tr>`;
       return;
     }
 
@@ -2146,7 +2147,7 @@
                 const who = a.full_name ? `${a.full_name} (${a.username})` : a.username;
                 return `<span class="badge gray" style="display:inline-flex;align-items:center;gap:5px" title="${esc(who)}">
                   <span><b>${esc(a.full_name || a.username)}:</b> ${esc(a.alias)}</span>
-                  <button type="button" class="cam-ctrl-btn danger-mini btn-del-alias" data-uid="${a.user_id}" title="Сбросить личное название пользователя">&times;</button>
+                  <button type="button" class="cam-ctrl-btn danger-mini btn-del-alias" data-uid="${a.user_id}${window.CctvI18n.t("\" title=\"Сбросить личное название пользователя\"", "\" title=\"Reset the user’s personal camera name\"")}>&times;</button>
                 </span>`;
               })
               .join("") +
@@ -2159,34 +2160,34 @@
         <td><b>${esc(cam.name)}</b></td>
         <td>${aliasesHtml}</td>
         <td>#${cam.channel}</td>
-        <td>${cam.enabled ? '<span class="badge green">Вкл</span>' : '<span class="badge gray">Выкл</span>'}</td>
+        <td>${cam.enabled ? window.CctvI18n.t("<span class=\"badge green\">Вкл</span>", "<span class=\"badge green\">On</span>") : window.CctvI18n.t("<span class=\"badge gray\">Выкл</span>", "<span class=\"badge gray\">Off</span>")}</td>
         <td>
-          <button class="btn small btn-edit">Изменить</button>
-          <button class="btn small danger btn-del">Удалить</button>
+          <button class="btn small btn-edit">${window.CctvI18n.t("Изменить", "Edit")}</button>
+          <button class="btn small danger btn-del">${window.CctvI18n.t("Удалить", "Delete")}</button>
         </td>
       `;
       tr.querySelectorAll(".btn-del-alias").forEach((btn) => {
         btn.onclick = async () => {
           const uid = Number(btn.dataset.uid);
-          if (!confirm("Сбросить личное название этой камеры для пользователя?")) return;
+          if (!confirm(window.CctvI18n.t("Сбросить личное название этой камеры для пользователя?", "Reset this user’s personal name for the camera?"))) return;
           try {
             await api(`/api/admin/cameras/${cam.id}/aliases/${uid}`, { method: "DELETE" });
-            showToast("Личное название сброшено");
+            showToast(window.CctvI18n.t("Личное название сброшено", "Personal name reset"));
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       });
       tr.querySelector(".btn-edit").onclick = () => openCameraModal(cam);
       tr.querySelector(".btn-del").onclick = async () => {
-        if (!confirm(`Удалить камеру «${cam.name}»?`)) return;
+        if (!confirm(`${window.CctvI18n.t("Удалить камеру «", "Delete camera “")}${cam.name}»?`)) return;
         try {
           await api(`/api/admin/cameras/${cam.id}`, { method: "DELETE" });
-          showToast("Камера удалена");
+          showToast(window.CctvI18n.t("Камера удалена", "Camera deleted"));
           loadAdminData();
         } catch (err) {
-          alert(err.message);
+          alert(window.CctvI18n.error(err.message));
         }
       };
       tbody.appendChild(tr);
@@ -2198,44 +2199,44 @@
   function openCameraModal(cam) {
     const isEditCam = Boolean(cam && cam.id);
     const recOpts =
-      `<option value="">— Отдельная камера —</option>` +
+      `<option value="">${window.CctvI18n.t("— Отдельная камера —", "— Standalone camera —")}</option>` +
       state.adminRecorders
         .map((r) => `<option value="${r.id}" ${cam && cam.recorder_id === r.id ? "selected" : ""}>${esc(r.name)}</option>`)
         .join("");
 
     openModal(
-      isEditCam ? "Редактировать камеру" : "Добавить камеру",
+      isEditCam ? window.CctvI18n.t("Редактировать камеру", "Edit camera") : window.CctvI18n.t("Добавить камеру", "Add camera"),
       `
       <form id="cam-form">
         <div class="form-row">
-          <label>Название камеры
+          <label>${window.CctvI18n.t("Название камеры", "Camera name")}
             <input type="text" name="name" value="${esc(cam ? cam.name : "")}" required />
           </label>
-          <label>Регистратор
+          <label>${window.CctvI18n.t("Регистратор", "Recorder")}
             <select name="recorder_id">${recOpts}</select>
           </label>
         </div>
         <div class="form-row">
-          <label>Номер канала
+          <label>${window.CctvI18n.t("Номер канала", "Channel number")}
             <input type="number" name="channel" value="${cam ? cam.channel : 1}" min="1" max="128" required />
           </label>
-          <label>Порядок сортировки
+          <label>${window.CctvI18n.t("Порядок сортировки", "Sort order")}
             <input type="number" name="sort_order" value="${cam ? cam.sort_order : 0}" />
           </label>
         </div>
-        <label>RTSP-ссылка (основной поток HD)
+        <label>${window.CctvI18n.t("RTSP-ссылка (основной поток HD)", "RTSP URL (HD main stream)")}
           <input type="text" name="rtsp_url" value="${esc(cam ? cam.rtsp_url : "")}" required />
         </label>
-        <label>RTSP-ссылка (субпоток SD, опционально)
+        <label>${window.CctvI18n.t("RTSP-ссылка (субпоток SD, опционально)", "RTSP URL (SD substream, optional)")}
           <input type="text" name="rtsp_sub_url" value="${esc(cam ? cam.rtsp_sub_url : "")}" />
         </label>
         <label class="perm-item">
           <input type="checkbox" name="enabled" ${!cam || cam.enabled ? "checked" : ""} />
-          Камера включена
+          ${window.CctvI18n.t("Камера включена", "Camera enabled")}
         </label>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Сохранить</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
         </div>
       </form>
       `,
@@ -2257,15 +2258,15 @@
           try {
             if (isEditCam) {
               await api(`/api/admin/cameras/${cam.id}`, { method: "PUT", body: JSON.stringify(payload) });
-              showToast("Камера обновлена");
+              showToast(window.CctvI18n.t("Камера обновлена", "Camera updated"));
             } else {
               await api("/api/admin/cameras", { method: "POST", body: JSON.stringify(payload) });
-              showToast("Камера добавлена");
+              showToast(window.CctvI18n.t("Камера добавлена", "Camera added"));
             }
             closeModal();
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       }
@@ -2277,7 +2278,7 @@
     const archSet = new Set(selectedArchIds || []);
     const groups = new Map();
     for (const cam of state.adminCameras) {
-      const key = cam.recorder_name || "Отдельные камеры";
+      const key = cam.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
       if (!groups.has(key)) {
         groups.set(key, {
           name: key,
@@ -2288,20 +2289,20 @@
       groups.get(key).cams.push(cam);
     }
     if (state.adminCameras.length === 0) {
-      return `<p class="muted small-text">Сначала добавьте камеры, чтобы назначать права.</p>`;
+      return `<p class="muted small-text">${window.CctvI18n.t("Сначала добавьте камеры, чтобы назначать права.", "Add cameras before assigning permissions.")}</p>`;
     }
 
     let html = `
       <div class="perm-matrix-master">
-        <span class="perm-matrix-master-label">Общие права на все камеры</span>
+        <span class="perm-matrix-master-label">${window.CctvI18n.t("Общие права на все камеры", "Common permissions for all cameras")}</span>
         <div class="perm-matrix-cols">
-          <label class="perm-pill-cb" title="Выбрать / снять просмотр для всех камер">
+          <label class="perm-pill-cb" title="${window.CctvI18n.t("Выбрать / снять просмотр для всех камер", "Select / clear viewing for all cameras")}">
             <input type="checkbox" class="master-view-cb" />
-            <span>&#128065; Все просмотр</span>
+            <span>${window.CctvI18n.t("&#128065; Все просмотр", "&#128065; View all")}</span>
           </label>
-          <label class="perm-pill-cb arch-pill" title="Выбрать / снять архив для всех камер">
+          <label class="perm-pill-cb arch-pill" title="${window.CctvI18n.t("Выбрать / снять архив для всех камер", "Select / clear archive access for all cameras")}">
             <input type="checkbox" class="master-arch-cb" />
-            <span>&#128339; Весь архив</span>
+            <span>${window.CctvI18n.t("&#128339; Весь архив", "&#128339; All archives")}</span>
           </label>
         </div>
       </div>
@@ -2310,10 +2311,10 @@
     for (const grp of groups.values()) {
       const recArchBadge =
         grp.support === "full"
-          ? `<span class="badge cyan" style="font-size:10px;padding:1px 6px">Архив</span>`
+          ? `<span class="badge cyan" style="font-size:10px;padding:1px 6px">${window.CctvI18n.t("Архив", "Archive")}</span>`
           : grp.support === "partial"
-          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px">Частично</span>`
-          : `<span class="badge gray" style="font-size:10px;padding:1px 6px">Только живой</span>`;
+          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px">${window.CctvI18n.t("Частично", "Partial")}</span>`
+          : `<span class="badge gray" style="font-size:10px;padding:1px 6px">${window.CctvI18n.t("Только живой", "Live only")}</span>`;
 
       const rowsHtml = grp.cams
         .map((c) => {
@@ -2326,11 +2327,11 @@
               <div class="perm-matrix-cols">
                 <label class="perm-pill-cb">
                   <input type="checkbox" class="cam-perm-cb cam-view-cb" value="${c.id}" ${isView ? "checked" : ""} />
-                  <span>Просмотр</span>
+                  <span>${window.CctvI18n.t("Просмотр", "View")}</span>
                 </label>
-                <label class="perm-pill-cb arch-pill ${noArch ? "no-arch-hint" : ""}" title="${noArch ? "Регистратор пока не поддерживает открытый API архива" : "Доступ к архиву этой камеры"}">
+                <label class="perm-pill-cb arch-pill ${noArch ? "no-arch-hint" : ""}" title="${noArch ? window.CctvI18n.t("Регистратор пока не поддерживает открытый API архива", "The recorder does not currently expose an archive API") : window.CctvI18n.t("Доступ к архиву этой камеры", "Access this camera’s archive")}">
                   <input type="checkbox" class="cam-arch-cb" value="${c.id}" ${isArch ? "checked" : ""} />
-                  <span>Архив</span>
+                  <span>${window.CctvI18n.t("Архив", "Archive")}</span>
                 </label>
               </div>
             </div>
@@ -2345,11 +2346,11 @@
             <div class="perm-matrix-cols">
               <label class="perm-pill-cb">
                 <input type="checkbox" class="grp-view-cb" />
-                <span>Все просмотр</span>
+                <span>${window.CctvI18n.t("Все просмотр", "View all")}</span>
               </label>
               <label class="perm-pill-cb arch-pill">
                 <input type="checkbox" class="grp-arch-cb" />
-                <span>Весь архив</span>
+                <span>${window.CctvI18n.t("Весь архив", "All archives")}</span>
               </label>
             </div>
           </div>
@@ -2449,22 +2450,22 @@
   }
 
   const SESSION_TTL_OPTIONS = [
-    [15, "15 минут"],
-    [30, "30 минут"],
-    [60, "1 час"],
-    [240, "4 часа"],
-    [480, "8 часов"],
-    [720, "12 часов (смена)"],
-    [1440, "24 часа"],
-    [10080, "7 дней"],
-    [43200, "30 дней"],
-    [0, "Бессрочно (365 дней)"],
+    [15, window.CctvI18n.t("15 минут", "15 minutes")],
+    [30, window.CctvI18n.t("30 минут", "30 minutes")],
+    [60, window.CctvI18n.t("1 час", "1 hour")],
+    [240, window.CctvI18n.t("4 часа", "4 hours")],
+    [480, window.CctvI18n.t("8 часов", "8 hours")],
+    [720, window.CctvI18n.t("12 часов (смена)", "12 hours (shift)")],
+    [1440, window.CctvI18n.t("24 часа", "24 hours")],
+    [10080, window.CctvI18n.t("7 дней", "7 days")],
+    [43200, window.CctvI18n.t("30 дней", "30 days")],
+    [0, window.CctvI18n.t("Бессрочно (365 дней)", "No expiration (365 days)")],
   ];
 
   function formatTtlLabel(mins) {
     const val = mins === undefined || mins === null ? 10080 : Number(mins);
     const found = SESSION_TTL_OPTIONS.find(([m]) => m === val);
-    return found ? found[1] : `${val} мин.`;
+    return found ? found[1] : `${val} ${window.CctvI18n.t("мин.", "min.")}`;
   }
 
   function buildTtlOptionsHtml(selectedMins) {
@@ -2479,17 +2480,17 @@
     const wrap = $("#roles-list");
     wrap.innerHTML = "";
     if (state.adminRoles.length === 0) {
-      wrap.innerHTML = `<div class="muted">Ролей пока нет. Нажмите «+ Создать роль», чтобы настроить доступ к камерам, архиву и функциям.</div>`;
+      wrap.innerHTML = `<div class="muted">${window.CctvI18n.t("Ролей пока нет. Нажмите «+ Создать роль», чтобы настроить доступ к камерам, архиву и функциям.", "No roles yet. Click “+ Create role” to configure camera, archive and feature access.")}</div>`;
       return;
     }
 
     for (const r of state.adminRoles) {
       const renText =
         r.rename_mode === "global"
-          ? "Имя: общее"
+          ? window.CctvI18n.t("Имя: общее", "Name: shared")
           : r.rename_mode === "personal"
-          ? "Имя: своё"
-          : "Без переименования";
+          ? window.CctvI18n.t("Имя: своё", "Name: personal")
+          : window.CctvI18n.t("Без переименования", "No renaming");
       const archCount = Array.isArray(r.archive_camera_ids) ? r.archive_camera_ids.length : 0;
       const hasArch = Boolean(r.allow_archive);
       const card = document.createElement("div");
@@ -2497,31 +2498,31 @@
       card.innerHTML = `
         <div class="rec-card-top">
           <h3>${esc(r.name)}</h3>
-          <span class="badge blue">${r.camera_ids.length} кам. · ${r.user_count} польз.</span>
+          <span class="badge blue">${r.camera_ids.length} ${window.CctvI18n.t("кам. ·", "cameras ·")} ${r.user_count} ${window.CctvI18n.t("польз.", "users")}</span>
         </div>
         ${r.description ? `<div class="muted small-text">${esc(r.description)}</div>` : ""}
         <div style="display:flex;gap:5px;flex-wrap:wrap">
-          <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD разрешён" : "Только SD"}</span>
-          <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `Архив: ${archCount} кам.` : "Без архива"}</span>
-          ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? "Скачивание MP4: да" : "Только просмотр"}</span>` : ""}
+          <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? window.CctvI18n.t("HD разрешён", "HD allowed") : window.CctvI18n.t("Только SD", "SD only")}</span>
+          <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `${window.CctvI18n.t("Архив:", "Archive:")} ${archCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Без архива", "No archive")}</span>
+          ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? window.CctvI18n.t("Скачивание MP4: да", "MP4 downloads: yes") : window.CctvI18n.t("Только просмотр", "View only")}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
-          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Сетка: общая" : "Сетка: только у себя"}</span>
-          <span class="badge gray">Сессия: ${formatTtlLabel(r.session_ttl_minutes)}</span>
+          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? window.CctvI18n.t("Сетка: общая", "Grid: shared") : window.CctvI18n.t("Сетка: только у себя", "Grid: personal only")}</span>
+          <span class="badge gray">${window.CctvI18n.t("Сессия:", "Session:")} ${formatTtlLabel(r.session_ttl_minutes)}</span>
         </div>
         <div class="rec-actions">
-          <button class="btn small primary btn-edit">Изменить</button>
-          <button class="btn small danger btn-del">Удалить</button>
+          <button class="btn small primary btn-edit">${window.CctvI18n.t("Изменить", "Edit")}</button>
+          <button class="btn small danger btn-del">${window.CctvI18n.t("Удалить", "Delete")}</button>
         </div>
       `;
       card.querySelector(".btn-edit").onclick = () => openRoleModal(r);
       card.querySelector(".btn-del").onclick = async () => {
-        if (!confirm(`Удалить роль «${r.name}»? Пользователи с этой ролью перейдут на индивидуальные права.`)) return;
+        if (!confirm(`${window.CctvI18n.t("Удалить роль «", "Delete role “")}${r.name}${window.CctvI18n.t("»? Пользователи с этой ролью перейдут на индивидуальные права.", "”? Users assigned to this role will switch to individual permissions.")}`)) return;
         try {
           await api(`/api/admin/roles/${r.id}`, { method: "DELETE" });
-          showToast("Роль удалена");
+          showToast(window.CctvI18n.t("Роль удалена", "Role deleted"));
           loadAdminData();
         } catch (err) {
-          alert(err.message);
+          alert(window.CctvI18n.error(err.message));
         }
       };
       wrap.appendChild(card);
@@ -2533,9 +2534,9 @@
   const ROLE_PRESETS = [
     {
       id: "viewer_sd",
-      label: "👁 Наблюдатель (SD)",
-      name: "Наблюдатель (SD)",
-      description: "Только живой просмотр в SD, сетка только у себя, без архива",
+      label: window.CctvI18n.t("👁 Наблюдатель (SD)", "👁 Viewer (SD)"),
+      name: window.CctvI18n.t("Наблюдатель (SD)", "Viewer (SD)"),
+      description: window.CctvI18n.t("Только живой просмотр в SD, сетка только у себя, без архива", "SD live view only, personal grid, no archive"),
       allow_hd: false,
       allow_reorder: false,
       allow_fullscreen: true,
@@ -2546,9 +2547,9 @@
     },
     {
       id: "guard_arch",
-      label: "🛡 Охрана (HD + Архив)",
-      name: "Охрана (HD + Архив)",
-      description: "Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя",
+      label: window.CctvI18n.t("🛡 Охрана (HD + Архив)", "🛡 Security (HD + Archive)"),
+      name: window.CctvI18n.t("Охрана (HD + Архив)", "Security (HD + Archive)"),
+      description: window.CctvI18n.t("Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя", "HD view and archive access without MP4 downloads; personal grid"),
       allow_hd: true,
       allow_reorder: false,
       allow_fullscreen: true,
@@ -2559,9 +2560,9 @@
     },
     {
       id: "manager_full",
-      label: "👔 Руководитель (Полный + MP4)",
-      name: "Руководитель (Полный + MP4)",
-      description: "HD, просмотр и скачивание архива MP4, общая сетка, личные названия",
+      label: window.CctvI18n.t("👔 Руководитель (Полный + MP4)", "👔 Manager (Full + MP4)"),
+      name: window.CctvI18n.t("Руководитель (Полный + MP4)", "Manager (Full + MP4)"),
+      description: window.CctvI18n.t("HD, просмотр и скачивание архива MP4, общая сетка, личные названия", "HD, archive and MP4 downloads, shared grid, personal names"),
       allow_hd: true,
       allow_reorder: true,
       allow_fullscreen: true,
@@ -2572,9 +2573,9 @@
     },
     {
       id: "kiosk_post",
-      label: "📺 Монитор / Пост",
-      name: "Монитор / Пост",
-      description: "Непрерывный живой просмотр в HD, сетка только локально, бессрочная сессия",
+      label: window.CctvI18n.t("📺 Монитор / Пост", "📺 Monitor / Station"),
+      name: window.CctvI18n.t("Монитор / Пост", "Monitor / Station"),
+      description: window.CctvI18n.t("Непрерывный живой просмотр в HD, сетка только локально, бессрочная сессия", "Continuous HD live view, local grid only, non-expiring session"),
       allow_hd: true,
       allow_reorder: false,
       allow_fullscreen: true,
@@ -2591,28 +2592,28 @@
       (p) => `<button type="button" class="btn small role-preset-btn" data-preset="${p.id}" title="${esc(p.description)}">${p.label}</button>`
     ).join("");
     openModal(
-      r ? `Редактировать роль: ${r.name}` : "Новая роль (группа доступа)",
+      r ? `${window.CctvI18n.t("Редактировать роль:", "Edit role:")} ${r.name}` : window.CctvI18n.t("Новая роль (группа доступа)", "New role (access group)"),
       `
       <form id="role-form">
-        <div class="rbac-section-title" style="margin-top:0">Готовые профили</div>
+        <div class="rbac-section-title" style="margin-top:0">${window.CctvI18n.t("Готовые профили", "Ready-made profiles")}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
           ${presetsHtml}
         </div>
         <div class="form-row">
-          <label>Название роли / группы
-            <input type="text" name="name" value="${esc(r ? r.name : "")}" placeholder="Например: Охрана / Просмотр архива" required />
+          <label>${window.CctvI18n.t("Название роли / группы", "Role / group name")}
+            <input type="text" name="name" value="${esc(r ? r.name : "")}${window.CctvI18n.t("\" placeholder=\"Например: Охрана / Просмотр архива\" required /", "\" placeholder=\"Example: Security / Archive viewing\" required /")}>
           </label>
-          <label>Описание (опционально)
-            <input type="text" name="description" value="${esc(r ? r.description : "")}" placeholder="Краткое описание прав" />
+          <label>${window.CctvI18n.t("Описание (опционально)", "Description (optional)")}
+            <input type="text" name="description" value="${esc(r ? r.description : "")}${window.CctvI18n.t("\" placeholder=\"Краткое описание прав\" /", "\" placeholder=\"Short description of permissions\" /")}>
           </label>
         </div>
 
-        <div class="rbac-section-title">Права и возможности</div>
+        <div class="rbac-section-title">${window.CctvI18n.t("Права и возможности", "Permissions and features")}</div>
         <div class="perm-switch-grid">
           <label class="perm-switch-card">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">HD-поток (SD ↔ HD)</span>
-              <span class="perm-switch-sub">Переключение качества видео</span>
+              <span class="perm-switch-title">${window.CctvI18n.t("HD-поток (SD ↔ HD)", "HD stream (SD ↔ HD)")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Переключение качества видео", "Change video quality")}</span>
             </span>
             <span class="ui-switch">
               <input type="checkbox" name="allow_hd" ${!r || r.allow_hd ? "checked" : ""} />
@@ -2622,8 +2623,8 @@
 
           <label class="perm-switch-card">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">Управление общей сеткой</span>
-              <span class="perm-switch-sub">Если выкл — меняет сетку только локально у себя</span>
+              <span class="perm-switch-title">${window.CctvI18n.t("Управление общей сеткой", "Manage shared grid")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Если выкл — меняет сетку только локально у себя", "If off, grid changes are local only")}</span>
             </span>
             <span class="ui-switch">
               <input type="checkbox" name="allow_reorder" ${!r || r.allow_reorder ? "checked" : ""} />
@@ -2633,8 +2634,8 @@
 
           <label class="perm-switch-card">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">Полный экран</span>
-              <span class="perm-switch-sub">Разворачивание и зум колесом</span>
+              <span class="perm-switch-title">${window.CctvI18n.t("Полный экран", "Full screen")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Разворачивание и зум колесом", "Expand and scroll to zoom")}</span>
             </span>
             <span class="ui-switch">
               <input type="checkbox" name="allow_fullscreen" ${!r || r.allow_fullscreen ? "checked" : ""} />
@@ -2644,8 +2645,8 @@
 
           <label class="perm-switch-card accent-archive">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">&#128339; Доступ к архиву (общий)</span>
-              <span class="perm-switch-sub">Открывает раздел «Архив» и таймлайн</span>
+              <span class="perm-switch-title">${window.CctvI18n.t("&#128339; Доступ к архиву (общий)", "&#128339; Archive access (global)")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Открывает раздел «Архив» и таймлайн", "Enables the Archive tab and timeline")}</span>
             </span>
             <span class="ui-switch cyan">
               <input type="checkbox" name="allow_archive" id="role-allow-arch" ${r && r.allow_archive ? "checked" : ""} />
@@ -2655,8 +2656,8 @@
 
           <label class="perm-switch-card accent-archive" id="role-dl-card">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">&#11015; Скачивание записей (MP4)</span>
-              <span class="perm-switch-sub">Экспорт клипов (удаление запрещено всем)</span>
+              <span class="perm-switch-title">${window.CctvI18n.t("&#11015; Скачивание записей (MP4)", "&#11015; Download recordings (MP4)")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Экспорт клипов (удаление запрещено всем)", "Export clips (no one can delete recordings)")}</span>
             </span>
             <span class="ui-switch cyan">
               <input type="checkbox" name="allow_archive_download" id="role-allow-arch-dl" ${r && r.allow_archive_download ? "checked" : ""} />
@@ -2666,24 +2667,24 @@
         </div>
 
         <div class="form-row">
-          <label style="margin-bottom:8px">Переименование камер
+          <label style="margin-bottom:8px">${window.CctvI18n.t("Переименование камер", "Rename cameras")}
             <select name="rename_mode">
-              <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
-              <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
-              <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
+              <option value="none" ${!r || r.rename_mode === "none" ? "selected" : ""}>${window.CctvI18n.t("Запрещено", "Not allowed")}</option>
+              <option value="personal" ${r && r.rename_mode === "personal" ? "selected" : ""}>${window.CctvI18n.t("Только для себя (личное имя)", "Only for me (personal name)")}</option>
+              <option value="global" ${r && r.rename_mode === "global" ? "selected" : ""}>${window.CctvI18n.t("Общее название (для всех)", "Shared name (for everyone)")}</option>
             </select>
           </label>
-          <label style="margin-bottom:8px">Время сессии
+          <label style="margin-bottom:8px">${window.CctvI18n.t("Время сессии", "Session duration")}
             <select name="session_ttl_minutes">${buildTtlOptionsHtml(r ? r.session_ttl_minutes : 10080)}</select>
           </label>
         </div>
 
-        <div class="rbac-section-title">Камеры: Просмотр и Архив</div>
+        <div class="rbac-section-title">${window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive")}</div>
         ${permsHtml}
 
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Сохранить роль</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить роль", "Save role")}</button>
         </div>
       </form>
       `,
@@ -2719,7 +2720,7 @@
             form.elements.rename_mode.value = p.rename_mode;
             form.elements.session_ttl_minutes.value = String(p.session_ttl_minutes);
             syncArchUi();
-            showToast(`Применён профиль «${p.name}»`);
+            showToast(`${window.CctvI18n.t("Применён профиль «", "Applied profile “")}${p.name}»`);
           };
         });
 
@@ -2751,15 +2752,15 @@
           try {
             if (r) {
               await api(`/api/admin/roles/${r.id}`, { method: "PUT", body: JSON.stringify(payload) });
-              showToast("Роль обновлена");
+              showToast(window.CctvI18n.t("Роль обновлена", "Role updated"));
             } else {
               await api("/api/admin/roles", { method: "POST", body: JSON.stringify(payload) });
-              showToast("Роль создана");
+              showToast(window.CctvI18n.t("Роль создана", "Role created"));
             }
             closeModal();
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       },
@@ -2778,10 +2779,10 @@
 
       const accessText =
         u.role === "admin"
-          ? '<span class="badge blue">Все камеры + архив</span>'
+          ? window.CctvI18n.t("<span class=\"badge blue\">Все камеры + архив</span>", "<span class=\"badge blue\">All cameras + archive</span>")
           : roleObj
-          ? `<span class="badge blue">Роль: ${roleObj.camera_ids.length} кам.</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} доп.</span>` : ""}${roleArchCnt + userArchCnt > 0 ? ` <span class="badge cyan">Архив: ${new Set([...(roleObj.archive_camera_ids || []), ...(u.archive_camera_ids || [])]).size}</span>` : ""}`
-          : `<span class="badge gray">${u.camera_ids.length} из ${state.adminCameras.length}</span>${userArchCnt > 0 ? ` <span class="badge cyan">Архив: ${userArchCnt}</span>` : ""}`;
+          ? `<span class="badge blue">${window.CctvI18n.t("Роль:", "Role:")} ${roleObj.camera_ids.length} ${window.CctvI18n.t("кам.", "cameras")}</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} ${window.CctvI18n.t("доп.", "extra")}</span>` : ""}${roleArchCnt + userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${new Set([...(roleObj.archive_camera_ids || []), ...(u.archive_camera_ids || [])]).size}</span>` : ""}`
+          : `<span class="badge gray">${u.camera_ids.length} ${window.CctvI18n.t("из", "of")} ${state.adminCameras.length}</span>${userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${userArchCnt}</span>` : ""}`;
 
       const effHd = u.role === "admin" || (roleObj ? roleObj.allow_hd : u.allow_hd);
       const effRen = u.role === "admin" ? "global" : roleObj ? roleObj.rename_mode : u.rename_mode;
@@ -2801,25 +2802,25 @@
         effDl = Boolean(u.allow_archive && u.allow_archive_download);
       }
 
-      const hdBadge = effHd ? '<span class="badge green">HD</span>' : '<span class="badge gray">Только SD</span>';
+      const hdBadge = effHd ? '<span class="badge green">HD</span>' : window.CctvI18n.t("<span class=\"badge gray\">Только SD</span>", "<span class=\"badge gray\">SD only</span>");
       const archBadge = effArch
         ? effDl
-          ? '<span class="badge cyan">Архив + MP4</span>'
-          : '<span class="badge cyan">Архив (просм.)</span>'
+          ? window.CctvI18n.t("<span class=\"badge cyan\">Архив + MP4</span>", "<span class=\"badge cyan\">Archive + MP4</span>")
+          : window.CctvI18n.t("<span class=\"badge cyan\">Архив (просм.)</span>", "<span class=\"badge cyan\">Archive (view)</span>")
         : "";
       const renBadge =
         effRen === "global"
-          ? '<span class="badge blue">Имя: общее</span>'
+          ? window.CctvI18n.t("<span class=\"badge blue\">Имя: общее</span>", "<span class=\"badge blue\">Name: shared</span>")
           : effRen === "personal"
-          ? '<span class="badge green">Имя: своё</span>'
+          ? window.CctvI18n.t("<span class=\"badge green\">Имя: своё</span>", "<span class=\"badge green\">Name: personal</span>")
           : "";
 
       const roleCell =
         u.role === "admin"
-          ? '<span class="badge blue">Админ</span>'
+          ? window.CctvI18n.t("<span class=\"badge blue\">Админ</span>", "<span class=\"badge blue\">Admin</span>")
           : roleObj
           ? `<span class="badge green">${esc(roleObj.name)}</span>`
-          : '<span class="badge gray">Индивидуальные</span>';
+          : window.CctvI18n.t("<span class=\"badge gray\">Индивидуальные</span>", "<span class=\"badge gray\">Individual</span>");
 
       const effTtl = u.role !== "admin" && roleObj ? roleObj.session_ttl_minutes : u.session_ttl_minutes;
       const ttlBadge = `<span class="badge gray">${formatTtlLabel(effTtl)}</span>`;
@@ -2830,24 +2831,24 @@
         <td><b>${esc(u.username)}</b></td>
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
-        <td>${u.is_active ? '<span class="badge green">Активен</span>' : '<span class="badge red">Отключён</span>'} ${hdBadge} ${archBadge} ${renBadge} ${ttlBadge}</td>
+        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
-          <button class="btn small btn-edit">Права / Изменить</button>
-          ${u.id !== state.user.id ? '<button class="btn small danger btn-del">Удалить</button>' : ""}
+          <button class="btn small btn-edit">${window.CctvI18n.t("Права / Изменить", "Permissions / Edit")}</button>
+          ${u.id !== state.user.id ? window.CctvI18n.t("<button class=\"btn small danger btn-del\">Удалить</button>", "<button class=\"btn small danger btn-del\">Delete</button>") : ""}
         </td>
       `;
       tr.querySelector(".btn-edit").onclick = () => openUserModal(u);
       const delBtn = tr.querySelector(".btn-del");
       if (delBtn) {
         delBtn.onclick = async () => {
-          if (!confirm(`Удалить пользователя «${u.username}»?`)) return;
+          if (!confirm(`${window.CctvI18n.t("Удалить пользователя «", "Delete user “")}${u.username}»?`)) return;
           try {
             await api(`/api/admin/users/${u.id}`, { method: "DELETE" });
-            showToast("Пользователь удалён");
+            showToast(window.CctvI18n.t("Пользователь удалён", "User deleted"));
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       }
@@ -2867,11 +2868,11 @@
       `
         <div class="role-pick-card ${!hasCustomRole ? "selected" : ""}" data-role-id="">
           <div class="role-pick-card-top">
-            <span class="role-pick-name">Индивидуальные права</span>
+            <span class="role-pick-name">${window.CctvI18n.t("Индивидуальные права", "Individual permissions")}</span>
             <span class="role-pick-check">&#10003;</span>
           </div>
-          <div class="role-pick-desc">Настроить каждую камеру, HD и архив вручную</div>
-          <div class="role-pick-pills"><span class="badge gray">Свой набор</span></div>
+          <div class="role-pick-desc">${window.CctvI18n.t("Настроить каждую камеру, HD и архив вручную", "Set camera-by-camera, HD and archive permissions manually")}</div>
+          <div class="role-pick-pills"><span class="badge gray">${window.CctvI18n.t("Свой набор", "Custom")}</span></div>
         </div>
       `,
       ...state.adminRoles.map((r) => {
@@ -2885,9 +2886,9 @@
             </div>
             ${r.description ? `<div class="role-pick-desc">${esc(r.description)}</div>` : ""}
             <div class="role-pick-pills">
-              <span class="badge blue">${r.camera_ids.length} кам.</span>
+              <span class="badge blue">${r.camera_ids.length} ${window.CctvI18n.t("кам.", "cameras")}</span>
               <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD" : "SD"}</span>
-              ${r.allow_archive ? `<span class="badge cyan">Архив${aCnt ? ` (${aCnt})` : ""}${r.allow_archive_download ? " + MP4" : ""}</span>` : `<span class="badge gray">Без архива</span>`}
+              ${r.allow_archive ? `<span class="badge cyan">${window.CctvI18n.t("Архив", "Archive")}${aCnt ? ` (${aCnt})` : ""}${r.allow_archive_download ? " + MP4" : ""}</span>` : `<span class="badge gray">${window.CctvI18n.t("Без архива", "No archive")}</span>`}
             </div>
           </div>
         `;
@@ -2897,41 +2898,41 @@
     const curOv = u && u.archive_override !== null && u.archive_override !== undefined ? String(u.archive_override) : "role";
 
     openModal(
-      u ? `Пользователь: ${u.username}` : "Новый пользователь",
+      u ? `${window.CctvI18n.t("Пользователь:", "User:")} ${u.username}` : window.CctvI18n.t("Новый пользователь", "New user"),
       `
       <form id="user-form">
         <div class="form-row">
-          <label>Логин
+          <label>${window.CctvI18n.t("Логин", "Username")}
             <input type="text" name="username" value="${esc(u ? u.username : "")}" ${u ? "disabled" : "required"} minlength="2" />
           </label>
-          <label>Тип доступа
+          <label>${window.CctvI18n.t("Тип доступа", "Access type")}
             <select name="role" id="user-role-sel">
-              <option value="user" ${!u || u.role === "user" ? "selected" : ""}>Пользователь</option>
-              <option value="admin" ${u && u.role === "admin" ? "selected" : ""}>Администратор (полный доступ)</option>
+              <option value="user" ${!u || u.role === "user" ? "selected" : ""}>${window.CctvI18n.t("Пользователь", "User")}</option>
+              <option value="admin" ${u && u.role === "admin" ? "selected" : ""}>${window.CctvI18n.t("Администратор (полный доступ)", "Administrator (full access)")}</option>
             </select>
           </label>
         </div>
         <div class="form-row">
-          <label>Имя
-            <input type="text" name="first_name" value="${esc(u ? u.first_name || "" : "")}" placeholder="Иван" />
+          <label>${window.CctvI18n.t("Имя", "First name")}
+            <input type="text" name="first_name" value="${esc(u ? u.first_name || "" : "")}${window.CctvI18n.t("\" placeholder=\"Иван\" /", "\" placeholder=\"John\" /")}>
           </label>
-          <label>Фамилия
-            <input type="text" name="last_name" value="${esc(u ? u.last_name || "" : "")}" placeholder="Иванов" />
+          <label>${window.CctvI18n.t("Фамилия", "Last name")}
+            <input type="text" name="last_name" value="${esc(u ? u.last_name || "" : "")}${window.CctvI18n.t("\" placeholder=\"Иванов\" /", "\" placeholder=\"Smith\" /")}>
           </label>
         </div>
         <div class="form-row">
-          <label>${u ? "Новый пароль (пусто — не менять)" : "Пароль (мин. 4 символа)"}
+          <label>${u ? window.CctvI18n.t("Новый пароль (пусто — не менять)", "New password (leave blank to keep current)") : window.CctvI18n.t("Пароль (мин. 4 символа)", "Password (at least 4 characters)")}
             <input type="password" name="password" ${u ? "" : "required"} minlength="4" autocomplete="new-password" />
           </label>
-          <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">Время сессии
+          <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">${window.CctvI18n.t("Время сессии", "Session duration")}
             <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
           </label>
         </div>
 
         <label class="perm-switch-card" style="margin-bottom:10px">
           <span class="perm-switch-info">
-            <span class="perm-switch-title">Учётная запись активна</span>
-            <span class="perm-switch-sub">Выключите, чтобы временно заблокировать вход</span>
+            <span class="perm-switch-title">${window.CctvI18n.t("Учётная запись активна", "Account is active")}</span>
+            <span class="perm-switch-sub">${window.CctvI18n.t("Выключите, чтобы временно заблокировать вход", "Turn off to temporarily block sign-in")}</span>
           </span>
           <span class="ui-switch">
             <input type="checkbox" name="is_active" ${!u || u.is_active ? "checked" : ""} />
@@ -2940,41 +2941,41 @@
         </label>
 
         <div id="user-perms-section" class="${u && u.role === "admin" ? "hidden" : ""}">
-          <div class="rbac-section-title">Группа доступа (Роль)</div>
+          <div class="rbac-section-title">${window.CctvI18n.t("Группа доступа (Роль)", "Access group (role)")}</div>
           <input type="hidden" name="custom_role_id" id="user-custom-role-val" value="${esc(selectedRoleId)}" />
           <div class="role-picker-grid" id="user-role-picker">${roleCardsHtml}</div>
 
           <!-- Archive override when a Role is picked -->
           <div id="user-role-arch-override" class="${hasCustomRole ? "" : "hidden"}">
-            <div class="rbac-section-title">Доступ к архиву (для этого пользователя)</div>
+            <div class="rbac-section-title">${window.CctvI18n.t("Доступ к архиву (для этого пользователя)", "Archive access (for this user)")}</div>
             <div class="seg-pills" id="user-arch-ov-pills">
               <label class="seg-pill ${curOv === "role" ? "active" : ""}">
                 <input type="radio" name="arch_ov" value="role" ${curOv === "role" ? "checked" : ""} />
-                <span>Как в роли</span>
+                <span>${window.CctvI18n.t("Как в роли", "Inherit from role")}</span>
               </label>
               <label class="seg-pill ${curOv === "0" ? "active" : ""}">
                 <input type="radio" name="arch_ov" value="0" ${curOv === "0" ? "checked" : ""} />
-                <span>Запретить</span>
+                <span>${window.CctvI18n.t("Запретить", "Deny")}</span>
               </label>
               <label class="seg-pill ${curOv === "1" ? "active" : ""}">
                 <input type="radio" name="arch_ov" value="1" ${curOv === "1" ? "checked" : ""} />
-                <span>Только просмотр</span>
+                <span>${window.CctvI18n.t("Только просмотр", "View only")}</span>
               </label>
               <label class="seg-pill ${curOv === "2" ? "active" : ""}">
                 <input type="radio" name="arch_ov" value="2" ${curOv === "2" ? "checked" : ""} />
-                <span>Просмотр + MP4</span>
+                <span>${window.CctvI18n.t("Просмотр + MP4", "View + MP4")}</span>
               </label>
             </div>
           </div>
 
           <!-- Individual switches when no Role is picked -->
           <div id="user-individual-flags" class="${hasCustomRole ? "hidden" : ""}">
-            <div class="rbac-section-title">Индивидуальные права</div>
+            <div class="rbac-section-title">${window.CctvI18n.t("Индивидуальные права", "Individual permissions")}</div>
             <div class="perm-switch-grid">
               <label class="perm-switch-card">
                 <span class="perm-switch-info">
-                  <span class="perm-switch-title">HD-поток (SD ↔ HD)</span>
-                  <span class="perm-switch-sub">Переключение качества видео</span>
+                  <span class="perm-switch-title">${window.CctvI18n.t("HD-поток (SD ↔ HD)", "HD stream (SD ↔ HD)")}</span>
+                  <span class="perm-switch-sub">${window.CctvI18n.t("Переключение качества видео", "Change video quality")}</span>
                 </span>
                 <span class="ui-switch">
                   <input type="checkbox" name="allow_hd" ${!u || u.allow_hd ? "checked" : ""} />
@@ -2984,8 +2985,8 @@
 
               <label class="perm-switch-card accent-archive">
                 <span class="perm-switch-info">
-                  <span class="perm-switch-title">&#128339; Доступ к архиву (общий)</span>
-                  <span class="perm-switch-sub">Открывает раздел «Архив» и таймлайн</span>
+                  <span class="perm-switch-title">${window.CctvI18n.t("&#128339; Доступ к архиву (общий)", "&#128339; Archive access (global)")}</span>
+                  <span class="perm-switch-sub">${window.CctvI18n.t("Открывает раздел «Архив» и таймлайн", "Enables the Archive tab and timeline")}</span>
                 </span>
                 <span class="ui-switch cyan">
                   <input type="checkbox" name="allow_archive" id="user-allow-arch" ${u && u.allow_archive ? "checked" : ""} />
@@ -2995,8 +2996,8 @@
 
               <label class="perm-switch-card accent-archive" id="user-dl-card">
                 <span class="perm-switch-info">
-                  <span class="perm-switch-title">&#11015; Скачивание записей (MP4)</span>
-                  <span class="perm-switch-sub">Без права удаления записей</span>
+                  <span class="perm-switch-title">${window.CctvI18n.t("&#11015; Скачивание записей (MP4)", "&#11015; Download recordings (MP4)")}</span>
+                  <span class="perm-switch-sub">${window.CctvI18n.t("Без права удаления записей", "Cannot delete recordings")}</span>
                 </span>
                 <span class="ui-switch cyan">
                   <input type="checkbox" name="allow_archive_download" id="user-allow-arch-dl" ${u && u.allow_archive_download ? "checked" : ""} />
@@ -3005,24 +3006,24 @@
               </label>
             </div>
 
-            <label style="margin-bottom:10px">Переименование камер
+            <label style="margin-bottom:10px">${window.CctvI18n.t("Переименование камер", "Rename cameras")}
               <select name="rename_mode">
-                <option value="none" ${!u || u.rename_mode === "none" ? "selected" : ""}>Запрещено</option>
-                <option value="personal" ${u && u.rename_mode === "personal" ? "selected" : ""}>Только для себя (личное имя)</option>
-                <option value="global" ${u && u.rename_mode === "global" ? "selected" : ""}>Общее название (для всех)</option>
+                <option value="none" ${!u || u.rename_mode === "none" ? "selected" : ""}>${window.CctvI18n.t("Запрещено", "Not allowed")}</option>
+                <option value="personal" ${u && u.rename_mode === "personal" ? "selected" : ""}>${window.CctvI18n.t("Только для себя (личное имя)", "Only for me (personal name)")}</option>
+                <option value="global" ${u && u.rename_mode === "global" ? "selected" : ""}>${window.CctvI18n.t("Общее название (для всех)", "Shared name (for everyone)")}</option>
               </select>
             </label>
           </div>
 
           <div class="rbac-section-title" id="user-cams-label">
-            ${hasCustomRole ? "Дополнительные камеры (сверх выбранной роли)" : "Камеры: Просмотр и Архив"}
+            ${hasCustomRole ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)") : window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive")}
           </div>
           ${permsHtml}
         </div>
 
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">Сохранить</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
         </div>
       </form>
       `,
@@ -3056,8 +3057,8 @@
           roleArchOv.classList.toggle("hidden", !picked);
           ttlWrap.classList.toggle("hidden", !isAdminRole && picked);
           camsLabel.textContent = picked
-            ? "Дополнительные камеры (сверх выбранной роли)"
-            : "Камеры: Просмотр и Архив";
+            ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)")
+            : window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive");
         };
 
         body.querySelectorAll("#user-role-picker .role-pick-card").forEach((card) => {
@@ -3117,7 +3118,7 @@
               };
               if (pass) payload.password = pass;
               await api(`/api/admin/users/${u.id}`, { method: "PUT", body: JSON.stringify(payload) });
-              showToast("Пользователь обновлён");
+              showToast(window.CctvI18n.t("Пользователь обновлён", "User updated"));
             } else {
               await api("/api/admin/users", {
                 method: "POST",
@@ -3139,12 +3140,12 @@
                   archive_camera_ids: archIds,
                 }),
               });
-              showToast("Пользователь создан");
+              showToast(window.CctvI18n.t("Пользователь создан", "User created"));
             }
             closeModal();
             loadAdminData();
           } catch (err) {
-            alert(err.message);
+            alert(window.CctvI18n.error(err.message));
           }
         };
       },

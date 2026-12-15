@@ -1,7 +1,7 @@
 (() => {
   const MONTH_NAMES = [
-    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
-    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+    window.CctvI18n.t("Январь", "January"), window.CctvI18n.t("Февраль", "February"), window.CctvI18n.t("Март", "March"), window.CctvI18n.t("Апрель", "April"), window.CctvI18n.t("Май", "May"), window.CctvI18n.t("Июнь", "June"),
+    window.CctvI18n.t("Июль", "July"), window.CctvI18n.t("Август", "August"), window.CctvI18n.t("Сентябрь", "September"), window.CctvI18n.t("Октябрь", "October"), window.CctvI18n.t("Ноябрь", "November"), window.CctvI18n.t("Декабрь", "December"),
   ];
 
   const pad = (n) => String(Math.floor(n)).padStart(2, "0");
@@ -10,9 +10,10 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
-  function fmtDateRu(dateStr) {
+  function fmtDisplayDate(dateStr) {
     const [y, m, d] = String(dateStr || "").split("-");
-    return y && m && d ? `${d}.${m}.${y}` : "--.--.----";
+    if (!y || !m || !d) return window.CctvI18n.t("--.--.----", "--/--/----");
+    return window.CctvI18n.t(`${d}.${m}.${y}`, `${d}/${m}/${y}`);
   }
 
   function secToHMS(sec) {
@@ -141,11 +142,11 @@
     const el = $("#archive-current-ts");
     const jump = $("#arch-jump-time");
     if (sec === null || sec === undefined) {
-      if (el) el.textContent = `${fmtDateRu(arch.selectedDate)} --:--:--`;
+      if (el) el.textContent = `${fmtDisplayDate(arch.selectedDate)} --:--:--`;
       return;
     }
     const hms = secToHMS(sec);
-    if (el) el.textContent = `${fmtDateRu(arch.selectedDate)} ${hms}`;
+    if (el) el.textContent = `${fmtDisplayDate(arch.selectedDate)} ${hms}`;
     if (jump && document.activeElement !== jump) {
       jump.value = hms;
     }
@@ -161,13 +162,13 @@
     // Show cameras user has archive permission for
     const permitted = arch.cameras.filter((c) => arch.user && (arch.user.role === "admin" || c.can_archive));
     if (permitted.length === 0) {
-      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">Нет камер с правом просмотра архива.</div>`;
+      listEl.innerHTML = `<div class="muted small-text" style="padding:12px">${window.CctvI18n.t("Нет камер с правом просмотра архива.", "No cameras with permission to view archives.")}</div>`;
       return;
     }
 
     const groups = new Map();
     for (const cam of permitted) {
-      const key = cam.recorder_name || "Отдельные камеры";
+      const key = cam.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
       if (!groups.has(key)) {
         groups.set(key, {
           name: key,
@@ -185,10 +186,10 @@
 
       const badgeHtml =
         grp.support === "full"
-          ? `<span class="badge green" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">Архив</span>`
+          ? `<span class="badge green" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">${window.CctvI18n.t("Архив", "Archive")}</span>`
           : grp.support === "partial"
-          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">Частично</span>`
-          : `<span class="badge gray" style="font-size:10px;padding:1px 6px" title="${esc(grp.note || "Не поддерживается")}">Нет</span>`;
+          ? `<span class="badge amber" style="font-size:10px;padding:1px 6px" title="${esc(grp.note)}">${window.CctvI18n.t("Частично", "Partial")}</span>`
+          : `<span class="badge gray" style="font-size:10px;padding:1px 6px" title="${esc(grp.note || window.CctvI18n.t("Не поддерживается", "Not supported"))}">${window.CctvI18n.t("Нет", "No")}</span>`;
 
       const hdr = document.createElement("div");
       hdr.className = "sidebar-tree-header";
@@ -206,7 +207,7 @@
         const supported = cam.archive_support === "full" || cam.archive_support === "partial";
         const item = document.createElement("div");
         item.className = `arch-cam-item ${cam.id === arch.selectedCamId ? "active" : ""} ${!supported ? "unsupported" : ""}`;
-        item.title = supported ? `${cam.recorder_name} — ${cam.name}` : cam.archive_note || "Регистратор не поддерживает архив";
+        item.title = supported ? `${cam.recorder_name} — ${cam.name}` : cam.archive_note || window.CctvI18n.t("Регистратор не поддерживает архив", "Recorder does not support archives");
         item.innerHTML = `
           <span class="status-dot ${supported ? (cam.id === arch.selectedCamId ? "online" : "") : ""}"></span>
           <span class="cam-item-name">${esc(cam.name)}</span>
@@ -214,7 +215,7 @@
         if (supported) {
           item.addEventListener("click", () => selectCamera(cam.id));
         } else {
-          item.addEventListener("click", () => toast(cam.archive_note || "Этот регистратор не поддерживает просмотр архива"));
+          item.addEventListener("click", () => toast(cam.archive_note || window.CctvI18n.t("Этот регистратор не поддерживает просмотр архива", "This recorder does not support archive playback")));
         }
         children.appendChild(item);
       }
@@ -238,7 +239,7 @@
       renderCalendar();
       return set;
     } catch (err) {
-      toast(err.message);
+      toast(window.CctvI18n.error(err.message));
       renderCalendar();
       return new Set();
     }
@@ -342,10 +343,10 @@
 
     if (summary) {
       if (arch.segments.length === 0) {
-        summary.textContent = "Нет записей";
+        summary.textContent = window.CctvI18n.t("Нет записей", "No recordings");
       } else {
         const hrs = (totalRecSec / 3600).toFixed(1);
-        summary.textContent = `${arch.segments.length} фрагм.${totalRecSec > 0 ? ` · ~${hrs}ч` : ""}`;
+        summary.textContent = `${arch.segments.length} ${window.CctvI18n.t("фрагм.", "clips")}${totalRecSec > 0 ? ` · ~${hrs}${window.CctvI18n.t("ч", "h")}` : ""}`;
       }
     }
 
@@ -394,7 +395,7 @@
       badge.classList.add("green");
       badge.textContent =
         cam.archive_driver === "devline"
-          ? "Линия MP4"
+          ? window.CctvI18n.t("Линия MP4", "DevLine MP4")
           : cam.archive_driver === "altcam_longse"
           ? "AltCam H.264"
           : cam.archive_driver === "tantos_qv"
@@ -402,7 +403,7 @@
           : cam.archive_driver.toUpperCase();
     } else {
       badge.classList.add("amber");
-      badge.textContent = "Частично";
+      badge.textContent = window.CctvI18n.t("Частично", "Partial");
     }
 
     // Quality selector (SD / HD) only when recorder supports both archive streams and user has HD permission
@@ -422,7 +423,7 @@
     // Download button strictly gated by allow_archive_download
     $("#arch-btn-download").classList.toggle("hidden", !canDownload());
 
-    setOverlay("Загрузка архива...");
+    setOverlay(window.CctvI18n.t("Загрузка архива...", "Loading archive..."));
     const initDate = arch.selectedDate;
     // Fetch calendar days and today's timeline IN PARALLEL so playback starts immediately
     const [days, initTl] = await Promise.all([
@@ -457,7 +458,7 @@
       arch.currentSec = null;
       renderTimeline();
       updateClockDisplay(null);
-      setOverlay(`Записей за ${fmtDateRu(initDate)} нет`);
+      setOverlay(window.CctvI18n.t(`Записей за ${fmtDisplayDate(initDate)} нет`, `No recordings for ${fmtDisplayDate(initDate)}`));
     }
   }
 
@@ -476,7 +477,7 @@
     stopVideo();
     arch.segments = [];
     renderTimeline();
-    setOverlay("Загрузка таймлайна...");
+    setOverlay(window.CctvI18n.t("Загрузка таймлайна...", "Loading timeline..."));
 
     try {
       const res = await api(`/api/archive/${arch.selectedCamId}/timeline?date=${isoDate}`);
@@ -486,7 +487,7 @@
       if (arch.segments.length === 0) {
         arch.currentSec = null;
         updateClockDisplay(null);
-        setOverlay(`Записей за ${fmtDateRu(isoDate)} нет`);
+        setOverlay(window.CctvI18n.t(`Записей за ${fmtDisplayDate(isoDate)} нет`, `No recordings for ${fmtDisplayDate(isoDate)}`));
         return;
       }
 
@@ -496,7 +497,7 @@
       scrollTimelineToSec(startSec);
       playFromSecond(startSec);
     } catch (err) {
-      setOverlay("Ошибка загрузки таймлайна: " + err.message);
+      setOverlay(window.CctvI18n.t("Ошибка загрузки таймлайна: ", "Could not load timeline: ") + window.CctvI18n.error(err.message));
     }
   }
 
@@ -575,7 +576,7 @@
     const q = canHd() ? arch.quality : "sub";
     const url = `/api/archive/${cam.id}/stream?start=${encodeURIComponent(startParam)}&duration=${arch.segmentDuration}&quality=${q}&_=${Date.now()}`;
 
-    setOverlay(`Загрузка записи с ${secToHMS(targetSec)}...`);
+    setOverlay(`${window.CctvI18n.t("Загрузка записи с", "Loading recording from")} ${secToHMS(targetSec)}...`);
 
     // Fallback to direct <video src> only if MediaSource is unavailable
     if (!window.MediaSource) {
@@ -590,7 +591,7 @@
       const resp = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
       if (sessionId !== arch.playSessionId) return;
       if (!resp.ok || !resp.body) {
-        setOverlay(`Ошибка загрузки записи (HTTP ${resp.status})`);
+        setOverlay(`${window.CctvI18n.t("Ошибка загрузки записи (HTTP", "Could not load recording (HTTP")} ${resp.status})`);
         return;
       }
 
@@ -613,7 +614,7 @@
       }
 
       if (initBuf.length === 0) {
-        setOverlay(`На ${secToHMS(targetSec)} записи нет — выберите синий участок на шкале`);
+        setOverlay(`${window.CctvI18n.t("На", "At")} ${secToHMS(targetSec)} ${window.CctvI18n.t("записи нет — выберите синий участок на шкале", "there is no recording. Select a blue area on the timeline.")}`);
         return;
       }
 
@@ -632,7 +633,7 @@
       const sb = ms.addSourceBuffer(mime);
       sb.addEventListener("error", () => {
         if (sessionId === arch.playSessionId) {
-          setOverlay("Ошибка декодирования видеопотока в браузере");
+          setOverlay(window.CctvI18n.t("Ошибка декодирования видеопотока в браузере", "Could not decode the video stream in this browser"));
         }
       });
       const queue = [initBuf];
@@ -769,7 +770,7 @@
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (sessionId === arch.playSessionId) {
-        setOverlay("Ошибка воспроизведения архива: " + (err ? err.message : ""));
+        setOverlay(window.CctvI18n.t("Ошибка воспроизведения архива: ", "Archive playback failed: ") + (err ? window.CctvI18n.error(err.message) : ""));
       }
     }
   }
@@ -810,48 +811,48 @@
     if (!openModal) return;
 
     openModal(
-      `Скачать фрагмент архива — ${cam.name}`,
+      `${window.CctvI18n.t("Скачать фрагмент архива —", "Download archive clip —")} ${cam.name}`,
       `
       <form id="arch-dl-form">
         <div class="form-row">
-          <label>Дата
+          <label>${window.CctvI18n.t("Дата", "Date")}
             <input type="date" name="date" value="${esc(arch.selectedDate)}" required />
           </label>
-          <label>Время начала
+          <label>${window.CctvI18n.t("Время начала", "Start time")}
             <input type="time" name="time" step="1" value="${esc(startHms)}" required />
           </label>
         </div>
         <div class="form-row">
-          <label>Длительность фрагмента
+          <label>${window.CctvI18n.t("Длительность фрагмента", "Clip duration")}
             <select name="duration">
-              <option value="30">30 секунд</option>
-              <option value="60" selected>1 минута</option>
-              <option value="180">3 минуты</option>
-              <option value="300">5 минут</option>
-              <option value="600">10 минут</option>
-              <option value="900">15 минут</option>
-              <option value="1800">30 минут</option>
+              <option value="30">${window.CctvI18n.t("30 секунд", "30 seconds")}</option>
+              <option value="60" selected>${window.CctvI18n.t("1 минута", "1 minute")}</option>
+              <option value="180">${window.CctvI18n.t("3 минуты", "3 minutes")}</option>
+              <option value="300">${window.CctvI18n.t("5 минут", "5 minutes")}</option>
+              <option value="600">${window.CctvI18n.t("10 минут", "10 minutes")}</option>
+              <option value="900">${window.CctvI18n.t("15 минут", "15 minutes")}</option>
+              <option value="1800">${window.CctvI18n.t("30 минут", "30 minutes")}</option>
             </select>
           </label>
           ${
             cam.archive_driver === "devline" && canHd()
-              ? `<label>Качество
+              ? `<label>${window.CctvI18n.t("Качество", "Quality")}
                    <select name="quality">
-                     <option value="main" selected>HD (основной)</option>
-                     <option value="sub">SD (субпоток)</option>
+                     <option value="main" selected>${window.CctvI18n.t("HD (основной)", "HD (main)")}</option>
+                     <option value="sub">${window.CctvI18n.t("SD (субпоток)", "SD (substream)")}</option>
                    </select>
                  </label>`
-              : `<label>Формат
+              : `<label>${window.CctvI18n.t("Формат", "Format")}
                    <input type="text" value="MP4 (без перекодирования)" disabled />
                  </label>`
           }
         </div>
         <p class="muted small-text" style="margin-top:4px">
-          Видео скачивается напрямую с регистратора на ваш компьютер. Записи на регистраторе не изменяются и не удаляются.
+          ${window.CctvI18n.t("Видео скачивается напрямую с регистратора на ваш компьютер. Записи на регистраторе не изменяются и не удаляются.", "Video downloads directly from the recorder to your computer. Recordings on the recorder are not changed or deleted.")}
         </p>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">Отмена</button>
-          <button type="submit" class="btn primary">⬇ Скачать MP4</button>
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("⬇ Скачать MP4", "⬇ Download MP4")}</button>
         </div>
       </form>
       `,
@@ -874,7 +875,7 @@
           a.click();
           a.remove();
           closeModal();
-          toast("Скачивание фрагмента MP4 началось...");
+          toast(window.CctvI18n.t("Скачивание фрагмента MP4 началось...", "MP4 clip download started..."));
         };
       }
     );
@@ -908,7 +909,7 @@
       if (arch.playStartSec !== null && video.readyState < 3) {
         waitTimer = setTimeout(() => {
           if (arch.playStartSec !== null && video.readyState < 3) {
-            setOverlay("Буферизация...");
+            setOverlay(window.CctvI18n.t("Буферизация...", "Buffering..."));
           }
         }, 450);
       }
@@ -920,7 +921,7 @@
     video.addEventListener("error", () => {
       clearWaitTimer();
       if (arch.playStartSec !== null) {
-        setOverlay("Не удалось загрузить видео на выбранное время — попробуйте другой участок таймлайна");
+        setOverlay(window.CctvI18n.t("Не удалось загрузить видео на выбранное время — попробуйте другой участок таймлайна", "Could not load video at the selected time. Try a different section of the timeline."));
       }
     });
     video.addEventListener("timeupdate", () => {
@@ -993,7 +994,7 @@
     $("#arch-btn-snap").onclick = () => {
       const cam = getSelectedCam();
       if (!cam || !video.videoWidth) {
-        toast("Нет активного кадра для снимка");
+        toast(window.CctvI18n.t("Нет активного кадра для снимка", "No active frame to capture"));
         return;
       }
       const canvas = document.createElement("canvas");
@@ -1011,7 +1012,7 @@
           a.download = `${safe}_archive_${ts}.jpg`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 2000);
-          toast(`Снимок архива сохранён (${secToHMS(arch.currentSec || 0)})`);
+          toast(`${window.CctvI18n.t("Снимок архива сохранён (", "Archive snapshot saved (")}${secToHMS(arch.currentSec || 0)})`);
         },
         "image/jpeg",
         0.92
@@ -1206,7 +1207,7 @@
         await selectCamera(targetId);
       } else {
         stopVideo();
-        setOverlay("Нет доступных камер с поддержкой архива");
+        setOverlay(window.CctvI18n.t("Нет доступных камер с поддержкой архива", "No accessible archive-capable cameras"));
       }
     },
     stop() {
