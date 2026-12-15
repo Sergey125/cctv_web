@@ -936,31 +936,30 @@ async def _stream_altcam_mp4(
             yield chunk
 
     finally:
-        if feeder_task and not feeder_task.done():
-            feeder_task.cancel()
-            try:
-                await feeder_task
-            except Exception:
-                pass
-        if ws_conn is not None:
-            try:
-                await asyncio.wait_for(
-                    ws_conn.send(json.dumps({"action": "stop", "data": {"sessionID": sid}})),
-                    timeout=1.0,
-                )
-            except Exception:
-                pass
-            try:
-                await asyncio.wait_for(ws_conn.close(), timeout=1.0)
-            except Exception:
-                pass
+        # Kill ffmpeg and cancel feeder synchronously FIRST so GeneratorExit/CancelledError
+        # can never skip process cleanup!
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
             except Exception:
                 pass
+        if feeder_task and not feeder_task.done():
+            feeder_task.cancel()
+        if ws_conn is not None:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await asyncio.wait_for(
+                    ws_conn.send(json.dumps({"action": "stop", "data": {"sessionID": sid}})),
+                    timeout=0.5,
+                )
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(ws_conn.close(), timeout=0.5)
+            except Exception:
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
             except Exception:
                 pass
 
