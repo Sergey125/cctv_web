@@ -66,7 +66,7 @@ jobs:
             "${compose[@]}" pull go2rtc
             "${compose[@]}" up -d --pull never
             base="http://127.0.0.1:8080"
-            curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 "$base/" -o /dev/null
+            curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 "$base/" -o /dev/null
             curl -fsS "$base/api/version" | python3 -c 'import json, os, sys; assert json.load(sys.stdin)["version"] == os.environ["EXPECTED_VERSION"]'
             curl -fsS "$base/api/auth/setup-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["needs_setup"] is True'
             "${compose[@]}" exec -T web ffmpeg -version
