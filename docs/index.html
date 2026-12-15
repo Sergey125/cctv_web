@@ -58,6 +58,7 @@
         <a class="btn primary" href="https://github.com/Sergey125/cctv_web">Открыть на GitHub</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web#способы-развёртывания">Быстрый старт (Docker)</a>
+        <a class="btn" href="#english-quick-start" lang="en">English instructions</a>
       </div>
     </header>
 
@@ -143,6 +144,16 @@
 
 volumes:
   cctv_data:</pre>
+
+    <section id="english-quick-start" lang="en" aria-labelledby="english-start-heading">
+      <h2 id="english-start-heading">English Quick Start</h2>
+      <p>Install Docker and Docker Compose v2. The image supports <code>linux/amd64</code> (x86-64) and <code>linux/arm64</code>. Use a 64-bit OS on Raspberry Pi 4 or 5; no 32-bit image is published. Docker selects the right image automatically.</p>
+      <pre><code>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
+docker compose up -d</code></pre>
+      <p>Open <code>http://&lt;server-ip&gt;:8080</code> and create an administrator account or restore an existing JSON backup.</p>
+      <p>Using Dockge or Portainer? Paste the project's <a href="https://github.com/Sergey125/cctv_web/blob/main/compose.yaml">compose.yaml</a> into a new stack and deploy. See the <a href="https://github.com/Sergey125/cctv_web#quick-start-docker-compose">English README instructions</a> for updates and other deployment options.</p>
+    </section>
 
     <footer>
       <a href="https://github.com/Sergey125/cctv_web">GitHub: Sergey125/cctv_web</a> • MIT License • <a href="sitemap.xml">sitemap.xml</a>

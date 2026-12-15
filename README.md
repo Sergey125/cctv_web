@@ -26,7 +26,7 @@
 * [Основные возможности](#основные-возможности) — Live, Архив в стиле Frigate, Автопоиск, RBAC, Безопасность
 * [Системные требования](#системные-требования) — CPU, RAM, диск, сеть и браузеры
 * [Способы развёртывания](#способы-развёртывания) — Dockge, Portainer, Docker Compose, Nginx HTTPS
-* [Обновление (вручную)](#обновление-вручную) • [English Overview](#english-overview) • [Веб-страница и `sitemap.xml`](https://sergey125.github.io/cctv_web/)
+* [Обновление (вручную)](#обновление-вручную) • [English Overview](#english-overview) • [English Quick Start](#quick-start-docker-compose) • [Веб-страница и `sitemap.xml`](https://sergey125.github.io/cctv_web/)
 
 ### Скриншоты интерфейса
 
@@ -177,8 +177,8 @@ networks:
 
 ### Способ 3. Linux через терминал (Docker Compose, без `git clone`)
 ```bash
-mkdir -p /opt/cctv-web && cd /opt/cctv-web
-curl -fsSLO https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
+mkdir -p "$HOME/cctv-web" && cd "$HOME/cctv-web"
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
 docker compose up -d
 ```
 *(Если нужно запустить на другом порту, например `8085`: `APP_PORT=8085 docker compose up -d`.)*
@@ -252,6 +252,24 @@ server {
 * **Network Auto-Discovery & 19 RTSP Presets:** Tantos, AltCam, DevLine, Hikvision, HiWatch, Ezviz, Dahua, RVi, IMOU, Uniview, XM/XMEye, TVT, TRASSIR, Reolink, TP-Link Tapo/VIGI, Axis, Wisenet, Tiandy, Novicam.
 * **Role-Based Access Control (RBAC):** per-camera View & Archive permissions, HD/SD restrictions, MP4 export gating, configurable session TTL, and encrypted portable backups.
 * **1-Minute Deploy:** ready-to-run Docker image for `linux/amd64` and `linux/arm64` (`ghcr.io/sergey125/cctv_web:latest`) for **Dockge**, **Portainer**, and **Docker Compose**.
+
+### Quick start (Docker Compose)
+
+Install Docker and Docker Compose v2 first. Published images support `linux/amd64` (x86-64) and `linux/arm64`. On a Raspberry Pi 4 or 5, use a 64-bit OS; no 32-bit image is published. Docker selects the correct image automatically.
+
+```bash
+mkdir -p "$HOME/cctv-web" && cd "$HOME/cctv-web"
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
+docker compose up -d
+```
+
+Open `http://<server-ip>:8080` and create an administrator account, or restore a `.json` backup on the first-run screen. To use another port, set `APP_PORT` (for example, `APP_PORT=8085 docker compose up -d`).
+
+**Dockge or Portainer:** create a stack named `cctv-web`, paste the contents of [compose.yaml](compose.yaml), then deploy. In Portainer you can also use **Repository** with `https://github.com/Sergey125/cctv_web`, reference `refs/heads/main`, and Compose path `compose.yaml`.
+
+**Update:** run `docker compose pull && docker compose up -d` in the same directory. Keep the `cctv_data` volume; it stores the database and settings. Export a backup from Settings before migrating to another host.
+
+**HTTPS:** see the [Nginx reverse-proxy example](#способ-5-доступ-по-https-через-nginx-reverse-proxy) for the required WebSocket headers.
 
 ---
 
