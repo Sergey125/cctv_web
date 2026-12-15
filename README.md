@@ -99,11 +99,11 @@
 
 ## Системные требования
 
-CCTV Web **не перекодирует видео** (H.264 идёт в режиме `-c:v copy` через `go2rtc` и `ffmpeg`) и **не записывает архив на диск сервера**, поэтому нагрузка на железо минимальна — сервер спокойно работает даже на старом мини-ПК, NAS или Raspberry Pi 4/5.
+CCTV Web **не перекодирует видео** (H.264 идёт в режиме `-c:v copy` через `go2rtc` и `ffmpeg`) и **не записывает архив на диск сервера**, поэтому нагрузка на железо минимальна — сервер спокойно работает даже на старом мини-ПК или NAS с процессором x86-64.
 
 | Параметр | Минимум (до 10 камер) | Рекомендуется (10–30 камер) | Крупный объект (30–64 камеры) |
 | :--- | :--- | :--- | :--- |
-| **Процессор (CPU)** | 1–2 ядра (x86_64 / ARM64) | 2–4 ядра | 4+ ядра |
+| **Процессор (CPU)** | 1–2 ядра (x86-64) | 2–4 ядра | 4+ ядра |
 | **Оперативная память (RAM)** | 512 МБ | 1–2 ГБ | 2–4 ГБ |
 | **Диск (HDD / SSD)** | ~1.5 ГБ (под Docker-образы + БД SQLite) | 3–5 ГБ | 5+ ГБ |
 | **Сеть** | 100 Мбит/с LAN | 1 Гбит/с LAN | 1 Гбит/с LAN |
@@ -115,6 +115,8 @@ CCTV Web **не перекодирует видео** (H.264 идёт в реж�
 ---
 
 ## Способы развёртывания
+
+> **Архитектура Docker-образа:** готовые образы `latest` и `1.2.2` доступны только для `linux/amd64` (x86-64). Для Raspberry Pi 4/5 с 64-битной ОС готовый образ `linux/arm64` пока не публикуется, поэтому приведённая ниже установка из готового образа на них не работает без эмуляции. Сборка из исходников на ARM64 не проверена.
 
 ### Способ 1. Dockge или Portainer (Web editor — за 1 минуту)
 Никаких локальных файлов и `git clone` не требуется — достаточно одного `compose.yaml`:
@@ -249,7 +251,7 @@ server {
 * **Live Multi-Camera Grid:** `1×1` to `6×6` layouts, drag-and-drop, saved view presets, tour/carousel mode, live browser recording (`.webm`), audio toggle, and fullscreen digital zoom.
 * **Network Auto-Discovery & 19 RTSP Presets:** Tantos, AltCam, DevLine, Hikvision, HiWatch, Ezviz, Dahua, RVi, IMOU, Uniview, XM/XMEye, TVT, TRASSIR, Reolink, TP-Link Tapo/VIGI, Axis, Wisenet, Tiandy, Novicam.
 * **Role-Based Access Control (RBAC):** per-camera View & Archive permissions, HD/SD restrictions, MP4 export gating, configurable session TTL, and encrypted portable backups.
-* **1-Minute Deploy:** ready-to-run Docker image (`ghcr.io/sergey125/cctv_web:latest`) for **Dockge**, **Portainer**, and **Docker Compose**.
+* **1-Minute Deploy:** ready-to-run Docker image for `linux/amd64` (`ghcr.io/sergey125/cctv_web:latest`) for **Dockge**, **Portainer**, and **Docker Compose**.
 
 ---
 

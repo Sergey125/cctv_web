@@ -105,7 +105,7 @@
     <div class="grid">
       <div class="card">
         <h3>Минимум (до 10 камер)</h3>
-        <p>1–2 ядра CPU (x86_64 / ARM64), 512 МБ RAM, ~1.5 ГБ на диске под Docker-образы, 100 Мбит/с LAN. Работает даже на мини-ПК и Raspberry Pi.</p>
+        <p>1–2 ядра CPU (x86-64), 512 МБ RAM, ~1.5 ГБ на диске под Docker-образы, 100 Мбит/с LAN. Подходит для мини-ПК с x86-64.</p>
       </div>
       <div class="card">
         <h3>Рекомендуется (10–30 камер)</h3>
@@ -118,6 +118,7 @@
     </div>
 
     <h2>Развёртывание за 1 минуту (Docker Compose / Dockge / Portainer)</h2>
+    <p><strong>Архитектура Docker-образа:</strong> готовые образы <code>latest</code> и <code>1.2.2</code> доступны только для <code>linux/amd64</code> (x86-64). Для Raspberry Pi 4/5 с 64-битной ОС готовый образ <code>linux/arm64</code> пока не публикуется. Сборка из исходников на ARM64 не проверена.</p>
 <pre>services:
   go2rtc:
     image: alexxit/go2rtc:latest
