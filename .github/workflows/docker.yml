@@ -32,6 +32,48 @@ jobs:
           VER=$(tr -d '[:space:]' < app/VERSION)
           echo "app_version=${VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke test Compose on amd64 and arm64
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          override="$RUNNER_TEMP/compose-smoke.yaml"
+          cat > "$override" <<'EOF'
+          services:
+            go2rtc:
+              platform: "${SMOKE_PLATFORM}"
+            web:
+              platform: "${SMOKE_PLATFORM}"
+              image: cctv-web-smoke:local
+              pull_policy: never
+          EOF
+          compose=(docker compose -f compose.yaml -f "$override")
+          cleanup() { "${compose[@]}" down -v || true; }
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then "${compose[@]}" logs --no-color || true; fi; cleanup' EXIT
+
+          for arch in amd64 arm64; do
+            export SMOKE_PLATFORM="linux/$arch"
+            docker buildx build --platform "$SMOKE_PLATFORM" --load -t cctv-web-smoke:local ./app
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' cctv-web-smoke:local)" = "$SMOKE_PLATFORM"
+            "${compose[@]}" pull go2rtc
+            "${compose[@]}" up -d --pull never
+            base="http://127.0.0.1:8080"
+            curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 "$base/" -o /dev/null
+            curl -fsS "$base/api/version" | python3 -c 'import json, os, sys; assert json.load(sys.stdin)["version"] == os.environ["EXPECTED_VERSION"]'
+            curl -fsS "$base/api/auth/setup-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["needs_setup"] is True'
+            "${compose[@]}" exec -T web ffmpeg -version
+            "${compose[@]}" exec -T web python -c 'import urllib.request; urllib.request.urlopen("http://go2rtc:1984/api/streams", timeout=10).read()'
+            cleanup
+          done
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -55,6 +97,7 @@ jobs:
         with:
           context: ./app
           file: ./app/Dockerfile
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
