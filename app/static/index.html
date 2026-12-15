@@ -258,7 +258,7 @@
       <div class="admin-tabs">
         <button class="tab-btn active" data-admin-tab="recorders">Регистраторы</button>
         <button class="tab-btn" data-admin-tab="cameras">Камеры</button>
-        <button class="tab-btn" data-admin-tab="roles">Роли (заготовки)</button>
+        <button class="tab-btn" data-admin-tab="roles">Роли</button>
         <button class="tab-btn" data-admin-tab="users">Пользователи и права</button>
         <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
           <button class="btn small" id="btn-export-settings" title="Скачать резервную копию всех настроек (JSON)">Выгрузить настройки</button>
@@ -310,11 +310,11 @@
       <!-- Roles Tab -->
       <section id="admin-tab-roles" class="admin-panel hidden">
         <div class="panel-header">
-          <h2>Роли (заготовки камер и прав)</h2>
+          <h2>Роли</h2>
           <button class="btn primary" id="btn-add-role">+ Создать роль</button>
         </div>
         <p class="muted small-text" style="margin-bottom:14px">
-          Создайте заготовку с нужными камерами и функциями, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.
+          Создайте роль с нужными камерами и правами, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.
         </p>
         <div id="roles-list" class="card-list"></div>
       </section>
@@ -360,6 +360,6 @@
 
   <script src="/static/player.js?v=26"></script>
   <script src="/static/archive.js?v=29"></script>
-  <script src="/static/app.js?v=28"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

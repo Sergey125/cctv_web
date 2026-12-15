@@ -381,6 +381,37 @@ def init_db():
         # Note: No default admin is auto-seeded anymore.
         # On a fresh database (0 users), the web UI opens the first-run setup wizard.
 
+        # Seed starter role templates if no roles exist yet
+        role_count = conn.execute("SELECT COUNT(*) FROM roles").fetchone()[0]
+        if role_count == 0:
+            starter_roles = [
+                (
+                    "Наблюдатель (SD)",
+                    "Только живой просмотр в SD, локальная сетка у себя, без архива",
+                    0, 0, 1, "none", 0, 0, 480,
+                ),
+                (
+                    "Охрана (HD + Архив)",
+                    "Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя",
+                    1, 0, 1, "none", 1, 0, 720,
+                ),
+                (
+                    "Руководитель (Полный + MP4)",
+                    "HD, просмотр и экспорт архива в MP4, общая сетка, личные названия камер",
+                    1, 1, 1, "personal", 1, 1, 0,
+                ),
+            ]
+            for (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, ttl) in starter_roles:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO roles
+                        (name, description, allow_hd, allow_reorder, allow_fullscreen,
+                         rename_mode, allow_archive, allow_archive_download, session_ttl_minutes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, ttl),
+                )
+
         # Encrypt any existing plaintext recorder passwords and camera RTSP URLs
         for r in conn.execute("SELECT id, password FROM recorders").fetchall():
             if r["password"] and not r["password"].startswith(ENC_PREFIX):

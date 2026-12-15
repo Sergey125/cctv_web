@@ -101,7 +101,7 @@
   }
 
   function pushLayoutToServerNow() {
-    if (!state.user) return;
+    if (!state.user || !canSaveSharedGrid()) return;
     const compact = state.slots.map((s) => (s ? { cameraId: s.cameraId, quality: s.quality } : null));
     fetch("/api/me/layout", {
       method: "PUT",
@@ -116,6 +116,7 @@
   }
 
   function scheduleServerLayoutSave() {
+    if (!canSaveSharedGrid()) return;
     clearTimeout(state.layoutSaveTimer);
     state.layoutSaveTimer = setTimeout(pushLayoutToServerNow, 300);
   }
@@ -133,7 +134,27 @@
     let saved = null;
     let shouldMigrateToServer = false;
 
-    if (serverLayout && serverLayout.exists) {
+    if (!canSaveSharedGrid()) {
+      // User can customize grid locally in their own browser without altering the shared server grid
+      try {
+        const localSaved = JSON.parse(localStorage.getItem(layoutStorageKey()) || "null");
+        const localSize = Number(localStorage.getItem("cctv_grid_size") || "0");
+        if (Array.isArray(localSaved) && localSaved.length > 0) {
+          saved = localSaved;
+          state.gridSize = localSize || (serverLayout && Number(serverLayout.grid_size)) || 2;
+        } else if (serverLayout && serverLayout.exists) {
+          state.gridSize = Number(serverLayout.grid_size) || 2;
+          saved = Array.isArray(serverLayout.slots) ? serverLayout.slots : null;
+        }
+        const localViews = JSON.parse(localStorage.getItem(viewsStorageKey()) || "null");
+        state.savedViews =
+          (localViews && typeof localViews === "object" && Object.keys(localViews).length > 0)
+            ? localViews
+            : (serverLayout && serverLayout.views && typeof serverLayout.views === "object" ? serverLayout.views : {});
+      } catch {
+        state.savedViews = {};
+      }
+    } else if (serverLayout && serverLayout.exists) {
       state.gridSize = Number(serverLayout.grid_size) || 2;
       saved = Array.isArray(serverLayout.slots) ? serverLayout.slots : null;
       state.savedViews = serverLayout.views && typeof serverLayout.views === "object" ? serverLayout.views : {};
@@ -216,8 +237,14 @@
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_archive));
   }
 
-  function canReorder() {
+  function canSaveSharedGrid() {
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_reorder !== 0));
+  }
+
+  function canReorder() {
+    // Every user can rearrange cameras locally on their own screen;
+    // allow_reorder controls whether changes persist to the shared server grid.
+    return Boolean(state.user);
   }
 
   function canFullscreen() {
@@ -2452,7 +2479,7 @@
     const wrap = $("#roles-list");
     wrap.innerHTML = "";
     if (state.adminRoles.length === 0) {
-      wrap.innerHTML = `<div class="muted">Ролей-заготовок пока нет. Нажмите «+ Создать роль», чтобы сделать шаблон камер, архива и прав.</div>`;
+      wrap.innerHTML = `<div class="muted">Ролей пока нет. Нажмите «+ Создать роль», чтобы настроить доступ к камерам, архиву и функциям.</div>`;
       return;
     }
 
@@ -2478,7 +2505,7 @@
           <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `Архив: ${archCount} кам.` : "Без архива"}</span>
           ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? "Скачивание MP4: да" : "Только просмотр"}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
-          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Сетка: да" : "Сетка: фикс."}</span>
+          <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? "Сетка: общая" : "Сетка: только у себя"}</span>
           <span class="badge gray">Сессия: ${formatTtlLabel(r.session_ttl_minutes)}</span>
         </div>
         <div class="rec-actions">
@@ -2503,12 +2530,74 @@
 
   $("#btn-add-role").addEventListener("click", () => openRoleModal(null));
 
+  const ROLE_PRESETS = [
+    {
+      id: "viewer_sd",
+      label: "👁 Наблюдатель (SD)",
+      name: "Наблюдатель (SD)",
+      description: "Только живой просмотр в SD, сетка только у себя, без архива",
+      allow_hd: false,
+      allow_reorder: false,
+      allow_fullscreen: true,
+      allow_archive: false,
+      allow_archive_download: false,
+      rename_mode: "none",
+      session_ttl_minutes: 480,
+    },
+    {
+      id: "guard_arch",
+      label: "🛡 Охрана (HD + Архив)",
+      name: "Охрана (HD + Архив)",
+      description: "Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя",
+      allow_hd: true,
+      allow_reorder: false,
+      allow_fullscreen: true,
+      allow_archive: true,
+      allow_archive_download: false,
+      rename_mode: "none",
+      session_ttl_minutes: 720,
+    },
+    {
+      id: "manager_full",
+      label: "👔 Руководитель (Полный + MP4)",
+      name: "Руководитель (Полный + MP4)",
+      description: "HD, просмотр и скачивание архива MP4, общая сетка, личные названия",
+      allow_hd: true,
+      allow_reorder: true,
+      allow_fullscreen: true,
+      allow_archive: true,
+      allow_archive_download: true,
+      rename_mode: "personal",
+      session_ttl_minutes: 0,
+    },
+    {
+      id: "kiosk_post",
+      label: "📺 Монитор / Пост",
+      name: "Монитор / Пост",
+      description: "Непрерывный живой просмотр в HD, сетка только локально, бессрочная сессия",
+      allow_hd: true,
+      allow_reorder: false,
+      allow_fullscreen: true,
+      allow_archive: false,
+      allow_archive_download: false,
+      rename_mode: "none",
+      session_ttl_minutes: 0,
+    },
+  ];
+
   function openRoleModal(r) {
     const permsHtml = buildCameraChecklistHtml(r ? r.camera_ids : [], r ? r.archive_camera_ids : []);
+    const presetsHtml = ROLE_PRESETS.map(
+      (p) => `<button type="button" class="btn small role-preset-btn" data-preset="${p.id}" title="${esc(p.description)}">${p.label}</button>`
+    ).join("");
     openModal(
       r ? `Редактировать роль: ${r.name}` : "Новая роль (группа доступа)",
       `
       <form id="role-form">
+        <div class="rbac-section-title" style="margin-top:0">Готовые профили</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          ${presetsHtml}
+        </div>
         <div class="form-row">
           <label>Название роли / группы
             <input type="text" name="name" value="${esc(r ? r.name : "")}" placeholder="Например: Охрана / Просмотр архива" required />
@@ -2533,8 +2622,8 @@
 
           <label class="perm-switch-card">
             <span class="perm-switch-info">
-              <span class="perm-switch-title">Управление сеткой</span>
-              <span class="perm-switch-sub">Перетаскивание камер и раскладка</span>
+              <span class="perm-switch-title">Управление общей сеткой</span>
+              <span class="perm-switch-sub">Если выкл — меняет сетку только локально у себя</span>
             </span>
             <span class="ui-switch">
               <input type="checkbox" name="allow_reorder" ${!r || r.allow_reorder ? "checked" : ""} />
@@ -2611,6 +2700,28 @@
         };
         archCb.onchange = syncArchUi;
         syncArchUi();
+
+        // One-click role template presets
+        body.querySelectorAll(".role-preset-btn").forEach((btn) => {
+          btn.onclick = () => {
+            const p = ROLE_PRESETS.find((x) => x.id === btn.dataset.preset);
+            if (!p) return;
+            const form = body.querySelector("#role-form");
+            if (!r) {
+              form.elements.name.value = p.name;
+              form.elements.description.value = p.description;
+            }
+            form.elements.allow_hd.checked = p.allow_hd;
+            form.elements.allow_reorder.checked = p.allow_reorder;
+            form.elements.allow_fullscreen.checked = p.allow_fullscreen;
+            archCb.checked = p.allow_archive;
+            dlCb.checked = p.allow_archive_download;
+            form.elements.rename_mode.value = p.rename_mode;
+            form.elements.session_ttl_minutes.value = String(p.session_ttl_minutes);
+            syncArchUi();
+            showToast(`Применён профиль «${p.name}»`);
+          };
+        });
 
         wireChecklistGroupButtons(body, () => {
           if (!archCb.checked) {

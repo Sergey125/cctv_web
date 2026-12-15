@@ -354,6 +354,18 @@ def get_my_layout(user=Depends(get_current_user)):
             "SELECT grid_size, slots_json, views_json FROM user_layouts WHERE user_id = ?",
             (user["id"],),
         ).fetchone()
+        if not row:
+            # Fall back to the shared/admin layout so new or restricted users inherit the shared grid
+            row = conn.execute(
+                """
+                SELECT ul.grid_size, ul.slots_json, ul.views_json
+                FROM user_layouts ul
+                JOIN users u ON u.id = ul.user_id
+                WHERE u.role = 'admin'
+                ORDER BY ul.updated_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
     if not row:
         return {"exists": False, "grid_size": 2, "slots": [], "views": {}}
     try:
@@ -369,6 +381,10 @@ def get_my_layout(user=Depends(get_current_user)):
 
 @app.put("/api/me/layout")
 def save_my_layout(body: UserLayoutPayload, user=Depends(get_current_user)):
+    # When grid management (allow_reorder) is disabled, user can still customize
+    # the grid locally in their browser, but must not overwrite the shared/server grid.
+    if user.get("role") != "admin" and int(user.get("allow_reorder", 1)) == 0:
+        return {"ok": True, "local_only": True}
     slots_str = json.dumps(body.slots, ensure_ascii=False, separators=(",", ":"))
     views_str = json.dumps(body.views, ensure_ascii=False, separators=(",", ":"))
     with get_db() as conn:
