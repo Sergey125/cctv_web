@@ -253,9 +253,24 @@ server {
 * **Role-Based Access Control (RBAC):** per-camera View & Archive permissions, HD/SD restrictions, MP4 export gating, configurable session TTL, and encrypted portable backups.
 * **1-Minute Deploy:** ready-to-run Docker image for `linux/amd64` and `linux/arm64` (`ghcr.io/sergey125/cctv_web:latest`) for **Dockge**, **Portainer**, and **Docker Compose**.
 
+### System requirements
+
+CCTV Web normally passes H.264 through without re-encoding and plays archives directly from the recorder, so it does not store the video archive on the application server.
+
+| Parameter | Minimum (up to 10 cameras) | Recommended (10–30 cameras) | Large setup (30–64 cameras) |
+| :--- | :--- | :--- | :--- |
+| CPU | 1–2 cores (x86-64 / ARM64) | 2–4 cores | 4+ cores |
+| RAM | 512 MB | 1–2 GB | 2–4 GB |
+| Storage | ~1.5 GB for images and the SQLite database | 3–5 GB | 5+ GB |
+| Network | 100 Mbps LAN | 1 Gbps LAN | 1 Gbps LAN |
+| Host OS and software | Linux, Windows, or macOS with Docker and Docker Compose v2 | Ubuntu, Debian, or Alpine with Docker | Linux with Docker |
+| Client browser | Chrome, Edge, Yandex Browser, Safari, or Firefox with MSE/H.264 support | Current Chromium or Yandex Browser | Current Chromium or Yandex Browser |
+
+**H.265 (HEVC):** To make H.265 archive footage playable in browsers, the server converts it to H.264 on demand. Allow roughly 1–2 CPU cores per simultaneous H.265 archive stream.
+
 ### Quick start (Docker Compose)
 
-Install Docker and Docker Compose v2 first. Published images support `linux/amd64` (x86-64) and `linux/arm64`. On a Raspberry Pi 4 or 5, use a 64-bit OS; no 32-bit image is published. Docker selects the correct image automatically.
+Install Docker and Docker Compose v2. The published image supports `linux/amd64` (x86-64) and `linux/arm64`. For Raspberry Pi 4 or 5, use a 64-bit OS; no 32-bit image is published. Docker selects the correct image automatically.
 
 ```bash
 mkdir -p "$HOME/cctv-web" && cd "$HOME/cctv-web"
@@ -263,13 +278,124 @@ curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/ma
 docker compose up -d
 ```
 
-Open `http://<server-ip>:8080` and create an administrator account, or restore a `.json` backup on the first-run screen. To use another port, set `APP_PORT` (for example, `APP_PORT=8085 docker compose up -d`).
+Open `http://<server-ip>:8080` in your browser. To use another port, for example 8085, run `APP_PORT=8085 docker compose up -d` or set `APP_PORT` in `.env`.
 
-**Dockge or Portainer:** create a stack named `cctv-web`, paste the contents of [compose.yaml](compose.yaml), then deploy. In Portainer you can also use **Repository** with `https://github.com/Sergey125/cctv_web`, reference `refs/heads/main`, and Compose path `compose.yaml`.
+### Other deployment options
 
-**Update:** run `docker compose pull && docker compose up -d` in the same directory. Keep the `cctv_data` volume; it stores the database and settings. Export a backup from Settings before migrating to another host.
+#### Dockge or Portainer: paste a Compose file
 
-**HTTPS:** see the [Nginx reverse-proxy example](#способ-5-доступ-по-https-через-nginx-reverse-proxy) for the required WebSocket headers.
+- **Dockge:** Select **+ Compose**, name the stack `cctv-web`, paste the configuration below, and select **Deploy**.
+- **Portainer:** Open **Stacks → Add stack**, name it `cctv-web`, select **Web editor**, paste the configuration and select **Deploy the stack**.
+
+```yaml
+services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    container_name: cctv-go2rtc
+    restart: unless-stopped
+    volumes:
+      - go2rtc_data:/config
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        [ -f /config/go2rtc.yaml ] || printf 'api:\n  listen: ":1984"\n  origin: "*"\nrtsp:\n  listen: ":8554"\nstreams:\n  _placeholder: ""\n' > /config/go2rtc.yaml
+        exec go2rtc -config /config/go2rtc.yaml
+    networks:
+      - cctv_net
+
+  web:
+    image: ghcr.io/sergey125/cctv_web:latest
+    pull_policy: always
+    container_name: cctv-web
+    restart: unless-stopped
+    depends_on:
+      - go2rtc
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      - GO2RTC_URL=http://go2rtc:1984
+      - DB_PATH=/data/cctv.db
+      - SECRET_KEY=${SECRET_KEY:-}
+    volumes:
+      - cctv_data:/data
+    networks:
+      - cctv_net
+
+volumes:
+  cctv_data:
+  go2rtc_data:
+
+networks:
+  cctv_net:
+    driver: bridge
+```
+
+#### Portainer: deploy from the GitHub repository
+
+1. Open **Stacks → Add stack**, then name the stack `cctv-web`.
+2. Select **Repository**. Set Repository URL to `https://github.com/Sergey125/cctv_web`, Repository reference to `refs/heads/main`, and Compose path to `compose.yaml`.
+3. Select **Deploy the stack**.
+
+#### Build locally from source
+
+```bash
+git clone https://github.com/Sergey125/cctv_web.git cctv-web
+cd cctv-web
+docker compose pull go2rtc
+docker build -t ghcr.io/sergey125/cctv_web:latest ./app
+docker compose up -d --pull never
+```
+
+#### Serve CCTV Web over HTTPS with Nginx
+
+Forward WebSocket upgrade headers through the reverse proxy so live video works over HTTPS. Replace the sample hostname and certificate paths with yours.
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name cctv.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/cctv.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cctv.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+    }
+}
+```
+
+### First sign-in
+
+Open `http://<server-ip>:8080` (or use your configured port).
+
+- **Fresh installation:** Choose an administrator username, full name, and password. If you did not set `SECRET_KEY`, the app generates it in the `cctv_data` volume.
+- **Moving from another server:** On the first-run screen, select the option to restore from a `.json` backup.
+
+### Back up and restore settings
+
+1. On the old server, open the settings export option. Choose an export without a password for convenient transfer, or a password-protected export for storage on a USB drive or in the cloud.
+2. The passwordless file carries the encryption key. Treat it as sensitive. For a password-protected export the key is derived from your password with PBKDF2-HMAC-SHA256 and is not stored in the file.
+3. On the new server, import the file during first-run setup or from Settings. The backup includes recorder settings and credentials, cameras and their names, roles, user accounts and permissions, session settings, personal camera names, the current grid and all saved views.
+
+### Update an existing installation
+
+Keep the `cctv_data` volume. It stores the database and settings across updates.
+
+- **Dockge:** Open the `cctv-web` stack and select **Update**.
+- **Portainer:** Open the stack in the editor, enable **Re-pull image and redeploy**, and select **Update the stack**.
+- **Terminal:** In the directory containing `compose.yaml`, run the command below.
+
+```bash
+docker compose pull && docker compose up -d
+```
 
 ---
 

@@ -146,13 +146,98 @@ volumes:
   cctv_data:</pre>
 
     <section id="english-quick-start" lang="en" aria-labelledby="english-start-heading">
-      <h2 id="english-start-heading">English Quick Start</h2>
-      <p>Install Docker and Docker Compose v2. The image supports <code>linux/amd64</code> (x86-64) and <code>linux/arm64</code>. Use a 64-bit OS on Raspberry Pi 4 or 5; no 32-bit image is published. Docker selects the right image automatically.</p>
+      <h2 id="english-start-heading">English Installation and Setup Guide</h2>
+      <h3>System requirements</h3>
+      <p>CCTV Web normally passes H.264 through without re-encoding and plays archives directly from the recorder, so it does not store the video archive on the application server.</p>
+      <div style="overflow-x:auto"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Minimum (up to 10 cameras)</th><th scope="col">Recommended (10–30 cameras)</th><th scope="col">Large setup (30–64 cameras)</th></tr></thead><tbody><tr><th scope="row">CPU</th><td>1–2 cores (x86-64 / ARM64)</td><td>2–4 cores</td><td>4+ cores</td></tr><tr><th scope="row">RAM</th><td>512 MB</td><td>1–2 GB</td><td>2–4 GB</td></tr><tr><th scope="row">Storage</th><td>~1.5 GB for images and the SQLite database</td><td>3–5 GB</td><td>5+ GB</td></tr><tr><th scope="row">Network</th><td>100 Mbps LAN</td><td>1 Gbps LAN</td><td>1 Gbps LAN</td></tr><tr><th scope="row">Host OS and software</th><td>Linux, Windows, or macOS with Docker and Docker Compose v2</td><td>Ubuntu, Debian, or Alpine with Docker</td><td>Linux with Docker</td></tr><tr><th scope="row">Client browser</th><td>Chrome, Edge, Yandex Browser, Safari, or Firefox with MSE/H.264 support</td><td>Current Chromium or Yandex Browser</td><td>Current Chromium or Yandex Browser</td></tr></tbody></table></div>
+      <p><strong>H.265 (HEVC):</strong> To make H.265 archive footage playable in browsers, the server converts it to H.264 on demand. Allow roughly 1–2 CPU cores per simultaneous H.265 archive stream.</p>
+      <h3>Quick start (Docker Compose)</h3>
+      <p>Install Docker and Docker Compose v2. The published image supports <code>linux/amd64</code> (x86-64) and <code>linux/arm64</code>. For Raspberry Pi 4 or 5, use a 64-bit OS; no 32-bit image is published. Docker selects the correct image automatically.</p>
       <pre><code>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
 docker compose up -d</code></pre>
-      <p>Open <code>http://&lt;server-ip&gt;:8080</code> and create an administrator account or restore an existing JSON backup.</p>
-      <p>Using Dockge or Portainer? Paste the project's <a href="https://github.com/Sergey125/cctv_web/blob/main/compose.yaml">compose.yaml</a> into a new stack and deploy. See the <a href="https://github.com/Sergey125/cctv_web#quick-start-docker-compose">English README instructions</a> for updates and other deployment options.</p>
+      <p>Open <code>http://&lt;server-ip&gt;:8080</code> in your browser. To use another port, for example 8085, run <code>APP_PORT=8085 docker compose up -d</code> or set <code>APP_PORT</code> in <code>.env</code>.</p>
+      <h3>Other deployment options</h3>
+      <h4>Dockge or Portainer: paste a Compose file</h4>
+      <ul><li><strong>Dockge:</strong> Select <strong>+ Compose</strong>, name the stack <code>cctv-web</code>, paste the configuration below, and select <strong>Deploy</strong>.</li><li><strong>Portainer:</strong> Open <strong>Stacks → Add stack</strong>, name it <code>cctv-web</code>, select <strong>Web editor</strong>, paste the configuration and select <strong>Deploy the stack</strong>.</li></ul>
+      <pre><code>services:
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    container_name: cctv-go2rtc
+    restart: unless-stopped
+    volumes:
+      - go2rtc_data:/config
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        [ -f /config/go2rtc.yaml ] || printf 'api:\n  listen: ":1984"\n  origin: "*"\nrtsp:\n  listen: ":8554"\nstreams:\n  _placeholder: ""\n' &gt; /config/go2rtc.yaml
+        exec go2rtc -config /config/go2rtc.yaml
+    networks:
+      - cctv_net
+
+  web:
+    image: ghcr.io/sergey125/cctv_web:latest
+    pull_policy: always
+    container_name: cctv-web
+    restart: unless-stopped
+    depends_on:
+      - go2rtc
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    environment:
+      - GO2RTC_URL=http://go2rtc:1984
+      - DB_PATH=/data/cctv.db
+      - SECRET_KEY=${SECRET_KEY:-}
+    volumes:
+      - cctv_data:/data
+    networks:
+      - cctv_net
+
+volumes:
+  cctv_data:
+  go2rtc_data:
+
+networks:
+  cctv_net:
+    driver: bridge</code></pre>
+      <h4>Portainer: deploy from the GitHub repository</h4>
+      <ol><li>Open <strong>Stacks → Add stack</strong>, then name the stack <code>cctv-web</code>.</li><li>Select <strong>Repository</strong>. Set Repository URL to <code>https://github.com/Sergey125/cctv_web</code>, Repository reference to <code>refs/heads/main</code>, and Compose path to <code>compose.yaml</code>.</li><li>Select <strong>Deploy the stack</strong>.</li></ol>
+      <h4>Build locally from source</h4>
+      <pre><code>git clone https://github.com/Sergey125/cctv_web.git cctv-web
+cd cctv-web
+docker compose pull go2rtc
+docker build -t ghcr.io/sergey125/cctv_web:latest ./app
+docker compose up -d --pull never</code></pre>
+      <h4>Serve CCTV Web over HTTPS with Nginx</h4>
+      <p>Forward WebSocket upgrade headers through the reverse proxy so live video works over HTTPS. Replace the sample hostname and certificate paths with yours.</p>
+      <pre><code>server {
+    listen 443 ssl http2;
+    server_name cctv.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/cctv.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/cctv.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400;
+    }
+}</code></pre>
+      <h3>First sign-in</h3>
+      <p>Open <code>http://&lt;server-ip&gt;:8080</code> (or use your configured port).</p>
+      <ul><li><strong>Fresh installation:</strong> Choose an administrator username, full name, and password. If you did not set <code>SECRET_KEY</code>, the app generates it in the <code>cctv_data</code> volume.</li><li><strong>Moving from another server:</strong> On the first-run screen, select the option to restore from a <code>.json</code> backup.</li></ul>
+      <h3>Back up and restore settings</h3>
+      <ol><li>On the old server, open the settings export option. Choose an export without a password for convenient transfer, or a password-protected export for storage on a USB drive or in the cloud.</li><li>The passwordless file carries the encryption key. Treat it as sensitive. For a password-protected export the key is derived from your password with PBKDF2-HMAC-SHA256 and is not stored in the file.</li><li>On the new server, import the file during first-run setup or from Settings. The backup includes recorder settings and credentials, cameras and their names, roles, user accounts and permissions, session settings, personal camera names, the current grid and all saved views.</li></ol>
+      <h3>Update an existing installation</h3>
+      <p>Keep the <code>cctv_data</code> volume. It stores the database and settings across updates.</p>
+      <ul><li><strong>Dockge:</strong> Open the <code>cctv-web</code> stack and select <strong>Update</strong>.</li><li><strong>Portainer:</strong> Open the stack in the editor, enable <strong>Re-pull image and redeploy</strong>, and select <strong>Update the stack</strong>.</li><li><strong>Terminal:</strong> In the directory containing <code>compose.yaml</code>, run the command below.</li></ul>
+      <pre><code>docker compose pull &amp;&amp; docker compose up -d</code></pre>
     </section>
 
     <footer>
