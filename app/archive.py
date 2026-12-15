@@ -14,10 +14,14 @@ from urllib.parse import quote
 
 import httpx
 import websockets
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 logger = logging.getLogger("cctv.archive")
+
+# Track active playback cancel events per (host, user_id) so rapid timeline scrubbing
+# immediately tears down the previous NVR WebSocket & ffmpeg process before opening a new one.
+_ACTIVE_STREAM_CANCELS: Dict[Tuple[str, int], asyncio.Event] = {}
 
 # Suppress httpx INFO logging so URLs with credentials never leak into logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -708,6 +712,8 @@ async def _stream_devline_mp4(
     start_dt: datetime,
     duration_sec: int,
     quality: str,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
 ) -> AsyncGenerator[bytes, None]:
     ch0 = max(0, int(channel) - 1)
     stream_name = "main" if quality == "main" else "sub"
@@ -723,6 +729,8 @@ async def _stream_devline_mp4(
                         continue
                     got_any = False
                     async for chunk in resp.aiter_bytes(chunk_size=32768):
+                        if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
+                            return
                         if chunk:
                             got_any = True
                             yield chunk
@@ -742,9 +750,11 @@ async def _stream_altcam_mp4(
     duration_sec: int,
     file_type: int = 5,
     download: bool = False,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
 ) -> AsyncGenerator[bytes, None]:
     ch0 = max(0, int(channel) - 1)
-    _, sid = await _altcam_login(host, user, plain_pass, force_new=True)
+    _, sid = await _altcam_login(host, user, plain_pass, force_new=False)
     ts_start = int(
         datetime(
             start_dt.year, start_dt.month, start_dt.day,
@@ -758,62 +768,87 @@ async def _stream_altcam_mp4(
     feeder_task: Optional[asyncio.Task] = None
     ws_conn = None
 
-    try:
-        ws_conn = await websockets.connect(f"ws://{host}:80/playback", max_size=16 * 1024 * 1024, open_timeout=6.0)
-        await ws_conn.send(
-            json.dumps(
-                {
-                    "action": "play",
-                    "data": {
-                        "channel": ch0,
-                        "streamNo": 0,
-                        "fileType": int(file_type),
-                        "startTime": str(ts_start),
-                        "endTime": str(ts_end),
-                        "speed": 0,
-                        "sessionID": sid,
-                    },
-                }
-            )
-        )
+    async def should_stop() -> bool:
+        if cancel_ev and cancel_ev.is_set():
+            return True
+        if request and await request.is_disconnected():
+            return True
+        return False
 
-        # Wait for the first binary video frame to inspect FPS & codec
+    try:
+        # Try cached session first; if AltCam rejects playback with non-zero code, relogin once
         first_payload: Optional[bytes] = None
         fps = 25
         is_hevc = False
 
-        for _ in range(40):
-            try:
-                msg = await asyncio.wait_for(ws_conn.recv(), timeout=5.0)
-            except asyncio.TimeoutError:
-                break
-            if isinstance(msg, str):
-                try:
-                    j = json.loads(msg)
-                    if j.get("code") not in (None, 0):
-                        break
-                except Exception:
-                    pass
-                continue
-            if isinstance(msg, bytes) and len(msg) > 40:
-                payload = msg[36:]
-                if payload[:4] == b"\x00\x00\x00\x01" or payload[:3] == b"\x00\x00\x01":
+        for attempt in range(2):
+            if await should_stop():
+                return
+            if attempt == 1:
+                if ws_conn is not None:
                     try:
-                        hdr_fps = struct.unpack_from("<I", msg, 16)[0]
-                        if 1 <= hdr_fps <= 60:
-                            fps = int(hdr_fps)
+                        await ws_conn.close()
                     except Exception:
                         pass
-                    codec_byte = msg[28]
-                    # 96 = H.264; 98 / 265 / HEVC VPS NAL (0x40) = H.265
-                    nal_start = 4 if payload[:4] == b"\x00\x00\x00\x01" else 3
-                    nal_byte = payload[nal_start] if len(payload) > nal_start else 0
-                    if codec_byte in (98, 100) or (nal_byte & 0x7E) in (0x40, 0x42, 0x44):
-                        is_hevc = True
-                    first_payload = payload
-                    break
+                    ws_conn = None
+                _, sid = await _altcam_login(host, user, plain_pass, force_new=True)
 
-        if not first_payload:
+            ws_conn = await websockets.connect(f"ws://{host}:80/playback", max_size=16 * 1024 * 1024, open_timeout=6.0)
+            await ws_conn.send(
+                json.dumps(
+                    {
+                        "action": "play",
+                        "data": {
+                            "channel": ch0,
+                            "streamNo": 0,
+                            "fileType": int(file_type),
+                            "startTime": str(ts_start),
+                            "endTime": str(ts_end),
+                            "speed": 0,
+                            "sessionID": sid,
+                        },
+                    }
+                )
+            )
+
+            need_relogin = False
+            for _ in range(40):
+                if await should_stop():
+                    return
+                try:
+                    msg = await asyncio.wait_for(ws_conn.recv(), timeout=4.0)
+                except asyncio.TimeoutError:
+                    break
+                if isinstance(msg, str):
+                    try:
+                        j = json.loads(msg)
+                        if j.get("code") not in (None, 0):
+                            need_relogin = True
+                            break
+                    except Exception:
+                        pass
+                    continue
+                if isinstance(msg, bytes) and len(msg) > 40:
+                    payload = msg[36:]
+                    if payload[:4] == b"\x00\x00\x00\x01" or payload[:3] == b"\x00\x00\x01":
+                        try:
+                            hdr_fps = struct.unpack_from("<I", msg, 16)[0]
+                            if 1 <= hdr_fps <= 60:
+                                fps = int(hdr_fps)
+                        except Exception:
+                            pass
+                        codec_byte = msg[28]
+                        nal_start = 4 if payload[:4] == b"\x00\x00\x00\x01" else 3
+                        nal_byte = payload[nal_start] if len(payload) > nal_start else 0
+                        if codec_byte in (98, 100) or (nal_byte & 0x7E) in (0x40, 0x42, 0x44):
+                            is_hevc = True
+                        first_payload = payload
+                        break
+
+            if first_payload or not need_relogin:
+                break
+
+        if not first_payload or await should_stop():
             return
 
         movflags = (
@@ -854,10 +889,14 @@ async def _stream_altcam_mp4(
                 assert proc is not None and proc.stdin is not None
                 proc.stdin.write(first_payload)
                 await proc.stdin.drain()
-                while True:
+                while not (cancel_ev and cancel_ev.is_set()):
                     try:
-                        msg = await asyncio.wait_for(ws_conn.recv(), timeout=6.0)
-                    except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                        msg = await asyncio.wait_for(ws_conn.recv(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        if await should_stop():
+                            break
+                        continue
+                    except websockets.exceptions.ConnectionClosed:
                         break
                     if isinstance(msg, bytes) and len(msg) > 40:
                         pl = msg[36:]
@@ -880,22 +919,39 @@ async def _stream_altcam_mp4(
 
         feeder_task = asyncio.create_task(feed_ffmpeg())
         assert proc.stdout is not None
+        idle_ticks = 0
         while True:
-            chunk = await proc.stdout.read(32768)
+            if await should_stop():
+                break
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
+            except asyncio.TimeoutError:
+                idle_ticks += 1
+                if idle_ticks > 20 or proc.returncode is not None:
+                    break
+                continue
             if not chunk:
                 break
+            idle_ticks = 0
             yield chunk
 
     finally:
         if feeder_task and not feeder_task.done():
             feeder_task.cancel()
+            try:
+                await feeder_task
+            except Exception:
+                pass
         if ws_conn is not None:
             try:
-                await ws_conn.send(json.dumps({"action": "stop", "data": {"sessionID": sid}}))
+                await asyncio.wait_for(
+                    ws_conn.send(json.dumps({"action": "stop", "data": {"sessionID": sid}})),
+                    timeout=1.0,
+                )
             except Exception:
                 pass
             try:
-                await ws_conn.close()
+                await asyncio.wait_for(ws_conn.close(), timeout=1.0)
             except Exception:
                 pass
         if proc is not None and proc.returncode is None:
@@ -904,12 +960,18 @@ async def _stream_altcam_mp4(
             except Exception:
                 pass
             try:
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
 
 
-async def _stream_rtsp_ffmpeg_mp4(rtsp_url: str, duration_sec: int, download: bool = False) -> AsyncGenerator[bytes, None]:
+async def _stream_rtsp_ffmpeg_mp4(
+    rtsp_url: str,
+    duration_sec: int,
+    download: bool = False,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
+) -> AsyncGenerator[bytes, None]:
     movflags = (
         "frag_keyframe+empty_moov+default_base_moof"
         if download
@@ -930,7 +992,14 @@ async def _stream_rtsp_ffmpeg_mp4(rtsp_url: str, duration_sec: int, download: bo
     try:
         assert proc.stdout is not None
         while True:
-            chunk = await proc.stdout.read(32768)
+            if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
+                break
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    break
+                continue
             if not chunk:
                 break
             yield chunk
@@ -941,7 +1010,7 @@ async def _stream_rtsp_ffmpeg_mp4(rtsp_url: str, duration_sec: int, download: bo
             except Exception:
                 pass
             try:
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
 
@@ -955,6 +1024,8 @@ def build_archive_stream_response(
     duration_sec: int = 300,
     quality: str = "sub",
     download: bool = False,
+    request: Optional[Request] = None,
+    user_id: int = 0,
 ) -> StreamingResponse:
     driver = rec.get("archive_driver") or ""
     if rec.get("archive_support") not in ("full", "partial") or not driver:
@@ -966,10 +1037,20 @@ def build_archive_stream_response(
     user = rec.get("username", "")
     rtsp_port = int(rec.get("rtsp_port", 554))
 
+    # For interactive playback (not download), cancel any previous playback stream for this user on this NVR
+    cancel_ev: Optional[asyncio.Event] = None
+    if not download:
+        key = (host, int(user_id))
+        prev = _ACTIVE_STREAM_CANCELS.get(key)
+        if prev is not None:
+            prev.set()
+        cancel_ev = asyncio.Event()
+        _ACTIVE_STREAM_CANCELS[key] = cancel_ev
+
     if driver == "devline":
-        gen = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality)
+        gen = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality, request=request, cancel_ev=cancel_ev)
     elif driver == "altcam_longse":
-        gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download)
+        gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download, request=request, cancel_ev=cancel_ev)
     elif driver == "hikvision":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -977,7 +1058,7 @@ def build_archive_stream_response(
         st_s = start_dt.strftime("%Y%m%dT%H%M%SZ")
         en_s = end_dt.strftime("%Y%m%dT%H%M%SZ")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/Streaming/tracks/{int(channel)}01?starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download)
+        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
     elif driver == "dahua":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -985,7 +1066,7 @@ def build_archive_stream_response(
         st_s = start_dt.strftime("%Y_%m_%d_%H_%M_%S")
         en_s = end_dt.strftime("%Y_%m_%d_%H_%M_%S")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/cam/playback?channel={int(channel)}&starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download)
+        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
     else:
         raise HTTPException(
             status_code=501,

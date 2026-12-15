@@ -594,6 +594,11 @@
       if (sessionId !== arch.playSessionId || ms.readyState !== "open") return;
 
       const sb = ms.addSourceBuffer(mime);
+      sb.addEventListener("error", () => {
+        if (sessionId === arch.playSessionId) {
+          setOverlay("Ошибка декодирования видеопотока в браузере");
+        }
+      });
       const queue = [initBuf];
       let startedPlayback = false;
       let readerFinished = streamDone;
@@ -650,7 +655,13 @@
             }
             startedPlayback = true;
             video.playbackRate = arch.speed;
-            video.play().catch(() => {});
+            video.play().catch(() => {
+              // Retry muted if browser autoplay policy blocked unmuted playback
+              video.muted = true;
+              const mb = $("#arch-btn-mute");
+              if (mb) mb.textContent = "🔇";
+              video.play().catch(() => {});
+            });
             setOverlay(null);
           } else if (video.currentTime < bStart - 0.05) {
             video.currentTime = bStart + 0.01;
@@ -804,25 +815,46 @@
     const videoWrap = $("#archive-video-wrap");
     const zoomResetBtn = $("#arch-btn-zoom-reset");
 
+    let waitTimer = null;
+    const clearWaitTimer = () => {
+      if (waitTimer) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+      }
+    };
     video.addEventListener("playing", () => {
+      clearWaitTimer();
       setOverlay(null);
       video.playbackRate = arch.speed;
       updatePlayBtn();
     });
     video.addEventListener("pause", updatePlayBtn);
     video.addEventListener("waiting", () => {
-      if (arch.playStartSec !== null) setOverlay("Буферизация...");
+      clearWaitTimer();
+      if (arch.playStartSec !== null && video.readyState < 3) {
+        waitTimer = setTimeout(() => {
+          if (arch.playStartSec !== null && video.readyState < 3) {
+            setOverlay("Буферизация...");
+          }
+        }, 450);
+      }
     });
     video.addEventListener("canplay", () => {
+      clearWaitTimer();
       setOverlay(null);
     });
     video.addEventListener("error", () => {
+      clearWaitTimer();
       if (arch.playStartSec !== null) {
         setOverlay("Не удалось загрузить видео на выбранное время — попробуйте другой участок таймлайна");
       }
     });
     video.addEventListener("timeupdate", () => {
       if (arch.playStartSec === null || Number.isNaN(video.currentTime)) return;
+      if (!video.paused && video.readyState >= 3) {
+        clearWaitTimer();
+        setOverlay(null);
+      }
       const elapsed = Math.max(0, video.currentTime - (arch.mediaBaseOffset || 0));
       arch.currentSec = Math.min(86399, arch.playStartSec + elapsed);
       updateClockDisplay(arch.currentSec);

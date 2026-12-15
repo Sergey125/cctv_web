@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 import httpx
 import websockets
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import Depends, FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -648,6 +648,7 @@ async def archive_timeline(
 @app.get("/api/archive/{camera_id}/stream")
 async def archive_stream(
     camera_id: int,
+    request: Request,
     start: str = Query(min_length=16, max_length=32),
     duration: int = Query(default=300, ge=5, le=1800),
     quality: str = Query(default="sub"),
@@ -665,12 +666,15 @@ async def archive_stream(
         duration_sec=duration,
         quality=eff_q,
         download=False,
+        request=request,
+        user_id=int(user["id"]),
     )
 
 
 @app.get("/api/archive/{camera_id}/download")
 async def archive_download(
     camera_id: int,
+    request: Request,
     start: str = Query(min_length=16, max_length=32),
     duration: int = Query(default=60, ge=5, le=1800),
     quality: str = Query(default="main"),
@@ -688,6 +692,8 @@ async def archive_download(
         duration_sec=duration,
         quality=eff_q,
         download=True,
+        request=request,
+        user_id=int(user["id"]),
     )
 
 
