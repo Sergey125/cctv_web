@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sergey125.github.io/cctv_web/sitemap.xml
