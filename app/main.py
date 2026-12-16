@@ -1243,7 +1243,7 @@ async def auto_detect_channels(
     devline_names: Dict[int, str] = {}
     if rec_dict["vendor_preset"] == "devline":
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=5.0) as client:
                 r = await client.get(
                     f"http://{rec_dict['host']}:9786/cameras",
                     auth=(rec_dict["username"], rec_pass),
@@ -1261,8 +1261,34 @@ async def auto_detect_channels(
                                     devline_names[ch_num] = str(item["name"])
                     if api_channels:
                         detected = sorted(set(api_channels))
-        except Exception:
-            pass
+                elif r.status_code == 401:
+                    logger.warning("DevLine /cameras auth failed (401) for %s", rec_dict["host"])
+                    if refresh_names:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Линия HTTP API (порт 9786) отклонил логин/пароль (401 Unauthorized).",
+                        )
+                else:
+                    logger.warning("DevLine /cameras returned HTTP %s for %s", r.status_code, rec_dict["host"])
+                    if refresh_names:
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Линия HTTP API ({rec_dict['host']}:9786) вернул HTTP {r.status_code}",
+                        )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("DevLine /cameras request failed for %s: %s", rec_dict["host"], exc)
+            if refresh_names:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Не удалось получить имена камер с Линии ({rec_dict['host']}:9786): {exc}",
+                )
+        if refresh_names and not devline_names:
+            raise HTTPException(
+                status_code=502,
+                detail="Линия HTTP API не вернул список имён камер",
+            )
 
     if not detected:
         for ch in range(1, max_channels + 1):
