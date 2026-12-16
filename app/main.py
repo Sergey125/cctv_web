@@ -158,6 +158,7 @@ class GenerateChannelsRequest(BaseModel):
 
 class CameraIn(BaseModel):
     recorder_id: Optional[int] = None
+    group_name: str = Field(default="", max_length=128)
     name: str = Field(min_length=1)
     channel: int = Field(default=1, ge=1, le=128)
     rtsp_url: str = Field(min_length=1)
@@ -411,12 +412,12 @@ def list_my_cameras(user=Depends(get_current_user)):
         if user["role"] == "admin":
             rows = conn.execute(
                 """
-                SELECT c.id, c.recorder_id,
+                SELECT c.id, c.recorder_id, c.group_name,
                        COALESCE(NULLIF(a.alias, ''), c.name) AS name,
                        c.name AS global_name,
                        c.channel, c.enabled, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
-                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+                       COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
                        COALESCE(r.archive_support, 'none') AS archive_support,
                        COALESCE(r.archive_driver, '') AS archive_driver,
                        COALESCE(r.archive_note, '') AS archive_note,
@@ -434,12 +435,12 @@ def list_my_cameras(user=Depends(get_current_user)):
             user_arch_allowed = 1 if user.get("allow_archive") else 0
             rows = conn.execute(
                 """
-                SELECT DISTINCT c.id, c.recorder_id,
+                SELECT DISTINCT c.id, c.recorder_id, c.group_name,
                        COALESCE(NULLIF(a.alias, ''), c.name) AS name,
                        c.name AS global_name,
                        c.channel, c.enabled, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
-                       COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+                       COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
                        COALESCE(r.archive_support, 'none') AS archive_support,
                        COALESCE(r.archive_driver, '') AS archive_driver,
                        COALESCE(r.archive_note, '') AS archive_note,
@@ -1412,7 +1413,7 @@ def admin_list_cameras(_=Depends(require_admin)):
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT c.*, COALESCE(r.name, 'Отдельные камеры') AS recorder_name,
+            SELECT c.*, COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
                    COALESCE(r.archive_support, 'none') AS archive_support,
                    COALESCE(r.archive_driver, '') AS archive_driver
             FROM cameras c
@@ -1464,11 +1465,12 @@ async def admin_create_camera(body: CameraIn, _=Depends(require_admin)):
     with get_db() as conn:
         cur = conn.execute(
             """
-            INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.recorder_id,
+                body.group_name.strip(),
                 body.name.strip(),
                 body.channel,
                 encrypt_secret(body.rtsp_url.strip()),
@@ -1496,11 +1498,12 @@ async def admin_update_camera(camera_id: int, body: CameraIn, _=Depends(require_
         conn.execute(
             """
             UPDATE cameras
-            SET recorder_id = ?, name = ?, channel = ?, rtsp_url = ?, rtsp_sub_url = ?, enabled = ?, sort_order = ?
+            SET recorder_id = ?, group_name = ?, name = ?, channel = ?, rtsp_url = ?, rtsp_sub_url = ?, enabled = ?, sort_order = ?
             WHERE id = ?
             """,
             (
                 body.recorder_id,
+                body.group_name.strip(),
                 body.name.strip(),
                 body.channel,
                 new_main,
@@ -1997,11 +2000,12 @@ async def _perform_backup_import(body: BackupImportPayload):
             plain_sub = _backup_decrypt(bf, c.get("rtsp_sub_url", ""))
             cur = conn.execute(
                 """
-                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_rec_id,
+                    str(c.get("group_name") or "").strip(),
                     c.get("name", "Камера"),
                     int(c.get("channel", 1)),
                     encrypt_secret(plain_main),

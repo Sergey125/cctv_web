@@ -945,20 +945,42 @@ async def _stream_devline_mp4(
     dur_param = _fmt_hms(duration_sec)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)) as client:
-        for st in ([stream_name, "main"] if stream_name != "main" else ["main"]):
+        streams_to_try = [stream_name, "main"] if stream_name != "main" else ["main"]
+        for idx, st in enumerate(streams_to_try):
             url = f"http://{host}:9786/cameras/{ch0}/streaming/{st}.mp4?time={time_param}&duration={dur_param}&audio=1"
             try:
                 async with client.stream("GET", url, auth=(user, plain_pass)) as resp:
                     if resp.status_code != 200:
                         continue
-                    got_any = False
+                    has_fallback = idx + 1 < len(streams_to_try)
+                    head_buf = bytearray()
+                    yielded = False
                     async for chunk in resp.aiter_bytes(chunk_size=32768):
                         if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
                             return
-                        if chunk:
-                            got_any = True
+                        if not chunk:
+                            continue
+                        if not yielded and has_fallback:
+                            head_buf.extend(chunk)
+                            # Wait for enough header bytes to verify a video track exists in the MP4
+                            has_video = any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1"))
+                            if has_video or len(head_buf) >= 32768:
+                                if has_video:
+                                    yielded = True
+                                    yield bytes(head_buf)
+                                    head_buf.clear()
+                                else:
+                                    # Substream header lacks a video track — fall back to main stream
+                                    break
+                        else:
+                            yielded = True
                             yield chunk
-                    if got_any:
+                    if not yielded and head_buf:
+                        # Stream ended before 32KB: only yield if it has a video track, otherwise fall back to main
+                        if any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1")):
+                            yielded = True
+                            yield bytes(head_buf)
+                    if yielded:
                         return
             except Exception as exc:
                 logger.debug("DevLine archive stream error (%s): %s", st, exc)
@@ -1363,7 +1385,8 @@ async def _stream_tantos_qv_mp4(
                     c2_extra[6] = seek_dt.minute
                     c2_extra[7] = seek_dt.second
                     struct.pack_into("<I", c2_extra, 9, rec["rec_id"])
-                    struct.pack_into("<H", c2_extra, 14, rec["file_idx"] & 0xFFFF)
+                    # Keep bytes 14..15 zeroed: rec_id already encodes file_idx in its high 16 bits,
+                    # and writing file_idx >= 512 into bytes 14..15 causes the NVR to return 0-byte EOF.
                     c2_extra[19] = 0x01
                     struct.pack_into("<I", c2_extra, 20, _qv_pack_time(rec["end"]))
                     ctrl_w.write(_qv_make_hdr(0xC2, 0, 0, 0, 0, bytes(c2_extra)))

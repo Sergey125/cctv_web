@@ -681,6 +681,28 @@
         }
       };
 
+      const jumpOverBufferGap = () => {
+        try {
+          const b = sb.buffered;
+          if (!b || b.length === 0) return false;
+          const ct = video.currentTime;
+          if (ct < b.start(0) - 0.05) {
+            video.currentTime = b.start(0) + 0.02;
+            return true;
+          }
+          for (let i = 0; i < b.length - 1; i++) {
+            const gapStart = b.end(i);
+            const gapEnd = b.start(i + 1);
+            if (ct >= gapStart - 0.25 && ct < gapEnd && gapEnd - gapStart <= 15) {
+              video.currentTime = gapEnd + 0.02;
+              if (video.paused === false) video.play().catch(() => {});
+              return true;
+            }
+          }
+        } catch {}
+        return false;
+      };
+
       sb.addEventListener("updateend", () => {
         if (sessionId !== arch.playSessionId) return;
         if (sb.buffered.length > 0) {
@@ -724,8 +746,8 @@
                 }
               }, 4000);
             }
-          } else if (video.currentTime < bStart - 0.05) {
-            video.currentTime = bStart + 0.01;
+          } else if (jumpOverBufferGap()) {
+            // Skipped across PTS gap between adjacent NVR clips
           } else if (!sb.updating && video.currentTime - bStart > 60) {
             // Drop already-watched media to keep memory low
             try { sb.remove(bStart, video.currentTime - 30); return; } catch {}
@@ -906,6 +928,18 @@
     video.addEventListener("pause", updatePlayBtn);
     video.addEventListener("waiting", () => {
       clearWaitTimer();
+      if (arch.playStartSec !== null && video.buffered && video.buffered.length > 0) {
+        const ct = video.currentTime;
+        for (let i = 0; i < video.buffered.length - 1; i++) {
+          const gapStart = video.buffered.end(i);
+          const gapEnd = video.buffered.start(i + 1);
+          if (ct >= gapStart - 0.3 && ct < gapEnd && gapEnd - gapStart <= 15) {
+            video.currentTime = gapEnd + 0.02;
+            video.play().catch(() => {});
+            return;
+          }
+        }
+      }
       if (arch.playStartSec !== null && video.readyState < 3) {
         waitTimer = setTimeout(() => {
           if (arch.playStartSec !== null && video.readyState < 3) {

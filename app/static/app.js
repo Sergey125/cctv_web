@@ -2239,6 +2239,13 @@
         .map((r) => `<option value="${r.id}" ${cam && cam.recorder_id === r.id ? "selected" : ""}>${esc(r.name)}</option>`)
         .join("");
 
+    const existingGroups = [...new Set(
+      (state.adminCameras || [])
+        .map((c) => (c.group_name || "").trim())
+        .filter(Boolean)
+    )].sort((a, b) => a.localeCompare(b));
+    const groupOptsHtml = existingGroups.map((g) => `<option value="${esc(g)}"></option>`).join("");
+
     openModal(
       isEditCam ? window.CctvI18n.t("Редактировать камеру", "Edit camera") : window.CctvI18n.t("Добавить камеру", "Add camera"),
       `
@@ -2251,6 +2258,13 @@
             <select name="recorder_id">${recOpts}</select>
           </label>
         </div>
+        <label>${window.CctvI18n.t("Группа (опционально — выберите или введите новую)", "Group (optional — choose or type a new one)")}
+          <div style="display:flex;gap:8px;align-items:center">
+            <input type="text" name="group_name" id="cam-group-input" list="camera-groups-list" value="${esc(cam && cam.group_name ? cam.group_name : "")}" placeholder="${window.CctvI18n.t("Например: Склад, Улица, Периметр", "e.g. Warehouse, Street, Perimeter")}" />
+            <button type="button" class="btn small" id="btn-new-cam-group" style="margin-top:4px;flex-shrink:0">${window.CctvI18n.t("+ Новая", "+ New")}</button>
+          </div>
+          <datalist id="camera-groups-list">${groupOptsHtml}</datalist>
+        </label>
         <div class="form-row">
           <label>${window.CctvI18n.t("Номер канала", "Channel number")}
             <input type="number" name="channel" value="${cam ? cam.channel : 1}" min="1" max="128" required />
@@ -2277,12 +2291,23 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
+        const groupInput = body.querySelector("#cam-group-input");
+        const newGroupBtn = body.querySelector("#btn-new-cam-group");
+        if (newGroupBtn && groupInput) {
+          newGroupBtn.onclick = () => {
+            const g = prompt(window.CctvI18n.t("Название новой группы камер:", "New camera group name:"), groupInput.value || "");
+            if (g !== null && g.trim()) {
+              groupInput.value = g.trim();
+            }
+          };
+        }
         body.querySelector("#cam-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
           const recVal = fd.get("recorder_id");
           const payload = {
             recorder_id: recVal ? Number(recVal) : null,
+            group_name: String(fd.get("group_name") || "").trim(),
             name: fd.get("name"),
             channel: Number(fd.get("channel")) || 1,
             sort_order: Number(fd.get("sort_order")) || 0,

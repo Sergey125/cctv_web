@@ -300,6 +300,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS cameras (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recorder_id INTEGER REFERENCES recorders(id) ON DELETE CASCADE,
+                group_name TEXT NOT NULL DEFAULT '',
                 name TEXT NOT NULL,
                 channel INTEGER NOT NULL DEFAULT 1,
                 rtsp_url TEXT NOT NULL,
@@ -377,6 +378,10 @@ def init_db():
         ucp_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_camera_permissions)").fetchall()}
         if "allow_archive" not in ucp_cols:
             conn.execute("ALTER TABLE user_camera_permissions ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+
+        cam_cols = {r[1] for r in conn.execute("PRAGMA table_info(cameras)").fetchall()}
+        if "group_name" not in cam_cols:
+            conn.execute("ALTER TABLE cameras ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
 
         # Note: No default admin is auto-seeded anymore.
         # On a fresh database (0 users), the web UI opens the first-run setup wizard.
