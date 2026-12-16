@@ -13,6 +13,8 @@
     recorders: new Map(), // slotIndex -> { mr, timer, stop }
     camStatuses: new Map(), // cameraId -> 'online'|'connecting'|'error'|'stopped'
     collapsedRecorders: new Set(),
+    gridAbort: null,
+    activeView: "live",
     tourTimer: null,
     tourRunning: false,
     savedViews: {},
@@ -131,7 +133,7 @@
     scheduleServerLayoutSave();
   }
 
-  function loadLayout(serverLayout) {
+  function loadLayout(serverLayout, preservePlayingIds = null) {
     let saved = null;
     let shouldMigrateToServer = false;
 
@@ -172,16 +174,17 @@
     }
 
     const validIds = new Set(state.cameras.map((c) => c.id));
+    const shouldPlay = (camId) => Boolean(preservePlayingIds && preservePlayingIds.has(camId));
     if (Array.isArray(saved) && saved.some((s) => s && validIds.has(s.cameraId))) {
       state.slots = saved.map((s) =>
         s && validIds.has(s.cameraId)
-          ? { cameraId: s.cameraId, playing: false, quality: s.quality || "sub" }
+          ? { cameraId: s.cameraId, playing: shouldPlay(s.cameraId), quality: s.quality || "sub" }
           : null
       );
     } else {
       state.slots = state.cameras.map((c) => ({
         cameraId: c.id,
-        playing: false,
+        playing: shouldPlay(c.id),
         quality: c.has_sub ? "sub" : "main",
       }));
     }
@@ -275,7 +278,15 @@
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
     $("#btn-clear-grid").classList.toggle("hidden", !canReorder());
-    switchMainView("live");
+    let initialView = "live";
+    try {
+      const savedView = sessionStorage.getItem("cctv_return_view");
+      sessionStorage.removeItem("cctv_return_view");
+      if (savedView === "settings" || (savedView === "archive" && canUseArchive())) {
+        initialView = savedView;
+      }
+    } catch {}
+    switchMainView(initialView);
   }
 
   async function bootstrap() {
@@ -424,6 +435,7 @@
 
   // ---------- Navigation ----------
   async function switchMainView(view, targetCamId = null) {
+    state.activeView = view;
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $("#view-live").classList.toggle("hidden", view !== "live");
     $("#view-archive").classList.toggle("hidden", view !== "archive");
@@ -528,7 +540,7 @@
     ensureSlotCapacity();
     saveLayout();
     renderAllLive();
-    showToast(`${window.CctvI18n.t("Загружен вид «", "Loaded view “")}${name}»`);
+    showToast(`${window.CctvI18n.t("Загружен вид «", "Loaded view “")}${name}${window.CctvI18n.t("»", "”")}`);
   });
 
   $("#btn-view-save").addEventListener("click", () => {
@@ -550,7 +562,7 @@
     const sel = $("#views-select");
     const name = sel.value;
     if (!name) return;
-    if (!confirm(`${window.CctvI18n.t("Удалить сохранённый вид «", "Delete saved view “")}${name}»?`)) return;
+    if (!confirm(`${window.CctvI18n.t("Удалить сохранённый вид «", "Delete saved view “")}${name}${window.CctvI18n.t("»?", "”?")}`)) return;
     const views = getSavedViews();
     delete views[name];
     setSavedViews(views);
@@ -610,6 +622,16 @@
 
   async function loadLiveCameras() {
     try {
+      const prevPlaying = new Set(
+        state.slots.filter((s) => s && s.playing).map((s) => s.cameraId)
+      );
+      try {
+        const raw = sessionStorage.getItem("cctv_resume_playing");
+        sessionStorage.removeItem("cctv_resume_playing");
+        if (raw) {
+          for (const id of JSON.parse(raw)) prevPlaying.add(id);
+        }
+      } catch {}
       const [cameras, serverLayout] = await Promise.all([
         api("/api/cameras"),
         api("/api/me/layout").catch(() => null),
@@ -617,13 +639,23 @@
       state.cameras = cameras;
       state.cameraMap = new Map(state.cameras.map((c) => [c.id, c]));
       populateRecorderFilter();
-      loadLayout(serverLayout);
+      loadLayout(serverLayout, prevPlaying);
       populateViewsSelect();
       renderAllLive();
     } catch (err) {
       showToast(window.CctvI18n.error(err.message));
     }
   }
+
+  window.addEventListener("cctv:before-language-reload", () => {
+    try {
+      if (state.activeView) sessionStorage.setItem("cctv_return_view", state.activeView);
+      const playingIds = state.slots.filter((s) => s && s.playing).map((s) => s.cameraId);
+      if (playingIds.length > 0) {
+        sessionStorage.setItem("cctv_resume_playing", JSON.stringify(playingIds));
+      }
+    } catch {}
+  });
 
   function populateRecorderFilter() {
     const sel = $("#filter-recorder");
@@ -1130,6 +1162,9 @@
   }
 
   function renderGrid() {
+    if (state.gridAbort) state.gridAbort.abort();
+    state.gridAbort = new AbortController();
+    const gridSignal = state.gridAbort.signal;
     destroyAllPlayers();
     const grid = $("#camera-grid");
     grid.innerHTML = "";
@@ -1316,11 +1351,11 @@
         panX = (e.clientX - panStartX) / zoom;
         panY = (e.clientY - panStartY) / zoom;
         applyTransform();
-      });
+      }, { signal: gridSignal });
 
       window.addEventListener("mouseup", () => {
         panning = false;
-      });
+      }, { signal: gridSignal });
 
       zoomBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2181,7 +2216,7 @@
       });
       tr.querySelector(".btn-edit").onclick = () => openCameraModal(cam);
       tr.querySelector(".btn-del").onclick = async () => {
-        if (!confirm(`${window.CctvI18n.t("Удалить камеру «", "Delete camera “")}${cam.name}»?`)) return;
+        if (!confirm(`${window.CctvI18n.t("Удалить камеру «", "Delete camera “")}${cam.name}${window.CctvI18n.t("»?", "”?")}`)) return;
         try {
           await api(`/api/admin/cameras/${cam.id}`, { method: "DELETE" });
           showToast(window.CctvI18n.t("Камера удалена", "Camera deleted"));
@@ -2720,7 +2755,7 @@
             form.elements.rename_mode.value = p.rename_mode;
             form.elements.session_ttl_minutes.value = String(p.session_ttl_minutes);
             syncArchUi();
-            showToast(`${window.CctvI18n.t("Применён профиль «", "Applied profile “")}${p.name}»`);
+            showToast(`${window.CctvI18n.t("Применён профиль «", "Applied profile “")}${p.name}${window.CctvI18n.t("»", "”")}`);
           };
         });
 
@@ -2842,7 +2877,7 @@
       const delBtn = tr.querySelector(".btn-del");
       if (delBtn) {
         delBtn.onclick = async () => {
-          if (!confirm(`${window.CctvI18n.t("Удалить пользователя «", "Delete user “")}${u.username}»?`)) return;
+          if (!confirm(`${window.CctvI18n.t("Удалить пользователя «", "Delete user “")}${u.username}${window.CctvI18n.t("»?", "”?")}`)) return;
           try {
             await api(`/api/admin/users/${u.id}`, { method: "DELETE" });
             showToast(window.CctvI18n.t("Пользователь удалён", "User deleted"));

@@ -30,6 +30,8 @@
   "Настройки": "Settings",
   "Язык интерфейса": "Interface language",
   "Личные настройки": "Personal settings",
+  "Язык интерфейса и безопасность вашей учётной записи": "Interface language and account security",
+  "Пароль учётной записи": "Account password",
   "Сменить пароль": "Change password",
   "Выйти": "Sign out",
   "Фильтр по регистратору": "Filter by recorder",
@@ -185,21 +187,40 @@
     }
   }
 
+  const applyLanguageChange = (next, onRollback) => {
+    if ((next !== "ru" && next !== "en") || next === language) return;
+    try {
+      localStorage.setItem(storageKey, next);
+    } catch {
+      if (onRollback) onRollback();
+      window.alert(t("Браузер не разрешает сохранить язык.", "The browser would not save the selected language."));
+      return;
+    }
+    try {
+      window.dispatchEvent(new CustomEvent("cctv:before-language-reload"));
+    } catch {}
+    window.location.reload();
+  };
+
+  for (const group of document.querySelectorAll("[data-cctv-lang-switch]")) {
+    group.setAttribute("aria-label", t("Язык интерфейса", "Interface language"));
+    group.title = t("Смена языка перезагрузит страницу", "Changing language reloads the page");
+    for (const btn of group.querySelectorAll("[data-lang]")) {
+      const active = btn.dataset.lang === language;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.addEventListener("click", () => applyLanguageChange(btn.dataset.lang));
+    }
+  }
+
   for (const select of document.querySelectorAll("[data-cctv-language]")) {
     select.value = language;
     select.setAttribute("aria-label", t("Язык интерфейса", "Interface language"));
     select.title = t("Смена языка перезагрузит страницу", "Changing language reloads the page");
-    select.addEventListener("change", () => {
-      const next = select.value;
-      if (next !== "ru" && next !== "en" || next === language) return;
-      try {
-        localStorage.setItem(storageKey, next);
-      } catch {
+    select.addEventListener("change", () =>
+      applyLanguageChange(select.value, () => {
         select.value = language;
-        window.alert(t("Браузер не разрешает сохранить язык.", "The browser would not save the selected language."));
-        return;
-      }
-      window.location.reload();
-    });
+      })
+    );
   }
 })();
