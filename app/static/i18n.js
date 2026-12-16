@@ -33,6 +33,8 @@
   "Язык интерфейса и безопасность вашей учётной записи": "Interface language and account security",
   "Пароль учётной записи": "Account password",
   "Сменить пароль": "Change password",
+  "Версия сервера:": "Server version:",
+  "Проверить обновления": "Check for updates",
   "Выйти": "Sign out",
   "Фильтр по регистратору": "Filter by recorder",
   "Все регистраторы": "All recorders",

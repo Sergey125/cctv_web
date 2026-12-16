@@ -1702,7 +1702,51 @@
     }
   });
 
+  async function loadAdminUpdateStatus(force = false) {
+    if (!state.user || state.user.role !== "admin") return;
+    const verEl = $("#admin-current-version");
+    const badgeEl = $("#admin-update-badge");
+    const btn = $("#btn-check-update");
+    if (!verEl || !badgeEl) return;
+    const origBtn = btn ? btn.textContent : "";
+    if (force && btn) {
+      btn.disabled = true;
+      btn.textContent = window.CctvI18n.t("Проверка...", "Checking...");
+    }
+    try {
+      const info = await api(`/api/admin/update-status${force ? "?force=true" : ""}`);
+      if (info && info.current_version) {
+        verEl.textContent = `v${info.current_version}`;
+      }
+      if (info && info.update_available && info.latest_version) {
+        const href = esc(info.release_url || "https://github.com/Sergey125/cctv_web/releases");
+        badgeEl.className = "update-pill available";
+        badgeEl.innerHTML = `${window.CctvI18n.t("Доступно обновление", "Update available")} <a href="${href}" target="_blank" rel="noopener">v${esc(info.latest_version)}</a>`;
+      } else if (info && info.latest_version) {
+        badgeEl.className = "update-pill up-to-date";
+        badgeEl.textContent = window.CctvI18n.t("Актуальная версия", "Up to date");
+      } else {
+        badgeEl.className = "update-pill hidden";
+        badgeEl.textContent = "";
+        if (force) showToast(window.CctvI18n.t("Не удалось проверить обновления", "Could not check for updates"));
+      }
+    } catch {
+      if (force) showToast(window.CctvI18n.t("Не удалось проверить обновления", "Could not check for updates"));
+    } finally {
+      if (force && btn) {
+        btn.disabled = false;
+        btn.textContent = origBtn;
+      }
+    }
+  }
+
+  const checkUpdateBtn = $("#btn-check-update");
+  if (checkUpdateBtn) {
+    checkUpdateBtn.addEventListener("click", () => loadAdminUpdateStatus(true));
+  }
+
   async function loadAdminData() {
+    loadAdminUpdateStatus(false);
     try {
       const [presets, recorders, cameras, roles, users] = await Promise.all([
         api("/api/admin/presets"),

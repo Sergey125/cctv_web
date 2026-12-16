@@ -7,9 +7,10 @@ import logging
 import os
 import re
 import socket
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -233,6 +234,73 @@ def favicon():
 @app.get("/api/version")
 def get_version():
     return {"version": APP_VERSION}
+
+
+_GITHUB_REPO = os.environ.get("CCTV_GITHUB_REPO", "Sergey125/cctv_web").strip() or "Sergey125/cctv_web"
+_UPDATE_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+_UPDATE_CACHE_TTL = 1800.0  # 30 minutes
+
+
+def _parse_semver(ver: str) -> Tuple[int, ...]:
+    nums = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(n) for n in nums[:4]) if nums else (0,)
+
+
+@app.get("/api/admin/update-status")
+async def admin_update_status(force: bool = Query(default=False), _=Depends(require_admin)):
+    now = time.time()
+    if not force and _UPDATE_CACHE["data"] and (now - _UPDATE_CACHE["ts"] < _UPDATE_CACHE_TTL):
+        return _UPDATE_CACHE["data"]
+
+    latest_ver: Optional[str] = None
+    release_url = f"https://github.com/{_GITHUB_REPO}/releases"
+    err_msg: Optional[str] = None
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": f"cctv-web/{APP_VERSION}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+            # 1. Try latest GitHub Release
+            r = await client.get(f"https://api.github.com/repos/{_GITHUB_REPO}/releases/latest", headers=headers)
+            if r.status_code == 200:
+                j = r.json()
+                tag = str(j.get("tag_name") or "").strip()
+                if tag:
+                    latest_ver = tag.lstrip("vV")
+                    release_url = str(j.get("html_url") or release_url)
+
+            # 2. Also check tags (covers releases pushed as git tags without a GitHub Release object)
+            rt = await client.get(f"https://api.github.com/repos/{_GITHUB_REPO}/tags?per_page=15", headers=headers)
+            if rt.status_code == 200 and isinstance(rt.json(), list):
+                best_tag = None
+                best_tuple: Tuple[int, ...] = _parse_semver(latest_ver or "")
+                for item in rt.json():
+                    tname = str(item.get("name") or "").strip()
+                    if not re.match(r"^v?\d+\.\d+", tname):
+                        continue
+                    cleaned = tname.lstrip("vV")
+                    tup = _parse_semver(cleaned)
+                    if tup > best_tuple:
+                        best_tuple = tup
+                        best_tag = (cleaned, tname)
+                if best_tag:
+                    latest_ver = best_tag[0]
+                    release_url = f"https://github.com/{_GITHUB_REPO}/releases/tag/{best_tag[1]}"
+    except Exception as exc:
+        logger.debug("GitHub update check failed: %s", exc)
+        err_msg = str(exc)
+
+    update_available = bool(latest_ver and _parse_semver(latest_ver) > _parse_semver(APP_VERSION))
+    result = {
+        "current_version": APP_VERSION,
+        "latest_version": latest_ver,
+        "update_available": update_available,
+        "release_url": release_url,
+        "error": err_msg,
+    }
+    if latest_ver:
+        _UPDATE_CACHE["ts"] = now
+        _UPDATE_CACHE["data"] = result
+    return result
 
 
 # ---------- Auth Endpoints ----------

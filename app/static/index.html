@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=25" />
+  <link rel="stylesheet" href="/static/style.css?v=26" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -285,6 +285,14 @@
         </div>
       </section>
       <div id="admin-settings" class="hidden">
+        <div class="admin-version-bar">
+          <div class="admin-version-info">
+            <span class="muted small-text">Версия сервера:</span>
+            <strong id="admin-current-version" class="small-text">v—</strong>
+            <span id="admin-update-badge" class="update-pill hidden"></span>
+          </div>
+          <button type="button" class="btn small" id="btn-check-update">Проверить обновления</button>
+        </div>
         <div class="admin-tabs">
           <button class="tab-btn active" data-admin-tab="recorders">Регистраторы</button>
           <button class="tab-btn" data-admin-tab="cameras">Камеры</button>
@@ -389,9 +397,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=2"></script>
+  <script src="/static/i18n.js?v=3"></script>
   <script src="/static/player.js?v=27"></script>
   <script src="/static/archive.js?v=31"></script>
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=34"></script>
 </body>
 </html>
