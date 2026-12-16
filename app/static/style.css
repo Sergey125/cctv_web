@@ -88,6 +88,36 @@ textarea {
 }
 input:focus, select:focus { outline: none; border-color: var(--primary); }
 label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12px; }
+.password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-top: 4px;
+}
+.password-wrap input {
+  margin-top: 0;
+  padding-right: 36px;
+}
+.pass-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0;
+  transition: color 0.12s, background 0.12s;
+}
+.pass-eye-btn:hover { color: var(--text); background: var(--surface-2); }
+.pass-eye-btn svg { width: 16px; height: 16px; display: block; }
 
 /* Login */
 .login-wrapper {

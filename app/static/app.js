@@ -393,17 +393,52 @@
     showLogin();
   });
 
+  const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  const EYE_CLOSED_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.35"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`;
+
+  function renderPasswordWrap(name, attrs = "") {
+    const showTitle = window.CctvI18n.t("Показать пароль", "Show password");
+    return `
+      <div class="password-wrap">
+        <input type="password" name="${name}" ${attrs} />
+        <button type="button" class="pass-eye-btn" title="${showTitle}" aria-label="${showTitle}" aria-pressed="false">${EYE_OPEN_SVG}</button>
+      </div>
+    `;
+  }
+
+  function wirePasswordEyes(root) {
+    const showTitle = window.CctvI18n.t("Показать пароль", "Show password");
+    const hideTitle = window.CctvI18n.t("Скрыть пароль", "Hide password");
+    root.querySelectorAll(".pass-eye-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const input = btn.previousElementSibling;
+        if (!input) return;
+        const visible = input.type === "text";
+        input.type = visible ? "password" : "text";
+        btn.innerHTML = visible ? EYE_OPEN_SVG : EYE_CLOSED_SVG;
+        const tip = visible ? showTitle : hideTitle;
+        btn.title = tip;
+        btn.setAttribute("aria-label", tip);
+        btn.setAttribute("aria-pressed", visible ? "false" : "true");
+      });
+    });
+  }
+
   $("#btn-change-pass").addEventListener("click", () => {
     openModal(
       window.CctvI18n.t("Смена пароля", "Change password"),
       `
       <form id="chg-pass-form">
         <label>${window.CctvI18n.t("Текущий пароль", "Current password")}
-          <input type="password" name="current_password" required />
+          ${renderPasswordWrap("current_password", 'autocomplete="current-password" required')}
         </label>
         <label>${window.CctvI18n.t("Новый пароль (минимум 4 символа)", "New password (at least 4 characters)")}
-          <input type="password" name="new_password" minlength="4" required />
+          ${renderPasswordWrap("new_password", 'minlength="4" maxlength="128" autocomplete="new-password" required')}
         </label>
+        <label>${window.CctvI18n.t("Повторите новый пароль", "Repeat new password")}
+          ${renderPasswordWrap("new_password_confirm", 'minlength="4" maxlength="128" autocomplete="new-password" required')}
+        </label>
+        <div id="chg-pass-error" class="error-msg hidden"></div>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
           <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
@@ -412,21 +447,32 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
+        wirePasswordEyes(body);
         body.querySelector("#chg-pass-form").onsubmit = async (e) => {
           e.preventDefault();
+          const errEl = body.querySelector("#chg-pass-error");
+          errEl.classList.add("hidden");
           const fd = new FormData(e.target);
+          const newPass = String(fd.get("new_password") || "");
+          const confirmPass = String(fd.get("new_password_confirm") || "");
+          if (newPass !== confirmPass) {
+            errEl.textContent = window.CctvI18n.t("Новые пароли не совпадают", "New passwords do not match");
+            errEl.classList.remove("hidden");
+            return;
+          }
           try {
             await api("/api/auth/change-password", {
               method: "POST",
               body: JSON.stringify({
                 current_password: fd.get("current_password"),
-                new_password: fd.get("new_password"),
+                new_password: newPass,
               }),
             });
             closeModal();
             showToast(window.CctvI18n.t("Пароль обновлён", "Password updated"));
           } catch (err) {
-            alert(window.CctvI18n.error(err.message));
+            errEl.textContent = window.CctvI18n.error(err.message);
+            errEl.classList.remove("hidden");
           }
         };
       }
@@ -3026,12 +3072,15 @@
         </div>
         <div class="form-row">
           <label>${u ? window.CctvI18n.t("Новый пароль (пусто — не менять)", "New password (leave blank to keep current)") : window.CctvI18n.t("Пароль (мин. 4 символа)", "Password (at least 4 characters)")}
-            <input type="password" name="password" ${u ? "" : "required"} minlength="4" autocomplete="new-password" />
+            ${renderPasswordWrap("password", `${u ? "" : "required"} minlength="4" maxlength="128" autocomplete="new-password"`)}
           </label>
-          <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">${window.CctvI18n.t("Время сессии", "Session duration")}
-            <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
+          <label>${u ? window.CctvI18n.t("Повторите новый пароль", "Repeat new password") : window.CctvI18n.t("Повторите пароль", "Repeat password")}
+            ${renderPasswordWrap("password_confirm", `${u ? "" : "required"} minlength="4" maxlength="128" autocomplete="new-password"`)}
           </label>
         </div>
+        <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">${window.CctvI18n.t("Время сессии", "Session duration")}
+          <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
+        </label>
 
         <label class="perm-switch-card" style="margin-bottom:10px">
           <span class="perm-switch-info">
@@ -3133,6 +3182,7 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
+        wirePasswordEyes(body);
         const roleSel = body.querySelector("#user-role-sel");
         const permsSec = body.querySelector("#user-perms-section");
         const customRoleInput = body.querySelector("#user-custom-role-val");
@@ -3196,7 +3246,12 @@
           const fd = new FormData(e.target);
           const camIds = Array.from(body.querySelectorAll(".cam-view-cb:checked")).map((cb) => Number(cb.value));
           const archIds = Array.from(body.querySelectorAll(".cam-arch-cb:checked")).map((cb) => Number(cb.value));
-          const pass = fd.get("password") || "";
+          const pass = String(fd.get("password") || "");
+          const passConfirm = String(fd.get("password_confirm") || "");
+          if ((!u || pass || passConfirm) && pass !== passConfirm) {
+            alert(window.CctvI18n.t("Пароли не совпадают", "Passwords do not match"));
+            return;
+          }
           const customRoleVal = customRoleInput.value;
           const ovVal = fd.get("arch_ov") || "role";
           const archiveOverride = customRoleVal && ovVal !== "role" ? Number(ovVal) : null;
