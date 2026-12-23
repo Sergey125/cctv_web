@@ -974,6 +974,130 @@ def _fmt_hms(seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+_DOWNLOAD_QUALITY_PROFILES: Dict[str, Tuple[int, int]] = {
+    "720p": (720, 26),
+    "sub": (480, 28),
+    "480p": (480, 28),
+    "360p": (360, 30),
+}
+
+
+def _download_video_encode_args(quality: str, force_h264: bool = False) -> Tuple[str, List[str]]:
+    """Return (ffmpeg_threads, video_encode_args) for download quality selection."""
+    prof = _DOWNLOAD_QUALITY_PROFILES.get((quality or "main").lower())
+    if prof is not None:
+        max_h, crf = prof
+        return "2", [
+            "-vf", f"scale=-2:'min(ih,{max_h})'",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", str(crf), "-pix_fmt", "yuv420p",
+        ]
+    if force_h264:
+        return "2", [
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", "25", "-pix_fmt", "yuv420p",
+        ]
+    return "1", ["-c:v", "copy"]
+
+
+async def _transcode_mp4_stream(
+    raw_gen: AsyncGenerator[bytes, None],
+    quality: str,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
+) -> AsyncGenerator[bytes, None]:
+    """Transcode an incoming MP4 byte stream (e.g. DevLine HTTP MP4) to a lower resolution on the fly."""
+    threads, v_args = _download_video_encode_args(quality, force_h264=False)
+    sem = _get_ffmpeg_sem()
+    sem_acquired = False
+    proc: Optional[asyncio.subprocess.Process] = None
+    feeder_task: Optional[asyncio.Task] = None
+
+    async def should_stop() -> bool:
+        if cancel_ev and cancel_ev.is_set():
+            return True
+        if request and await request.is_disconnected():
+            return True
+        return False
+
+    try:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=15.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            logger.warning("Archive ffmpeg concurrency limit (%d) reached", _FFMPEG_MAX_CONCURRENT)
+            return
+
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-threads", threads,
+            "-i", "pipe:0",
+            *v_args,
+            "-c:a", "aac", "-b:a", "64k",
+            "-flush_packets", "1",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "pipe:1",
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def _feed() -> None:
+            assert proc is not None and proc.stdin is not None
+            try:
+                async for chunk in raw_gen:
+                    if await should_stop():
+                        break
+                    if chunk:
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+                pass
+            except Exception as exc:
+                logger.debug("MP4 transcode feeder ended: %s", exc)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        feeder_task = asyncio.create_task(_feed())
+        assert proc.stdout is not None
+        idle_ticks = 0
+        while True:
+            if await should_stop():
+                break
+            try:
+                chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
+            except asyncio.TimeoutError:
+                idle_ticks += 1
+                if idle_ticks > 40 or proc.returncode is not None:
+                    break
+                continue
+            if not chunk:
+                break
+            idle_ticks = 0
+            yield chunk
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if feeder_task is not None and not feeder_task.done():
+            feeder_task.cancel()
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+        if sem_acquired:
+            sem.release()
+
+
 async def _stream_devline_mp4(
     host: str,
     user: str,
@@ -984,6 +1108,7 @@ async def _stream_devline_mp4(
     quality: str,
     request: Optional[Request] = None,
     cancel_ev: Optional[asyncio.Event] = None,
+    allow_main_fallback: bool = True,
 ) -> AsyncGenerator[bytes, None]:
     ch0 = max(0, int(channel) - 1)
     stream_name = "main" if quality == "main" else "sub"
@@ -992,14 +1117,14 @@ async def _stream_devline_mp4(
 
     client = _get_http_client()
     stream_timeout = httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
-    streams_to_try = [stream_name, "main"] if stream_name != "main" else ["main"]
+    streams_to_try = [stream_name, "main"] if (stream_name != "main" and allow_main_fallback) else [stream_name]
     for idx, st in enumerate(streams_to_try):
         url = f"http://{host}:9786/cameras/{ch0}/streaming/{st}.mp4?time={time_param}&duration={dur_param}&audio=1"
         try:
             async with client.stream("GET", url, auth=(user, plain_pass), timeout=stream_timeout) as resp:
                 if resp.status_code != 200:
                     continue
-                has_fallback = idx + 1 < len(streams_to_try)
+                check_video_hdr = (idx + 1 < len(streams_to_try)) or (st == "sub" and not allow_main_fallback)
                 head_buf = bytearray()
                 yielded = False
                 async for chunk in resp.aiter_bytes(chunk_size=32768):
@@ -1007,7 +1132,7 @@ async def _stream_devline_mp4(
                         return
                     if not chunk:
                         continue
-                    if not yielded and has_fallback:
+                    if not yielded and check_video_hdr:
                         head_buf.extend(chunk)
                         # Wait for enough header bytes to verify a video track exists in the MP4
                         has_video = any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1"))
@@ -1017,13 +1142,13 @@ async def _stream_devline_mp4(
                                 yield bytes(head_buf)
                                 head_buf.clear()
                             else:
-                                # Substream header lacks a video track — fall back to main stream
+                                # Substream header lacks a video track — abort this stream
                                 break
                     else:
                         yielded = True
                         yield chunk
                 if not yielded and head_buf:
-                    # Stream ended before 32KB: only yield if it has a video track, otherwise fall back to main
+                    # Stream ended before 32KB: only yield if it has a video track
                     if any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1")):
                         yielded = True
                         yield bytes(head_buf)
@@ -1034,6 +1159,45 @@ async def _stream_devline_mp4(
             continue
 
 
+async def _stream_devline_sub_or_transcode(
+    host: str,
+    user: str,
+    plain_pass: str,
+    channel: int,
+    start_dt: datetime,
+    duration_sec: int,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
+) -> AsyncGenerator[bytes, None]:
+    """For DevLine SD downloads: use native sub.mp4 if it has video, else transcode main.mp4 to 480p."""
+    yielded = False
+    sub_gen = _stream_devline_mp4(
+        host, user, plain_pass, channel, start_dt, duration_sec, "sub",
+        request=request, cancel_ev=cancel_ev, allow_main_fallback=False,
+    )
+    try:
+        async for chunk in sub_gen:
+            yielded = True
+            yield chunk
+    finally:
+        await sub_gen.aclose()
+    if yielded:
+        return
+    if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
+        return
+    main_gen = _stream_devline_mp4(
+        host, user, plain_pass, channel, start_dt, duration_sec, "main",
+        request=request, cancel_ev=cancel_ev, allow_main_fallback=False,
+    )
+    tc_gen = _transcode_mp4_stream(main_gen, "480p", request=request, cancel_ev=cancel_ev)
+    try:
+        async for chunk in tc_gen:
+            yield chunk
+    finally:
+        await tc_gen.aclose()
+        await main_gen.aclose()
+
+
 async def _stream_altcam_mp4(
     host: str,
     user: str,
@@ -1042,6 +1206,7 @@ async def _stream_altcam_mp4(
     start_dt: datetime,
     duration_sec: int,
     file_type: int = 5,
+    quality: str = "main",
     download: bool = False,
     request: Optional[Request] = None,
     cancel_ev: Optional[asyncio.Event] = None,
@@ -1163,7 +1328,24 @@ async def _stream_altcam_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
-        if is_hevc:
+        if download:
+            threads, v_args = _download_video_encode_args(quality, force_h264=is_hevc)
+            in_fmt = "hevc" if is_hevc else "h264"
+            extra_in = ["-fflags", "+genpts"] if (is_hevc or quality != "main") else [
+                "-fflags", "nobuffer+genpts+discardcorrupt", "-probesize", "32768", "-analyzeduration", "0"
+            ]
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-threads", threads,
+                *extra_in,
+                "-f", in_fmt, "-r", str(fps), "-i", "pipe:0",
+                *v_args,
+                "-video_track_timescale", "90000",
+                "-flush_packets", "1",
+                "-movflags", movflags,
+                "-f", "mp4", "pipe:1",
+            ]
+        elif is_hevc:
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts",
@@ -1279,6 +1461,7 @@ async def _stream_altcam_mp4(
 async def _stream_rtsp_ffmpeg_mp4(
     rtsp_url: str,
     duration_sec: int,
+    quality: str = "main",
     download: bool = False,
     request: Optional[Request] = None,
     cancel_ev: Optional[asyncio.Event] = None,
@@ -1299,13 +1482,14 @@ async def _stream_rtsp_ffmpeg_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
+        threads, v_args = _download_video_encode_args(quality) if download else ("1", ["-c:v", "copy"])
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-threads", "1",
+            "-threads", threads,
             "-rtsp_transport", "tcp",
             "-i", rtsp_url,
             "-t", str(max(5, min(1800, int(duration_sec)))),
-            "-c:v", "copy", "-an",
+            *v_args, "-an",
             "-flush_packets", "1",
             "-movflags", movflags,
             "-f", "mp4", "pipe:1",
@@ -1349,6 +1533,7 @@ async def _stream_tantos_qv_mp4(
     channel: int,
     start_dt: datetime,
     duration_sec: int,
+    quality: str = "main",
     download: bool = False,
     request: Optional[Request] = None,
     cancel_ev: Optional[asyncio.Event] = None,
@@ -1408,15 +1593,21 @@ async def _stream_tantos_qv_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
+        threads, v_args = _download_video_encode_args(quality) if download else ("1", ["-c:v", "copy"])
+        is_transcoding = download and quality != "main"
+        in_flags = (
+            ["-fflags", "+genpts+discardcorrupt"]
+            if is_transcoding
+            else ["-fflags", "nobuffer+genpts+discardcorrupt", "-probesize", "32768", "-analyzeduration", "0"]
+        )
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-threads", "1",
-            "-fflags", "nobuffer+genpts+discardcorrupt",
-            "-probesize", "32768", "-analyzeduration", "0",
+            "-threads", threads,
+            *in_flags,
             "-f", "h264", "-r", "25",
             "-i", "pipe:0",
             "-t", str(dur),
-            "-c:v", "copy", "-an",
+            *v_args, "-an",
             "-video_track_timescale", "90000",
             "-flush_packets", "1",
             "-movflags", movflags,
@@ -1581,11 +1772,16 @@ def _build_driver_generator(
     rtsp_port = int(rec.get("rtsp_port", 554))
 
     if driver == "devline":
+        if download and quality in ("720p", "480p", "360p"):
+            raw = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, "main", request=request, cancel_ev=cancel_ev)
+            return _transcode_mp4_stream(raw, quality, request=request, cancel_ev=cancel_ev)
+        if download and quality == "sub":
+            return _stream_devline_sub_or_transcode(host, user, plain_pass, channel, start_dt, dur, request=request, cancel_ev=cancel_ev)
         return _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality, request=request, cancel_ev=cancel_ev)
     if driver == "altcam_longse":
-        return _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download, request=request, cancel_ev=cancel_ev)
+        return _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, quality=quality, download=download, request=request, cancel_ev=cancel_ev)
     if driver == "tantos_qv":
-        return _stream_tantos_qv_mp4(host, user, plain_pass, channel, start_dt, dur, download=download, request=request, cancel_ev=cancel_ev)
+        return _stream_tantos_qv_mp4(host, user, plain_pass, channel, start_dt, dur, quality=quality, download=download, request=request, cancel_ev=cancel_ev)
     if driver == "hikvision":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -1593,7 +1789,7 @@ def _build_driver_generator(
         st_s = start_dt.strftime("%Y%m%dT%H%M%SZ")
         en_s = end_dt.strftime("%Y%m%dT%H%M%SZ")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/Streaming/tracks/{int(channel)}01?starttime={st_s}&endtime={en_s}"
-        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
+        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, quality=quality, download=download, request=request, cancel_ev=cancel_ev)
     if driver == "dahua":
         end_dt = start_dt + timedelta(seconds=dur)
         u_enc = quote(user, safe="")
@@ -1601,7 +1797,7 @@ def _build_driver_generator(
         st_s = start_dt.strftime("%Y_%m_%d_%H_%M_%S")
         en_s = end_dt.strftime("%Y_%m_%d_%H_%M_%S")
         rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/cam/playback?channel={int(channel)}&starttime={st_s}&endtime={en_s}"
-        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
+        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, quality=quality, download=download, request=request, cancel_ev=cancel_ev)
     raise HTTPException(
         status_code=501,
         detail=f"Воспроизведение для драйвера «{driver}» пока поддерживается только частично",
@@ -1933,15 +2129,20 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
                     day_end_sec = 86400
                 if day_end_sec <= day_start_sec:
                     continue
+                tl_failed = False
                 try:
                     tl = await get_archive_timeline(rec, plain_pass, int(cam["channel"]), d.isoformat())
                     segs = tl.get("segments") or []
                 except Exception as exc:
                     logger.debug("Export timeline scan error cam=%s date=%s: %s", cam["id"], d, exc)
                     segs = []
+                    tl_failed = True
 
-                # Partial drivers (Hikvision/Dahua RTSP) may not expose a timeline API; allow direct range export up to 6h
-                if not segs and rec.get("archive_support") == "partial" and total_span_sec <= 6 * 3600:
+                # Partial drivers (Hikvision/Dahua RTSP) may not expose a timeline API; also allow short direct export if timeline errored
+                if not segs and (
+                    (rec.get("archive_support") == "partial" and total_span_sec <= 6 * 3600)
+                    or (tl_failed and total_span_sec <= 1800)
+                ):
                     segs = [{"start": day_start_sec, "end": day_end_sec, "type": "continuous"}]
 
                 chunks = _split_recorded_chunks(segs, day_start_sec, day_end_sec, internal_step_sec)
@@ -2059,18 +2260,24 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
 
                     async def _write_chunk() -> None:
                         nonlocal chunk_bytes
-                        with open(part_path, "wb") as fp:
-                            async for data in gen:
-                                if cancel_ev.is_set():
-                                    break
-                                if data:
-                                    fp.write(data)
-                                    chunk_bytes += len(data)
-                                    if completed_bytes + group_bytes + chunk_bytes >= _EXPORT_MAX_BYTES:
-                                        job["truncated"] = True
+                        try:
+                            with open(part_path, "wb") as fp:
+                                async for data in gen:
+                                    if cancel_ev.is_set():
                                         break
+                                    if data:
+                                        fp.write(data)
+                                        chunk_bytes += len(data)
+                                        if completed_bytes + group_bytes + chunk_bytes >= _EXPORT_MAX_BYTES:
+                                            job["truncated"] = True
+                                            break
+                        finally:
+                            try:
+                                await gen.aclose()
+                            except Exception:
+                                pass
 
-                    per_chunk_timeout = max(120.0, float(dur_sec) * 2.0)
+                    per_chunk_timeout = max(180.0, float(dur_sec) * (3.0 if quality != "main" else 2.0))
                     await asyncio.wait_for(_write_chunk(), timeout=per_chunk_timeout)
                 except asyncio.CancelledError:
                     raise
@@ -2110,24 +2317,16 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
             if not downloaded_parts:
                 continue
 
-            # Finalize group: either merge into 1 MP4 or store directly
+            # Finalize group: remux/merge into a clean seekable +faststart MP4
             final_mp4_path = os.path.join(job_dir, f"out_{g_idx}.mp4")
-            merged_ok = False
-            if grp["merge"]:
-                job["phase"] = "merging"
-                job["current_camera"] = cam["name"]
-                merged_ok = await _concat_mp4_files(
-                    [p for p, _, _, _ in downloaded_parts],
-                    final_mp4_path,
-                    job_dir,
-                    cancel_ev,
-                )
-            else:
-                try:
-                    os.replace(downloaded_parts[0][0], final_mp4_path)
-                    merged_ok = True
-                except OSError:
-                    merged_ok = False
+            job["phase"] = "merging"
+            job["current_camera"] = cam["name"]
+            merged_ok = await _concat_mp4_files(
+                [p for p, _, _, _ in downloaded_parts],
+                final_mp4_path,
+                job_dir,
+                cancel_ev,
+            )
 
             if cancel_ev.is_set():
                 for p, _, _, _ in downloaded_parts:
@@ -2308,6 +2507,8 @@ def get_export_job_file(job_id: str, user: Dict[str, Any]) -> Tuple[str, str, st
     job = _get_authorized_export_job(job_id, user)
     if job["status"] != "ready" or not job["file_path"] or not os.path.exists(job["file_path"]):
         raise HTTPException(status_code=400, detail="Файл экспорта ещё не готов")
+    # Refresh TTL on download so an active transfer never expires mid-stream
+    job["finished_at"] = time.time()
     return job["file_path"], job["filename"], job["media_type"]
 
 
@@ -2317,8 +2518,12 @@ def cancel_export_job(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
     task = job.get("task")
     if task and not task.done():
         task.cancel()
-    if job["status"] == "running":
-        job["status"] = "cancelled"
-        job["finished_at"] = time.time()
-    shutil.rmtree(job["job_dir"], ignore_errors=True)
+        if job["status"] == "running":
+            job["status"] = "cancelled"
+            job["finished_at"] = time.time()
+    else:
+        if job["status"] == "running":
+            job["status"] = "cancelled"
+            job["finished_at"] = time.time()
+        shutil.rmtree(job["job_dir"], ignore_errors=True)
     return _serialize_export_job(job)

@@ -1100,7 +1100,8 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
 .perm-matrix-cols {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .perm-pill-cb {
   display: inline-flex;

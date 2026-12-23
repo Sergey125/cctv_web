@@ -899,8 +899,24 @@
     return new Date(y, m - 1, d, parts[0], parts[1], parts[2]).getTime();
   }
 
-  function camSupportsArchiveQuality(cam) {
-    return Boolean(cam && cam.archive_driver === "devline");
+  function buildQualitySelectHtml(idAttr = "") {
+    const idPart = idAttr ? `id="${idAttr}"` : "";
+    if (canHd()) {
+      return `
+        <select name="quality" ${idPart}>
+          <option value="main" selected>${window.CctvI18n.t("Исходное / HD (без перекодирования)", "Original / HD (no re-encoding)")}</option>
+          <option value="720p">${window.CctvI18n.t("720p (среднее, меньше размер)", "720p (balanced, smaller size)")}</option>
+          <option value="sub">${window.CctvI18n.t("SD / 480p (компактное)", "SD / 480p (compact)")}</option>
+          <option value="360p">${window.CctvI18n.t("360p (минимальный размер)", "360p (smallest size)")}</option>
+        </select>
+      `;
+    }
+    return `
+      <select name="quality" ${idPart}>
+        <option value="sub" selected>${window.CctvI18n.t("SD / 480p (компактное)", "SD / 480p (compact)")}</option>
+        <option value="360p">${window.CctvI18n.t("360p (минимальный размер)", "360p (smallest size)")}</option>
+      </select>
+    `;
   }
 
   function parseDownloadMode(modeVal) {
@@ -960,7 +976,6 @@
 
     const preselected = canClip ? [cam.id] : [dlCams[0].id];
     const camChecklistHtml = buildBatchCameraListHtml(dlCams, preselected);
-    const camById = new Map(dlCams.map((c) => [c.id, c]));
 
     let pollTimer = null;
     let modalAlive = true;
@@ -972,21 +987,11 @@
       }
     };
 
-    const clipQualityHtml =
-      cam && camSupportsArchiveQuality(cam) && canHd()
-        ? `<label>${window.CctvI18n.t("Качество", "Quality")}
-             <select name="quality">
-               <option value="main" selected>${window.CctvI18n.t("HD (основной поток)", "HD (main stream)")}</option>
-               <option value="sub">${window.CctvI18n.t("SD (субпоток)", "SD (substream)")}</option>
-             </select>
-           </label>`
-        : cam && camSupportsArchiveQuality(cam)
-        ? `<label>${window.CctvI18n.t("Качество", "Quality")}
-             <input type="text" value="${window.CctvI18n.t("SD (по правам доступа)", "SD (per permissions)")}" disabled />
-           </label>`
-        : `<label>${window.CctvI18n.t("Качество", "Quality")}
-             <input type="text" value="${window.CctvI18n.t("Исходное качество регистратора (MP4)", "Original recorder quality (MP4)")}" disabled />
-           </label>`;
+    const clipQualityHtml = `
+      <label>${window.CctvI18n.t("Качество видео", "Video quality")}
+        ${buildQualitySelectHtml("clip-quality-sel")}
+      </label>
+    `;
 
     const clipPanelHtml = canClip
       ? `
@@ -1090,12 +1095,8 @@
               <option value="chunks_30">${window.CctvI18n.t("Фрагментами по 30 минут", "Split every 30 minutes")}</option>
             </select>
           </label>
-          <label id="batch-quality-wrap">${window.CctvI18n.t("Качество (если доступно)", "Quality (if available)")}
-            <select name="quality" id="batch-quality-sel">
-              <option value="main" selected>${window.CctvI18n.t("HD (основной поток)", "HD (main stream)")}</option>
-              <option value="sub">${window.CctvI18n.t("SD (меньше размер)", "SD (smaller size)")}</option>
-            </select>
-            <input type="text" id="batch-quality-fixed" class="hidden" disabled />
+          <label id="batch-quality-wrap">${window.CctvI18n.t("Качество видео", "Video quality")}
+            ${buildQualitySelectHtml("batch-quality-sel")}
           </label>
         </div>
         <p class="muted small-text" style="margin-top:4px">
@@ -1380,17 +1381,12 @@
             }
 
             const durSec = Math.round((msTo - msFrom) / 1000);
-            const modeSpec = parseDownloadMode(String(fd.get("mode") || "per_camera"));
-            const q = canHd() ? String(fd.get("quality") || "main") : "sub";
-
-            // Fast direct MP4 download when single-file mode on same day <= 30 min
-            if (modeSpec.merge_mode !== "chunks" && dFrom === dTo && durSec >= 5 && durSec <= 1800) {
-              const url = `/api/archive/${cam.id}/download?start=${encodeURIComponent(`${dFrom}T${tFrom}`)}&duration=${durSec}&quality=${q}`;
-              triggerBrowserDownload(url);
-              closeModal();
-              toast(window.CctvI18n.t("Скачивание MP4 началось...", "MP4 download started..."));
+            if (durSec < 5) {
+              alert(window.CctvI18n.t("Минимальная длительность выгрузки — 5 секунд", "Minimum export duration is 5 seconds"));
               return;
             }
+            const modeSpec = parseDownloadMode(String(fd.get("mode") || "per_camera"));
+            const q = String(fd.get("quality") || (canHd() ? "main" : "sub"));
 
             await launchExportJob(
               {
@@ -1416,24 +1412,10 @@
         const timeFromEl = body.querySelector("#batch-time-from");
         const timeToEl = body.querySelector("#batch-time-to");
         const batchQSel = body.querySelector("#batch-quality-sel");
-        const batchQFixed = body.querySelector("#batch-quality-fixed");
 
         const syncBatchCamSelection = () => {
           const checkedIds = Array.from(body.querySelectorAll(".batch-cam-cb:checked")).map((cb) => Number(cb.value));
           if (cntEl) cntEl.textContent = String(checkedIds.length);
-          const anySupportsQ = checkedIds.some((id) => camSupportsArchiveQuality(camById.get(id)));
-          if (anySupportsQ && canHd()) {
-            batchQSel.classList.remove("hidden");
-            batchQSel.disabled = false;
-            batchQFixed.classList.add("hidden");
-          } else {
-            batchQSel.classList.add("hidden");
-            batchQSel.disabled = true;
-            batchQFixed.classList.remove("hidden");
-            batchQFixed.value = anySupportsQ
-              ? window.CctvI18n.t("SD (по правам доступа)", "SD (per permissions)")
-              : window.CctvI18n.t("Исходное качество регистратора", "Original recorder quality");
-          }
         };
         body.querySelectorAll(".batch-cam-cb").forEach((cb) => (cb.onchange = syncBatchCamSelection));
         syncBatchCamSelection();
@@ -1489,7 +1471,7 @@
           }
           const fd = new FormData(e.target);
           const modeSpec = parseDownloadMode(String(fd.get("mode") || "per_day"));
-          const q = canHd() && !batchQSel.disabled ? String(batchQSel.value || "main") : (canHd() ? "main" : "sub");
+          const q = String(batchQSel ? batchQSel.value : (canHd() ? "main" : "sub"));
           await launchExportJob(
             {
               camera_ids: selectedIds,

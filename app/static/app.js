@@ -3280,13 +3280,17 @@
       const roleObj = u.custom_role_id ? state.adminRoles.find((r) => r.id === u.custom_role_id) : null;
       const roleArchCnt = roleObj && Array.isArray(roleObj.archive_camera_ids) ? roleObj.archive_camera_ids.length : 0;
       const userArchCnt = Array.isArray(u.archive_camera_ids) ? u.archive_camera_ids.length : 0;
+      const totalDlCnt = new Set([
+        ...((roleObj && Array.isArray(roleObj.download_camera_ids) ? roleObj.download_camera_ids : [])),
+        ...(Array.isArray(u.download_camera_ids) ? u.download_camera_ids : []),
+      ]).size;
 
       const accessText =
         u.role === "admin"
           ? window.CctvI18n.t("<span class=\"badge blue\">Все камеры + архив</span>", "<span class=\"badge blue\">All cameras + archive</span>")
           : roleObj
-          ? `<span class="badge blue">${window.CctvI18n.t("Роль:", "Role:")} ${roleObj.camera_ids.length} ${window.CctvI18n.t("кам.", "cameras")}</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} ${window.CctvI18n.t("доп.", "extra")}</span>` : ""}${roleArchCnt + userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${new Set([...(roleObj.archive_camera_ids || []), ...(u.archive_camera_ids || [])]).size}</span>` : ""}`
-          : `<span class="badge gray">${u.camera_ids.length} ${window.CctvI18n.t("из", "of")} ${state.adminCameras.length}</span>${userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${userArchCnt}</span>` : ""}`;
+          ? `<span class="badge blue">${window.CctvI18n.t("Роль:", "Role:")} ${roleObj.camera_ids.length} ${window.CctvI18n.t("кам.", "cameras")}</span>${u.camera_ids.length ? ` <span class="badge gray">+${u.camera_ids.length} ${window.CctvI18n.t("доп.", "extra")}</span>` : ""}${roleArchCnt + userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${new Set([...(roleObj.archive_camera_ids || []), ...(u.archive_camera_ids || [])]).size}</span>` : ""}${totalDlCnt > 0 ? ` <span class="badge green" title="${window.CctvI18n.t("Камеры с правом скачивания", "Cameras with download permission")}">⬇ ${totalDlCnt}</span>` : ""}`
+          : `<span class="badge gray">${u.camera_ids.length} ${window.CctvI18n.t("из", "of")} ${state.adminCameras.length}</span>${userArchCnt > 0 ? ` <span class="badge cyan">${window.CctvI18n.t("Архив:", "Archive:")} ${userArchCnt}</span>` : ""}${totalDlCnt > 0 ? ` <span class="badge green" title="${window.CctvI18n.t("Камеры с правом скачивания", "Cameras with download permission")}">⬇ ${totalDlCnt}</span>` : ""}`;
 
       const effHd = u.role === "admin" || (roleObj ? roleObj.allow_hd : u.allow_hd);
       const effRen = u.role === "admin" ? "global" : roleObj ? roleObj.rename_mode : u.rename_mode;
@@ -3346,8 +3350,10 @@
         ? (u.last_login_at
             ? `${window.CctvI18n.t("Вход:", "Login:")} ${fmtLocalDateTime(u.last_login_at)}`
             : window.CctvI18n.t("Сейчас активен", "Active now"))
-        : (u.last_login_at || u.last_seen_at
-            ? `${window.CctvI18n.t("Был:", "Seen:")} ${fmtRelativeSeen(u.last_seen_at || u.last_login_at)}`
+        : (u.last_login_at
+            ? `${window.CctvI18n.t("Вход:", "Login:")} ${fmtLocalDateTime(u.last_login_at)}`
+            : u.last_seen_at
+            ? `${window.CctvI18n.t("Был:", "Seen:")} ${fmtRelativeSeen(u.last_seen_at)}`
             : window.CctvI18n.t("Не заходил", "Never signed in"));
       const activityCell = `
         <div class="user-activity-cell" title="${esc(activityTip)}">

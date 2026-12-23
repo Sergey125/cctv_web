@@ -265,7 +265,7 @@ class ArchiveExportJobRequest(BaseModel):
     time_from: str = Field(default="00:00:00", min_length=5, max_length=8)
     date_to: str = Field(min_length=10, max_length=10)
     time_to: str = Field(default="23:59:59", min_length=5, max_length=8)
-    quality: str = Field(default="main", pattern="^(main|sub)$")
+    quality: str = Field(default="main", pattern="^(main|720p|sub|480p|360p)$")
     chunk_minutes: int = Field(default=0, ge=0, le=30)
     merge_mode: str = Field(default="per_day", pattern="^(per_day|per_camera|chunks)$")
 
@@ -931,6 +931,15 @@ async def archive_stream(
     )
 
 
+def _enforce_download_quality(quality: str, can_hd: bool) -> str:
+    q = (quality or "main").strip().lower()
+    if q not in ("main", "720p", "sub", "480p", "360p"):
+        q = "main"
+    if not can_hd and q in ("main", "720p"):
+        return "sub"
+    return q
+
+
 @app.get("/api/archive/{camera_id}/download")
 async def archive_download(
     camera_id: int,
@@ -942,7 +951,7 @@ async def archive_download(
 ):
     cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id, require_download=True)
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
-    eff_q = quality if can_hd else "sub"
+    eff_q = _enforce_download_quality(quality, can_hd)
     return build_archive_stream_response(
         rec,
         plain_pass,
@@ -988,7 +997,7 @@ async def create_archive_export_job(body: ArchiveExportJobRequest, user=Depends(
         cameras_data.append({"cam": cam, "rec": rec, "plain_pass": plain_pass})
 
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
-    eff_q = body.quality if can_hd else "sub"
+    eff_q = _enforce_download_quality(body.quality, can_hd)
     eff_mode = body.merge_mode
     if body.chunk_minutes > 0 and eff_mode == "per_day":
         eff_mode = "chunks"
@@ -2114,6 +2123,8 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
             conn.execute("UPDATE users SET custom_role_id = ? WHERE id = ?", (body.custom_role_id, user_id))
         if body.is_active is not None:
             conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
+            if not body.is_active:
+                mark_user_offline(user_id)
         if body.allow_hd is not None:
             conn.execute("UPDATE users SET allow_hd = ? WHERE id = ?", (1 if body.allow_hd else 0, user_id))
         if body.rename_mode is not None:
@@ -2159,6 +2170,7 @@ def admin_delete_user(user_id: int, current_admin=Depends(require_admin)):
         cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Пользователь не найден")
+    mark_user_offline(user_id)
     return {"ok": True}
 
 

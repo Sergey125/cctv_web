@@ -88,9 +88,11 @@ def create_session_token(
         with get_db() as conn:
             row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
             password_hash = row["password_hash"] if row else ""
+    now_i = int(time.time())
     payload = {
         "uid": user_id,
-        "exp": int(time.time()) + ttl,
+        "iat": now_i,
+        "exp": now_i + ttl,
         "pw": _password_fingerprint(password_hash),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
@@ -180,6 +182,21 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         expected_pw = _password_fingerprint(user.pop("password_hash", ""))
         if not token_pw or not hmac.compare_digest(str(token_pw), expected_pw):
             return None
+        # Enforce updated session TTL dynamically on sessions issued with 'iat'
+        tok_iat = payload.get("iat")
+        if tok_iat is not None:
+            if user["role"] != "admin" and user.get("custom_role_id"):
+                if user.get("session_ttl_override") is not None:
+                    eff_mins = int(user["session_ttl_override"])
+                elif user.get("role_session_ttl_minutes") is not None:
+                    eff_mins = int(user["role_session_ttl_minutes"])
+                else:
+                    eff_mins = int(user.get("session_ttl_minutes") if user.get("session_ttl_minutes") is not None else 10080)
+            else:
+                eff_mins = int(user.get("session_ttl_minutes") if user.get("session_ttl_minutes") is not None else 10080)
+            eff_ttl_sec = 60 * 60 * 24 * 365 if eff_mins <= 0 else max(60, eff_mins * 60)
+            if int(tok_iat) + eff_ttl_sec < int(time.time()):
+                return None
         # Compute effective feature permissions
         if user["role"] == "admin":
             user["allow_hd"] = 1
