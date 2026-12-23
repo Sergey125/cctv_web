@@ -65,10 +65,22 @@ jobs:
             test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' cctv-web-smoke:local)" = "$SMOKE_PLATFORM"
             "${compose[@]}" pull go2rtc
             "${compose[@]}" up -d --pull never
-            base="http://127.0.0.1:8080"
-            curl --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 "$base/" -o /dev/null
-            curl -fsS "$base/api/version" | python3 -c 'import json, os, sys; assert json.load(sys.stdin)["version"] == os.environ["EXPECTED_VERSION"]'
-            curl -fsS "$base/api/auth/setup-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["needs_setup"] is True'
+            base_https="https://127.0.0.1:8443"
+            # Verify HTTPS works and returns strict security headers
+            curl -k --fail --silent --show-error --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 "$base_https/" -D /tmp/hdrs.txt -o /dev/null
+            grep -qi "^content-security-policy:" /tmp/hdrs.txt
+            grep -qi "^strict-transport-security:" /tmp/hdrs.txt
+            grep -qi "^x-frame-options: DENY" /tmp/hdrs.txt
+            # Verify plaintext HTTP redirects 308 -> HTTPS and never serves app/API
+            http_code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080/")
+            test "$http_code" = "308"
+            # Verify OpenAPI docs are disabled
+            docs_code=$(curl -k -s -o /dev/null -w "%{http_code}" "$base_https/docs")
+            test "$docs_code" = "404"
+            # Verify version, setup-status, non-root runtime uid=1000, ffmpeg & go2rtc
+            curl -k -fsS "$base_https/api/version" | python3 -c 'import json, os, sys; assert json.load(sys.stdin)["version"] == os.environ["EXPECTED_VERSION"]'
+            curl -k -fsS "$base_https/api/auth/setup-status" | python3 -c 'import json, sys; assert json.load(sys.stdin)["needs_setup"] is True'
+            "${compose[@]}" exec -T web python -c 'import os; uids=[int(l.split()[1]) for l in open("/proc/1/status") if l.startswith("Uid:")]; assert uids and uids[0] == 1000, f"expected uid 1000, got {uids}"'
             "${compose[@]}" exec -T web ffmpeg -version
             "${compose[@]}" exec -T web python -c 'import urllib.request; urllib.request.urlopen("http://go2rtc:1984/api/streams", timeout=10).read()'
             cleanup

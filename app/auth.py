@@ -78,22 +78,44 @@ def _password_fingerprint(password_hash: Optional[str]) -> str:
     return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
 
 
+def revoke_user_sessions(user_id: int) -> None:
+    """Immediately invalidate all active session cookies for a user."""
+    uid = int(user_id)
+    mark_user_offline(uid)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                (uid,),
+            )
+    except Exception:
+        pass
+
+
 def create_session_token(
     user_id: int,
     ttl_seconds: Optional[int] = None,
     password_hash: Optional[str] = None,
+    token_version: Optional[int] = None,
 ) -> str:
     ttl = SESSION_TTL_SECONDS if ttl_seconds is None else max(60, int(ttl_seconds))
-    if password_hash is None:
+    if password_hash is None or token_version is None:
         with get_db() as conn:
-            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
-            password_hash = row["password_hash"] if row else ""
+            row = conn.execute(
+                "SELECT password_hash, COALESCE(token_version, 1) AS token_version FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if password_hash is None:
+                password_hash = row["password_hash"] if row else ""
+            if token_version is None:
+                token_version = int(row["token_version"]) if row else 1
     now_i = int(time.time())
     payload = {
         "uid": user_id,
         "iat": now_i,
         "exp": now_i + ttl,
         "pw": _password_fingerprint(password_hash),
+        "tv": int(token_version),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
@@ -160,8 +182,8 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.first_name, u.last_name, u.password_hash, u.role, u.custom_role_id, u.is_active,
-                   u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.archive_override,
-                   u.session_ttl_minutes, u.session_ttl_override, u.created_at,
+                   u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.allow_audit_log, u.archive_override,
+                   u.session_ttl_minutes, u.session_ttl_override, COALESCE(u.token_version, 1) AS token_version, u.created_at,
                    r.name AS custom_role_name,
                    r.allow_hd AS role_allow_hd,
                    r.rename_mode AS role_rename_mode,
@@ -169,6 +191,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
                    r.allow_fullscreen AS role_allow_fullscreen,
                    r.allow_archive AS role_allow_archive,
                    r.allow_archive_download AS role_allow_archive_download,
+                   r.allow_audit_log AS role_allow_audit_log,
                    r.session_ttl_minutes AS role_session_ttl_minutes
             FROM users u
             LEFT JOIN roles r ON r.id = u.custom_role_id
@@ -181,6 +204,10 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             return None
         expected_pw = _password_fingerprint(user.pop("password_hash", ""))
         if not token_pw or not hmac.compare_digest(str(token_pw), expected_pw):
+            return None
+        cur_tv = int(user.pop("token_version", 1) or 1)
+        tok_tv = int(payload.get("tv", 1) or 1)
+        if tok_tv != cur_tv:
             return None
         # Enforce updated session TTL dynamically on sessions issued with 'iat'
         tok_iat = payload.get("iat")
@@ -205,11 +232,13 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["allow_fullscreen"] = 1
             user["allow_archive"] = 1
             user["allow_archive_download"] = 1
+            user["allow_audit_log"] = 1
         elif user.get("custom_role_id") and user.get("custom_role_name"):
             user["allow_hd"] = user["role_allow_hd"]
             user["rename_mode"] = user["role_rename_mode"]
             user["allow_reorder"] = user["role_allow_reorder"]
             user["allow_fullscreen"] = user["role_allow_fullscreen"]
+            user["allow_audit_log"] = 1 if user.get("role_allow_audit_log") else 0
             if user.get("session_ttl_override") is not None:
                 user["session_ttl_minutes"] = user["session_ttl_override"]
             else:
@@ -224,6 +253,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         else:
             user["allow_reorder"] = 1
             user["allow_fullscreen"] = 1
+            user["allow_audit_log"] = 1 if user.get("allow_audit_log") else 0
             ov = user.get("archive_override")
             if ov is not None:
                 user["allow_archive"] = 1 if int(ov) >= 1 else 0
@@ -238,6 +268,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             "role_allow_fullscreen",
             "role_allow_archive",
             "role_allow_archive_download",
+            "role_allow_audit_log",
             "role_session_ttl_minutes",
         ):
             user.pop(k, None)
@@ -258,6 +289,15 @@ def require_admin(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str,
     if user["role"] != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав (нужна роль admin)")
     return user
+
+
+def require_audit_access(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user["role"] == "admin" or bool(user.get("allow_audit_log")):
+        return user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Недостаточно прав для просмотра журнала безопасности",
+    )
 
 
 def user_can_view_camera(user: Dict[str, Any], camera_id: int) -> bool:

@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=32" />
+  <link rel="stylesheet" href="/static/style.css?v=33" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -38,15 +38,15 @@
             <input type="text" id="setup-last-name" placeholder="Иванов" />
           </label>
         </div>
-        <label>Пароль (минимум 4 символа)
+        <label>Пароль (минимум 6 символов)
           <div class="password-wrap">
-            <input type="password" id="setup-password" minlength="4" maxlength="128" autocomplete="new-password" required />
+            <input type="password" id="setup-password" minlength="6" maxlength="128" autocomplete="new-password" required />
             <button type="button" class="pass-eye-btn" title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
           </div>
         </label>
         <label>Повторите пароль
           <div class="password-wrap">
-            <input type="password" id="setup-password2" minlength="4" maxlength="128" autocomplete="new-password" required />
+            <input type="password" id="setup-password2" minlength="6" maxlength="128" autocomplete="new-password" required />
             <button type="button" class="pass-eye-btn" title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
           </div>
         </label>
@@ -340,6 +340,7 @@
           <button class="tab-btn" data-admin-tab="cameras">Камеры</button>
           <button class="tab-btn" data-admin-tab="roles">Роли</button>
           <button class="tab-btn" data-admin-tab="users">Пользователи и права</button>
+          <button class="tab-btn" data-admin-tab="security">Безопасность</button>
           <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn small" id="btn-export-settings" title="Скачать резервную копию всех настроек (JSON)">Выгрузить настройки</button>
             <button class="btn small" id="btn-import-settings" title="Восстановить настройки из JSON-файла">Загрузить настройки</button>
@@ -425,6 +426,64 @@
             </table>
           </div>
         </section>
+
+        <!-- Security & Audit Tab -->
+        <section id="admin-tab-security" class="admin-panel hidden">
+          <div class="panel-header">
+            <h2>Безопасность и журнал событий</h2>
+            <button class="btn small" id="btn-refresh-security" title="Обновить статус защиты и журнал">↻ Обновить</button>
+          </div>
+          <div id="security-status-grid" class="sec-status-grid"></div>
+          <h3 style="margin:18px 0 8px;font-size:14px">Онлайн-активность пользователей</h3>
+          <div id="admin-sec-online-strip" class="sec-online-strip"></div>
+          <h3 style="margin:18px 0 10px;font-size:14px">Журнал безопасности (последние события)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Пользователь</th>
+                  <th>IP</th>
+                  <th>Событие</th>
+                  <th>Объект</th>
+                  <th>Статус</th>
+                  <th>Детали</th>
+                </tr>
+              </thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- Read-only Security & Audit Panel for non-admin users with allow_audit_log -->
+      <div id="auditor-settings" class="hidden" style="margin-top:16px">
+        <section class="admin-panel">
+          <div class="panel-header">
+            <h2>Безопасность и журнал событий (только просмотр)</h2>
+            <button class="btn small" id="btn-refresh-auditor-security" title="Обновить статус защиты и журнал">↻ Обновить</button>
+          </div>
+          <div id="auditor-security-status-grid" class="sec-status-grid"></div>
+          <h3 style="margin:18px 0 8px;font-size:14px">Онлайн-активность пользователей</h3>
+          <div id="auditor-sec-online-strip" class="sec-online-strip"></div>
+          <h3 style="margin:18px 0 10px;font-size:14px">Журнал безопасности (последние события)</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Время</th>
+                  <th>Пользователь</th>
+                  <th>IP</th>
+                  <th>Событие</th>
+                  <th>Объект</th>
+                  <th>Статус</th>
+                  <th>Детали</th>
+                </tr>
+              </thead>
+              <tbody id="auditor-audit-tbody"></tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </main>
   </div>
@@ -443,9 +502,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=7"></script>
+  <script src="/static/i18n.js?v=8"></script>
   <script src="/static/player.js?v=29"></script>
-  <script src="/static/archive.js?v=39"></script>
-  <script src="/static/app.js?v=43"></script>
+  <script src="/static/archive.js?v=40"></script>
+  <script src="/static/app.js?v=44"></script>
 </body>
 </html>

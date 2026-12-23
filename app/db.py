@@ -258,6 +258,7 @@ def init_db():
                 allow_fullscreen INTEGER NOT NULL DEFAULT 1,
                 allow_archive INTEGER NOT NULL DEFAULT 0,
                 allow_archive_download INTEGER NOT NULL DEFAULT 0,
+                allow_audit_log INTEGER NOT NULL DEFAULT 0,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -283,11 +284,13 @@ def init_db():
                 rename_mode TEXT NOT NULL DEFAULT 'none',
                 allow_archive INTEGER NOT NULL DEFAULT 0,
                 allow_archive_download INTEGER NOT NULL DEFAULT 0,
+                allow_audit_log INTEGER NOT NULL DEFAULT 0,
                 archive_override INTEGER DEFAULT NULL,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 session_ttl_override INTEGER DEFAULT NULL,
                 last_login_at TEXT DEFAULT NULL,
                 last_seen_at TEXT DEFAULT NULL,
+                token_version INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -358,6 +361,20 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_archive_event_cache_cam_date
                 ON archive_event_cache(camera_id, event_date);
+
+            CREATE TABLE IF NOT EXISTS security_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL DEFAULT (datetime('now')),
+                user_id INTEGER DEFAULT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ok',
+                detail TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_security_audit_ts
+                ON security_audit_log(ts DESC);
             """
         )
 
@@ -387,6 +404,10 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT NULL")
         if "last_seen_at" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN last_seen_at TEXT DEFAULT NULL")
+        if "token_version" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        if "allow_audit_log" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN allow_audit_log INTEGER NOT NULL DEFAULT 0")
 
         role_cols = {r[1] for r in conn.execute("PRAGMA table_info(roles)").fetchall()}
         if "session_ttl_minutes" not in role_cols:
@@ -395,6 +416,10 @@ def init_db():
             conn.execute("ALTER TABLE roles ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
         if "allow_archive_download" not in role_cols:
             conn.execute("ALTER TABLE roles ADD COLUMN allow_archive_download INTEGER NOT NULL DEFAULT 0")
+        added_role_audit_col = False
+        if "allow_audit_log" not in role_cols:
+            conn.execute("ALTER TABLE roles ADD COLUMN allow_audit_log INTEGER NOT NULL DEFAULT 0")
+            added_role_audit_col = True
 
         rec_cols = {r[1] for r in conn.execute("PRAGMA table_info(recorders)").fetchall()}
         if "archive_support" not in rec_cols:
@@ -446,29 +471,48 @@ def init_db():
                 (
                     "Наблюдатель (SD)",
                     "Только живой просмотр в SD, локальная сетка у себя, без архива",
-                    0, 0, 1, "none", 0, 0, 480,
+                    0, 0, 1, "none", 0, 0, 0, 480,
                 ),
                 (
                     "Охрана (HD + Архив)",
                     "Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя",
-                    1, 0, 1, "none", 1, 0, 720,
+                    1, 0, 1, "none", 1, 0, 0, 720,
                 ),
                 (
                     "Руководитель (Полный + MP4)",
                     "HD, просмотр и экспорт архива в MP4, общая сетка, личные названия камер",
-                    1, 1, 1, "personal", 1, 1, 0,
+                    1, 1, 1, "personal", 1, 1, 0, 0,
+                ),
+                (
+                    "Служба безопасности (Аудит)",
+                    "HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)",
+                    1, 0, 1, "none", 1, 1, 1, 720,
                 ),
             ]
-            for (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, ttl) in starter_roles:
+            for (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, ttl) in starter_roles:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO roles
                         (name, description, allow_hd, allow_reorder, allow_fullscreen,
-                         rename_mode, allow_archive, allow_archive_download, session_ttl_minutes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         rename_mode, allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, ttl),
+                    (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, ttl),
                 )
+        elif added_role_audit_col:
+            # Automatically add the ready-made Security Auditor starter role when upgrading existing DBs
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO roles
+                    (name, description, allow_hd, allow_reorder, allow_fullscreen,
+                     rename_mode, allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes)
+                VALUES (?, ?, 1, 0, 1, 'none', 1, 1, 1, 720)
+                """,
+                (
+                    "Служба безопасности (Аудит)",
+                    "HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)",
+                ),
+            )
 
         # Encrypt any existing plaintext recorder passwords and camera RTSP URLs
         for r in conn.execute("SELECT id, password FROM recorders").fetchall():
@@ -531,5 +575,56 @@ def cleanup_old_event_cache(max_days: int = 14, max_rows: int = 3000) -> None:
                     os.remove(p)
             except OSError:
                 pass
+    except Exception:
+        pass
+
+
+def record_audit_event(
+    action: str,
+    *,
+    user_id: Optional[int] = None,
+    username: str = "",
+    ip: str = "",
+    target: str = "",
+    status: str = "ok",
+    detail: str = "",
+) -> None:
+    """Append a structured security event to SQLite without ever disrupting the request."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO security_audit_log (user_id, username, ip, action, target, status, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    str(username or "")[:64],
+                    str(ip or "")[:64],
+                    str(action or "")[:64],
+                    str(target or "")[:128],
+                    str(status or "ok")[:16],
+                    str(detail or "")[:256],
+                ),
+            )
+    except Exception:
+        pass
+
+
+def cleanup_old_audit_log(max_days: int = 90, max_rows: int = 5000) -> None:
+    """Prune old security audit log rows so SQLite stays compact."""
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "DELETE FROM security_audit_log WHERE ts < datetime('now', ?)",
+                (f"-{int(max_days)} days",),
+            )
+            total = conn.execute("SELECT COUNT(*) FROM security_audit_log").fetchone()[0]
+            if total > max_rows:
+                overflow = total - max_rows
+                conn.execute(
+                    "DELETE FROM security_audit_log WHERE id IN (SELECT id FROM security_audit_log ORDER BY id ASC LIMIT ?)",
+                    (overflow,),
+                )
     except Exception:
         pass

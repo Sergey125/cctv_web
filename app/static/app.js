@@ -317,6 +317,10 @@
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_archive));
   }
 
+  function canViewAudit() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_audit_log));
+  }
+
   function canSaveSharedGrid() {
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_reorder !== 0));
   }
@@ -350,6 +354,8 @@
     const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ").trim();
     $("#current-user-label").textContent = `${fullName || user.username} (${roleLabel})`;
     $("#admin-settings").classList.toggle("hidden", user.role !== "admin");
+    const audSec = $("#auditor-settings");
+    if (audSec) audSec.classList.toggle("hidden", user.role === "admin" || !canViewAudit());
     $("#nav-archive-btn").classList.toggle("hidden", !canUseArchive());
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
@@ -511,11 +517,11 @@
         <label>${window.CctvI18n.t("Текущий пароль", "Current password")}
           ${renderPasswordWrap("current_password", 'autocomplete="current-password" required')}
         </label>
-        <label>${window.CctvI18n.t("Новый пароль (минимум 4 символа)", "New password (at least 4 characters)")}
-          ${renderPasswordWrap("new_password", 'minlength="4" maxlength="128" autocomplete="new-password" required')}
+        <label>${window.CctvI18n.t("Новый пароль (минимум 6 символов)", "New password (at least 6 characters)")}
+          ${renderPasswordWrap("new_password", 'minlength="6" maxlength="128" autocomplete="new-password" required')}
         </label>
         <label>${window.CctvI18n.t("Повторите новый пароль", "Repeat new password")}
-          ${renderPasswordWrap("new_password_confirm", 'minlength="4" maxlength="128" autocomplete="new-password" required')}
+          ${renderPasswordWrap("new_password_confirm", 'minlength="6" maxlength="128" autocomplete="new-password" required')}
         </label>
         <div id="chg-pass-error" class="error-msg hidden"></div>
         <div class="modal-actions">
@@ -601,6 +607,7 @@
       stopTour();
       destroyAllPlayers();
       if (state.user.role === "admin") loadAdminData();
+      else if (canViewAudit()) loadSecurityView("auditor");
     }
   }
 
@@ -2075,6 +2082,7 @@
       const tab = btn.dataset.adminTab;
       $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === tab));
       $$(".admin-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `admin-tab-${tab}`));
+      if (tab === "security") loadSecurityView("admin");
     });
   });
 
@@ -2089,45 +2097,46 @@
 
   $("#btn-export-settings").addEventListener("click", () => {
     openModal(
-      window.CctvI18n.t("Выгрузить настройки (бэкап)", "Export settings (backup)"),
+      window.CctvI18n.t("Выгрузить зашифрованный бэкап", "Export encrypted backup"),
       `
       <form id="export-form">
-        <label class="perm-item" style="margin-bottom:10px">
-          <input type="radio" name="exp_mode" value="nopass" checked />
-          <span><b>${window.CctvI18n.t("Без пароля", "No password")}</b> ${window.CctvI18n.t("— переносимый файл (ключ встроен, восстановление в 1 клик на любом сервере)", "— portable file (key included, one-click restore on any server)")}</span>
+        <p class="muted small-text" style="margin-bottom:12px">
+          ${window.CctvI18n.t("Все пароли регистраторов и RTSP-ссылки шифруются алгоритмом PBKDF2-SHA256 + Fernet. Ключ в файл не сохраняется — при восстановлении потребуется этот пароль.", "All recorder passwords and RTSP URLs are encrypted with PBKDF2-SHA256 + Fernet. The key is never stored inside the file — restoring requires this password.")}
+        </p>
+        <label>${window.CctvI18n.t("Пароль для шифрования бэкапа (мин. 6 символов)", "Backup encryption password (min. 6 characters)")}
+          ${renderPasswordWrap("backup_pass", `id="export-pass-input" minlength="6" maxlength="128" autocomplete="new-password" required placeholder="${window.CctvI18n.t("Минимум 6 символов", "At least 6 characters")}"`)}
         </label>
-        <label class="perm-item" style="margin-bottom:12px">
-          <input type="radio" name="exp_mode" value="pass" />
-          <span><b>${window.CctvI18n.t("Защитить паролем", "Protect with a password")}</b> ${window.CctvI18n.t("— ключ не сохраняется в файле, при восстановлении потребуется этот пароль", "— key not stored in the file; restore requires this password")}</span>
+        <label>${window.CctvI18n.t("Повторите пароль", "Repeat password")}
+          ${renderPasswordWrap("backup_pass2", `id="export-pass-input2" minlength="6" maxlength="128" autocomplete="new-password" required`)}
         </label>
-        <div id="export-pass-wrap" class="hidden">
-          <label>${window.CctvI18n.t("Пароль для шифрования бэкапа", "Backup encryption password")}
-            ${renderPasswordWrap("backup_pass", `id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="${window.CctvI18n.t("Минимум 4 символа", "At least 4 characters")}"`)}
-          </label>
-        </div>
+        <div id="export-pass-error" class="error-msg hidden"></div>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
-          <button type="submit" class="btn primary">${window.CctvI18n.t("Скачать бэкап", "Download backup")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Скачать зашифрованный бэкап", "Download encrypted backup")}</button>
         </div>
       </form>
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
         wirePasswordEyes(body);
-        const passWrap = body.querySelector("#export-pass-wrap");
         const passInput = body.querySelector("#export-pass-input");
-        body.querySelectorAll('input[name="exp_mode"]').forEach((r) => {
-          r.onchange = () => {
-            const isPass = r.value === "pass" && r.checked;
-            passWrap.classList.toggle("hidden", !isPass);
-            passInput.required = isPass;
-            if (isPass) passInput.focus();
-          };
-        });
+        const passInput2 = body.querySelector("#export-pass-input2");
+        const errEl = body.querySelector("#export-pass-error");
+        passInput.focus();
         body.querySelector("#export-form").onsubmit = async (e) => {
           e.preventDefault();
-          const mode = body.querySelector('input[name="exp_mode"]:checked').value;
-          const pwd = mode === "pass" ? passInput.value : "";
+          errEl.classList.add("hidden");
+          const pwd = passInput.value;
+          if (pwd.length < 6) {
+            errEl.textContent = window.CctvI18n.t("Пароль должен содержать минимум 6 символов", "Password must be at least 6 characters");
+            errEl.classList.remove("hidden");
+            return;
+          }
+          if (pwd !== passInput2.value) {
+            errEl.textContent = window.CctvI18n.t("Пароли не совпадают", "Passwords do not match");
+            errEl.classList.remove("hidden");
+            return;
+          }
           try {
             const res = await fetch("/api/admin/export", {
               method: "POST",
@@ -2135,11 +2144,14 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ password: pwd }),
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+              const d = await res.json().catch(() => null);
+              throw new Error((d && d.detail) || `HTTP ${res.status}`);
+            }
             const blob = await res.blob();
             const disp = res.headers.get("Content-Disposition") || "";
             const m = disp.match(/filename="([^"]+)"/);
-            const fname = m ? m[1] : "cctv-backup.json";
+            const fname = m ? m[1] : "cctv-backup-protected.json";
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");
             a.href = url;
@@ -2147,9 +2159,10 @@
             a.click();
             setTimeout(() => URL.revokeObjectURL(url), 2000);
             closeModal();
-            showToast(mode === "pass" ? window.CctvI18n.t("Защищённый бэкап скачан", "Protected backup downloaded") : window.CctvI18n.t("Переносимый бэкап скачан", "Portable backup downloaded"));
+            showToast(window.CctvI18n.t("Зашифрованный бэкап скачан", "Encrypted backup downloaded"));
           } catch (err) {
-            alert(window.CctvI18n.t("Ошибка выгрузки: ", "Export failed: ") + window.CctvI18n.error(err.message));
+            errEl.textContent = window.CctvI18n.t("Ошибка выгрузки: ", "Export failed: ") + window.CctvI18n.error(err.message);
+            errEl.classList.remove("hidden");
           }
         };
       }
@@ -2203,9 +2216,12 @@
         verEl.textContent = `v${info.current_version}`;
       }
       if (info && info.update_available && info.latest_version) {
-        const href = esc(info.release_url || "https://github.com/Sergey125/cctv_web/releases");
+        const rawUrl = String(info.release_url || "");
+        const safeUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.\-/]+$/.test(rawUrl)
+          ? rawUrl
+          : "https://github.com/Sergey125/cctv_web/releases";
         badgeEl.className = "update-pill available";
-        badgeEl.innerHTML = `${window.CctvI18n.t("Доступно обновление", "Update available")} <a href="${href}" target="_blank" rel="noopener">v${esc(info.latest_version)}</a>`;
+        badgeEl.innerHTML = `${window.CctvI18n.t("Доступно обновление", "Update available")} <a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">v${esc(info.latest_version)}</a>`;
       } else if (info && info.latest_version) {
         badgeEl.className = "update-pill up-to-date";
         badgeEl.textContent = window.CctvI18n.t("Актуальная версия", "Up to date");
@@ -3168,6 +3184,7 @@
           <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? window.CctvI18n.t("HD разрешён", "HD allowed") : window.CctvI18n.t("Только SD", "SD only")}</span>
           <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `${window.CctvI18n.t("Архив:", "Archive:")} ${archCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Без архива", "No archive")}</span>
           ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? `${window.CctvI18n.t("Скачивание:", "Download:")} ${dlCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Только просмотр", "View only")}</span>` : ""}
+          ${r.allow_audit_log ? `<span class="badge purple">${window.CctvI18n.t("Журнал безопасности", "Audit log")}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
           <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? window.CctvI18n.t("Сетка: общая", "Grid: shared") : window.CctvI18n.t("Сетка: только у себя", "Grid: personal only")}</span>
           <span class="badge gray">${window.CctvI18n.t("Сессия:", "Session:")} ${formatTtlLabel(r.session_ttl_minutes)}</span>
@@ -3205,6 +3222,7 @@
       allow_fullscreen: true,
       allow_archive: false,
       allow_archive_download: false,
+      allow_audit_log: false,
       rename_mode: "none",
       session_ttl_minutes: 480,
     },
@@ -3218,6 +3236,7 @@
       allow_fullscreen: true,
       allow_archive: true,
       allow_archive_download: false,
+      allow_audit_log: false,
       rename_mode: "none",
       session_ttl_minutes: 720,
     },
@@ -3231,8 +3250,23 @@
       allow_fullscreen: true,
       allow_archive: true,
       allow_archive_download: true,
+      allow_audit_log: false,
       rename_mode: "personal",
       session_ttl_minutes: 0,
+    },
+    {
+      id: "sec_auditor",
+      label: window.CctvI18n.t("🔐 Служба безопасности (Аудит)", "🔐 Security Officer (Audit)"),
+      name: window.CctvI18n.t("Служба безопасности (Аудит)", "Security Officer (Audit)"),
+      description: window.CctvI18n.t("HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)", "HD, archive & MP4 export, read-only access to security audit log and online users"),
+      allow_hd: true,
+      allow_reorder: false,
+      allow_fullscreen: true,
+      allow_archive: true,
+      allow_archive_download: true,
+      allow_audit_log: true,
+      rename_mode: "none",
+      session_ttl_minutes: 720,
     },
     {
       id: "kiosk_post",
@@ -3244,6 +3278,7 @@
       allow_fullscreen: true,
       allow_archive: false,
       allow_archive_download: false,
+      allow_audit_log: false,
       rename_mode: "none",
       session_ttl_minutes: 0,
     },
@@ -3331,6 +3366,17 @@
               <span class="ui-switch-slider"></span>
             </span>
           </label>
+
+          <label class="perm-switch-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">${window.CctvI18n.t("🔐 Журнал безопасности (Аудит)", "🔐 Security Audit Log")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Просмотр входов, скачиваний и онлайна (без админ-правок)", "Read-only view of logins, downloads and online users")}</span>
+            </span>
+            <span class="ui-switch">
+              <input type="checkbox" name="allow_audit_log" ${r && r.allow_audit_log ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
         </div>
 
         <div class="form-row">
@@ -3384,6 +3430,7 @@
             form.elements.allow_fullscreen.checked = p.allow_fullscreen;
             archCb.checked = p.allow_archive;
             dlCb.checked = p.allow_archive_download;
+            form.elements.allow_audit_log.checked = Boolean(p.allow_audit_log);
             form.elements.rename_mode.value = p.rename_mode;
             form.elements.session_ttl_minutes.value = String(p.session_ttl_minutes);
             syncArchUi();
@@ -3422,6 +3469,7 @@
             allow_fullscreen: fd.get("allow_fullscreen") === "on",
             allow_archive: archCb.checked,
             allow_archive_download: archCb.checked && dlCb.checked,
+            allow_audit_log: fd.get("allow_audit_log") === "on",
             rename_mode: fd.get("rename_mode") || "none",
             session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
             camera_ids: camIds,
@@ -3485,6 +3533,8 @@
         effDl = Boolean(u.allow_archive && u.allow_archive_download);
       }
 
+      const effAudit = u.role === "admin" || (roleObj ? Boolean(roleObj.allow_audit_log) : Boolean(u.allow_audit_log));
+      const auditBadge = effAudit && u.role !== "admin" ? `<span class="badge purple">${window.CctvI18n.t("Аудит", "Audit")}</span>` : "";
       const hdBadge = effHd ? '<span class="badge green">HD</span>' : window.CctvI18n.t("<span class=\"badge gray\">Только SD</span>", "<span class=\"badge gray\">SD only</span>");
       const archBadge = effArch
         ? effDl
@@ -3545,14 +3595,29 @@
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
         <td>${activityCell}</td>
-        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${renBadge} ${ttlBadge}</td>
+        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
           <button class="btn small btn-edit">${window.CctvI18n.t("Права / Изменить", "Permissions / Edit")}</button>
+          ${u.id !== state.user.id ? `<button class="btn small btn-revoke" title="${window.CctvI18n.t("Завершить все активные сессии пользователя", "Revoke all active sessions for this user")}">${window.CctvI18n.t("Выгнать", "Kick")}</button>` : ""}
           ${u.id !== state.user.id ? window.CctvI18n.t("<button class=\"btn small danger btn-del\">Удалить</button>", "<button class=\"btn small danger btn-del\">Delete</button>") : ""}
         </td>
       `;
       tr.querySelector(".btn-edit").onclick = () => openUserModal(u);
+      const revBtn = tr.querySelector(".btn-revoke");
+      if (revBtn) {
+        revBtn.onclick = async () => {
+          if (!confirm(`${window.CctvI18n.t("Завершить все сессии пользователя «", "Revoke all active sessions for “")}${u.username}${window.CctvI18n.t("»?", "”?")}`)) return;
+          try {
+            await api(`/api/admin/users/${u.id}/revoke-sessions`, { method: "POST" });
+            showToast(window.CctvI18n.t("Сессии пользователя завершены", "User sessions revoked"));
+            state.adminUsers = await api("/api/admin/users");
+            renderAdminUsers();
+          } catch (err) {
+            alert(window.CctvI18n.error(err.message));
+          }
+        };
+      }
       const delBtn = tr.querySelector(".btn-del");
       if (delBtn) {
         delBtn.onclick = async () => {
@@ -3568,6 +3633,166 @@
       }
       tbody.appendChild(tr);
     }
+  }
+
+  const AUDIT_ACTION_LABELS = {
+    initial_setup: ["Первичная настройка", "Initial setup"],
+    setup_import: ["Восстановление бэкапа", "Setup backup import"],
+    login_ok: ["Вход в систему", "Sign in"],
+    login_fail: ["Неудачный вход", "Failed sign in"],
+    login_locked: ["Блокировка перебора", "Brute-force lockout"],
+    logout: ["Выход", "Sign out"],
+    password_change: ["Смена пароля", "Password changed"],
+    sessions_revoked: ["Сброс сессий", "Sessions revoked"],
+    user_create: ["Создан пользователь", "User created"],
+    user_update: ["Изменён пользователь", "User updated"],
+    user_delete: ["Удалён пользователь", "User deleted"],
+    recorder_create: ["Добавлен регистратор", "Recorder added"],
+    recorder_update: ["Изменён регистратор", "Recorder updated"],
+    recorder_delete: ["Удалён регистратор", "Recorder deleted"],
+    camera_create: ["Добавлена камера", "Camera added"],
+    camera_update: ["Изменена камера", "Camera updated"],
+    archive_download: ["Скачивание архива", "Archive clip download"],
+    archive_export: ["Пакетная выгрузка архива", "Batch archive export"],
+    backup_export: ["Экспорт бэкапа", "Backup exported"],
+    backup_import: ["Импорт бэкапа", "Backup imported"],
+  };
+
+  async function loadSecurityView(mode = "admin") {
+    if (!state.user || !canViewAudit()) return;
+    const isAud = mode === "auditor";
+    const gridEl = $(isAud ? "#auditor-security-status-grid" : "#security-status-grid");
+    const onlineEl = $(isAud ? "#auditor-sec-online-strip" : "#admin-sec-online-strip");
+    const tbody = $(isAud ? "#auditor-audit-tbody" : "#audit-tbody");
+    if (!gridEl || !tbody) return;
+    try {
+      const [sec, logs, onlineUsers] = await Promise.all([
+        api("/api/admin/security-status"),
+        api("/api/admin/audit-log?limit=150"),
+        api("/api/security/online-users").catch(() => []),
+      ]);
+      const checks = [
+        {
+          title: window.CctvI18n.t("Шифрование HTTPS / WSS", "HTTPS / WSS Encryption"),
+          ok: Boolean(sec.https_active && sec.https_enforced),
+          badge: sec.https_active ? "TLS" : "HTTP",
+          sub: sec.https_enforced
+            ? window.CctvI18n.t("Весь трафик клиент-сервер шифруется, HTTP заблокирован", "All client-server traffic encrypted, HTTP redirected")
+            : window.CctvI18n.t("Рекомендуется включить HTTPS_ENABLED=1", "Enable HTTPS_ENABLED=1"),
+        },
+        {
+          title: window.CctvI18n.t("Cookie сессии", "Session Cookies"),
+          ok: Boolean(sec.secure_cookies),
+          badge: sec.secure_cookies ? "Secure + HttpOnly" : "HttpOnly",
+          sub: window.CctvI18n.t("HMAC-SHA256 + SameSite=Lax + отзыв сессий", "HMAC-SHA256 + SameSite=Lax + revocation"),
+        },
+        {
+          title: window.CctvI18n.t("Изоляция контейнера", "Container Isolation"),
+          ok: Boolean(sec.non_root_runtime),
+          badge: sec.non_root_runtime ? `uid=${sec.runtime_uid}` : "root",
+          sub: sec.non_root_runtime
+            ? window.CctvI18n.t("Приложение работает без прав root", "Running as unprivileged user")
+            : window.CctvI18n.t("Запущено от root", "Running as root"),
+        },
+        {
+          title: window.CctvI18n.t("CSP / CSRF / WS Origin", "CSP / CSRF / WS Origin"),
+          ok: Boolean(sec.csp_enabled && sec.csrf_origin_guard && sec.ws_origin_guard),
+          badge: window.CctvI18n.t("Активно", "Active"),
+          sub: window.CctvI18n.t("script-src 'self', X-Frame-Options: DENY, Swagger скрыт", "script-src 'self', X-Frame-Options: DENY, Swagger hidden"),
+        },
+        {
+          title: window.CctvI18n.t("Зашифрованные бэкапы", "Encrypted Backups"),
+          ok: Boolean(sec.encrypted_backups_only),
+          badge: "PBKDF2 + Fernet",
+          sub: window.CctvI18n.t("Ключи и пароли никогда не сохраняются открыто", "Keys & passwords are never exported in plaintext"),
+        },
+        {
+          title: window.CctvI18n.t("Ошибки входа (24ч)", "Failed Logins (24h)"),
+          ok: Number(sec.fails_24h || 0) < 5 && Number(sec.active_lockouts || 0) === 0,
+          badge: `${sec.fails_24h || 0}`,
+          sub: `${window.CctvI18n.t("Блокировок сейчас:", "Active lockouts:")} ${sec.active_lockouts || 0}`,
+        },
+      ];
+      gridEl.innerHTML = checks
+        .map(
+          (c) => `
+          <div class="sec-check-card ${c.ok ? "ok" : "warn"}">
+            <div class="sec-check-head">
+              <span>${esc(c.title)}</span>
+              <span class="badge ${c.ok ? "green" : "amber"}">${esc(c.badge)}</span>
+            </div>
+            <div class="sec-check-sub">${esc(c.sub)}</div>
+          </div>`
+        )
+        .join("");
+
+      if (onlineEl) {
+        if (!onlineUsers || onlineUsers.length === 0) {
+          onlineEl.innerHTML = `<span class="muted small-text">—</span>`;
+        } else {
+          onlineEl.innerHTML = onlineUsers
+            .map((u) => {
+              const on = Boolean(u.is_online);
+              const full = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
+              const sub = u.last_login_at
+                ? `${window.CctvI18n.t("Вход:", "Login:")} ${fmtLocalDateTime(u.last_login_at)}`
+                : window.CctvI18n.t("Не заходил", "Never");
+              return `
+                <div class="sec-online-chip ${on ? "online" : ""}" title="${esc(full || u.username)} — ${esc(sub)}">
+                  <span class="user-online-pill ${on ? "online" : "offline"}"><i class="u-dot"></i>${on ? window.CctvI18n.t("Онлайн", "Online") : window.CctvI18n.t("Офлайн", "Offline")}</span>
+                  <b>${esc(u.username)}</b>
+                  <span class="muted">${esc(sub)}</span>
+                </div>`;
+            })
+            .join("");
+        }
+      }
+
+      tbody.innerHTML = "";
+      if (!logs || logs.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center">${window.CctvI18n.t("Событий пока нет", "No audit events yet")}</td></tr>`;
+        return;
+      }
+      for (const ev of logs) {
+        const pair = AUDIT_ACTION_LABELS[ev.action];
+        const actLabel = pair ? window.CctvI18n.t(pair[0], pair[1]) : ev.action;
+        const stCls = ev.status === "ok" ? "green" : ev.status === "denied" ? "amber" : "red";
+        const stText =
+          ev.status === "ok"
+            ? "OK"
+            : ev.status === "denied"
+            ? window.CctvI18n.t("Блок", "Denied")
+            : window.CctvI18n.t("Ошибка", "Fail");
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td style="white-space:nowrap;font-variant-numeric:tabular-nums">${esc(fmtLocalDateTime(ev.ts, true))}</td>
+          <td><b>${ev.username ? esc(ev.username) : '<span class="muted">—</span>'}</b></td>
+          <td style="font-variant-numeric:tabular-nums">${esc(ev.ip || "—")}</td>
+          <td>${esc(actLabel)}</td>
+          <td>${esc(ev.target || "—")}</td>
+          <td><span class="badge ${stCls}">${esc(stText)}</span></td>
+          <td class="audit-detail-cell" title="${esc(ev.detail || "")}">${esc(ev.detail || "—")}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+    } catch (err) {
+      showToast(window.CctvI18n.error(err.message));
+    }
+  }
+
+  const refreshSecBtn = $("#btn-refresh-security");
+  if (refreshSecBtn) {
+    refreshSecBtn.addEventListener("click", () => {
+      loadSecurityView("admin");
+      showToast(window.CctvI18n.t("Журнал безопасности обновлён", "Security log refreshed"));
+    });
+  }
+  const refreshAudSecBtn = $("#btn-refresh-auditor-security");
+  if (refreshAudSecBtn) {
+    refreshAudSecBtn.addEventListener("click", () => {
+      loadSecurityView("auditor");
+      showToast(window.CctvI18n.t("Журнал безопасности обновлён", "Security log refreshed"));
+    });
   }
 
   $("#btn-add-user").addEventListener("click", () => openUserModal(null));
@@ -3619,6 +3844,7 @@
               <span class="badge blue">${r.camera_ids.length} ${window.CctvI18n.t("кам.", "cameras")}</span>
               <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD" : "SD"}</span>
               ${r.allow_archive ? `<span class="badge cyan">${window.CctvI18n.t("Архив", "Archive")}${aCnt ? ` (${aCnt})` : ""}${r.allow_archive_download ? " + MP4" : ""}</span>` : `<span class="badge gray">${window.CctvI18n.t("Без архива", "No archive")}</span>`}
+              ${r.allow_audit_log ? `<span class="badge purple">${window.CctvI18n.t("Аудит", "Audit")}</span>` : ""}
             </div>
           </div>
         `;
@@ -3651,11 +3877,11 @@
           </label>
         </div>
         <div class="form-row">
-          <label>${u ? window.CctvI18n.t("Новый пароль (пусто — не менять)", "New password (leave blank to keep current)") : window.CctvI18n.t("Пароль (мин. 4 символа)", "Password (at least 4 characters)")}
-            ${renderPasswordWrap("password", `${u ? "" : "required"} minlength="4" maxlength="128" autocomplete="new-password"`)}
+          <label>${u ? window.CctvI18n.t("Новый пароль (пусто — не менять)", "New password (leave blank to keep current)") : window.CctvI18n.t("Пароль (мин. 6 символов)", "Password (at least 6 characters)")}
+            ${renderPasswordWrap("password", `${u ? "" : "required"} minlength="6" maxlength="128" autocomplete="new-password"`)}
           </label>
           <label>${u ? window.CctvI18n.t("Повторите новый пароль", "Repeat new password") : window.CctvI18n.t("Повторите пароль", "Repeat password")}
-            ${renderPasswordWrap("password_confirm", `${u ? "" : "required"} minlength="4" maxlength="128" autocomplete="new-password"`)}
+            ${renderPasswordWrap("password_confirm", `${u ? "" : "required"} minlength="6" maxlength="128" autocomplete="new-password"`)}
           </label>
         </div>
         <label id="user-ttl-wrap">${window.CctvI18n.t("Время сессии", "Session duration")}
@@ -3734,6 +3960,17 @@
                 </span>
                 <span class="ui-switch cyan">
                   <input type="checkbox" name="allow_archive_download" id="user-allow-arch-dl" ${u && u.allow_archive_download ? "checked" : ""} />
+                  <span class="ui-switch-slider"></span>
+                </span>
+              </label>
+
+              <label class="perm-switch-card">
+                <span class="perm-switch-info">
+                  <span class="perm-switch-title">${window.CctvI18n.t("🔐 Журнал безопасности (Аудит)", "🔐 Security Audit Log")}</span>
+                  <span class="perm-switch-sub">${window.CctvI18n.t("Просмотр входов, скачиваний и онлайна (только чтение)", "Read-only view of logins, downloads and online users")}</span>
+                </span>
+                <span class="ui-switch">
+                  <input type="checkbox" name="allow_audit_log" ${u && u.allow_audit_log ? "checked" : ""} />
                   <span class="ui-switch-slider"></span>
                 </span>
               </label>
@@ -3898,6 +4135,7 @@
                 rename_mode: fd.get("rename_mode") || "none",
                 allow_archive: userArchCb.checked,
                 allow_archive_download: userArchCb.checked && userDlCb.checked,
+                allow_audit_log: fd.get("allow_audit_log") === "on",
                 archive_override: archiveOverride,
                 clear_archive_override: archiveOverride === null,
                 session_ttl_minutes: sessionTtlMinutes,
@@ -3925,6 +4163,7 @@
                   rename_mode: fd.get("rename_mode") || "none",
                   allow_archive: userArchCb.checked,
                   allow_archive_download: userArchCb.checked && userDlCb.checked,
+                  allow_audit_log: fd.get("allow_audit_log") === "on",
                   archive_override: archiveOverride,
                   session_ttl_minutes: sessionTtlMinutes,
                   session_ttl_override: sessionTtlOverride,

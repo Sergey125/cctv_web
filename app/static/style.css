@@ -642,6 +642,71 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   backdrop-filter: blur(4px);
 }
 
+/* Security & Audit Panel */
+.sec-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.sec-check-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sec-check-card.ok {
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.sec-check-card.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.sec-check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.sec-check-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.audit-detail-cell {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sec-online-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sec-online-chip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.sec-online-chip.online {
+  border-color: rgba(34, 197, 94, 0.4);
+}
+.badge.purple {
+  background: rgba(168, 85, 247, 0.18);
+  color: #d8b4fe;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
 .cell-footer {
   height: 26px;
   flex-shrink: 0;

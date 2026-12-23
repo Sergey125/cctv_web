@@ -1342,7 +1342,7 @@
       }
     } catch (err) {
       if (listEl) {
-        listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${window.CctvI18n.error(err.message)}</div>`;
+        listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${esc(window.CctvI18n.error(err.message))}</div>`;
       }
     }
   }
