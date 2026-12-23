@@ -17,6 +17,7 @@ class CCTVPlayer {
     this.reconnectTimer = null;
     this.reconnectDelay = 2000;
     this.objectUrl = null;
+    this.pausedDrop = false;
   }
 
   start() {
@@ -139,6 +140,17 @@ class CCTVPlayer {
     if (!this.sb || this.sb.updating || this.queue.length === 0) return;
     if (!this.ms || this.ms.readyState !== "open") return;
 
+    // When the user paused live playback, cap buffered ahead so memory stays bounded
+    // and the paused frame is preserved without triggering QuotaExceeded restarts.
+    if (this.video.paused && this.video.buffered && this.video.buffered.length > 0) {
+      const end = this.video.buffered.end(this.video.buffered.length - 1);
+      if (end - this.video.currentTime > 10) {
+        this.queue = [];
+        this.pausedDrop = true;
+        return;
+      }
+    }
+
     // Concatenate queued chunks to reduce append overhead
     let totalLen = 0;
     for (const chunk of this.queue) totalLen += chunk.byteLength;
@@ -159,6 +171,7 @@ class CCTVPlayer {
   }
 
   trimBuffer() {
+    if (this.video.paused) return;
     if (!this.sb || this.sb.updating || !this.video.buffered || this.video.buffered.length === 0) return;
     const end = this.video.buffered.end(this.video.buffered.length - 1);
     const start = this.video.buffered.start(0);
@@ -176,6 +189,20 @@ class CCTVPlayer {
         // ignore if busy
       }
     }
+  }
+
+  resumeLive() {
+    if (this.destroyed) return;
+    if (this.pausedDrop) {
+      this.pausedDrop = false;
+      this.start();
+      return;
+    }
+    if (this.video.buffered && this.video.buffered.length > 0) {
+      const end = this.video.buffered.end(this.video.buffered.length - 1);
+      this.video.currentTime = Math.max(0, end - 0.15);
+    }
+    this.video.play().catch(() => {});
   }
 
   scheduleReconnect() {
@@ -206,6 +233,7 @@ class CCTVPlayer {
     this.queue = [];
     this.sb = null;
     this.ms = null;
+    this.pausedDrop = false;
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl);
       this.objectUrl = null;

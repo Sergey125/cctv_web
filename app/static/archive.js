@@ -166,16 +166,24 @@
       return;
     }
 
+    const rankSupport = (s) => (s === "full" ? 2 : s === "partial" ? 1 : 0);
     const groups = new Map();
     for (const cam of permitted) {
       const key = cam.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
+      const camSup = cam.archive_support || "none";
       if (!groups.has(key)) {
         groups.set(key, {
           name: key,
-          support: cam.archive_support || "none",
+          support: camSup,
           note: cam.archive_note || "",
           cams: [],
         });
+      } else {
+        const g = groups.get(key);
+        if (rankSupport(camSup) > rankSupport(g.support)) {
+          g.support = camSup;
+          g.note = cam.archive_note || g.note;
+        }
       }
       groups.get(key).cams.push(cam);
     }
@@ -474,13 +482,15 @@
     }
 
     if (!arch.selectedCamId) return;
+    const reqCamId = arch.selectedCamId;
     stopVideo();
     arch.segments = [];
     renderTimeline();
     setOverlay(window.CctvI18n.t("Загрузка таймлайна...", "Loading timeline..."));
 
     try {
-      const res = await api(`/api/archive/${arch.selectedCamId}/timeline?date=${isoDate}`);
+      const res = await api(`/api/archive/${reqCamId}/timeline?date=${isoDate}`);
+      if (arch.selectedCamId !== reqCamId || arch.selectedDate !== isoDate) return;
       arch.segments = (res && res.segments) || [];
       renderTimeline();
 
@@ -528,11 +538,14 @@
     const hex2 = (b) => b.toString(16).padStart(2, "0");
     let vCodec = "avc1.4d002a";
     const avccIdx = findBytes(buf, [0x61, 0x76, 0x63, 0x43]); // "avcC"
+    const hvccIdx = avccIdx === -1 ? findBytes(buf, [0x68, 0x76, 0x63, 0x43]) : -1; // "hvcC"
     if (avccIdx !== -1 && avccIdx + 8 < buf.length) {
       const p = buf[avccIdx + 5];
       const c = buf[avccIdx + 6];
       const l = buf[avccIdx + 7];
       vCodec = `avc1.${hex2(p)}${hex2(c)}${hex2(l)}`;
+    } else if (hvccIdx !== -1) {
+      vCodec = "hvc1.1.6.L153.B0";
     }
     const hasAudio = findBytes(buf, [0x6d, 0x70, 0x34, 0x61]) !== -1; // "mp4a"
     if (hasAudio) {
@@ -599,8 +612,10 @@
       let initBuf = new Uint8Array(0);
       let streamDone = false;
 
-      // Read initial bytes until we have the moov/avcC header (or stream ends)
-      while (initBuf.length < 512 || (findBytes(initBuf, [0x61, 0x76, 0x63, 0x43]) === -1 && initBuf.length < 65536)) {
+      // Read initial bytes until we have the moov/avcC or hvcC header (or stream ends)
+      const hasCodecBox = (b) =>
+        findBytes(b, [0x61, 0x76, 0x63, 0x43]) !== -1 || findBytes(b, [0x68, 0x76, 0x63, 0x43]) !== -1;
+      while (initBuf.length < 512 || (!hasCodecBox(initBuf) && initBuf.length < 65536)) {
         const { value, done } = await reader.read();
         if (sessionId !== arch.playSessionId) {
           try { reader.cancel(); } catch {}
@@ -865,7 +880,7 @@
                    </select>
                  </label>`
               : `<label>${window.CctvI18n.t("Формат", "Format")}
-                   <input type="text" value="MP4 (без перекодирования)" disabled />
+                   <input type="text" value="${window.CctvI18n.t("MP4 (без перекодирования)", "MP4 (no re-encoding)")}" disabled />
                  </label>`
           }
         </div>

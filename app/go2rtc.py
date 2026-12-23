@@ -24,8 +24,21 @@ def stream_name_for(camera_id: int, quality: str = "main") -> str:
     return f"cam_{camera_id}"
 
 
-async def sync_all_streams(retries: int = 1) -> None:
-    """Synchronize all enabled cameras from SQLite into go2rtc."""
+def _existing_producer_urls(stream_info: object) -> list:
+    if not isinstance(stream_info, dict):
+        return []
+    producers = stream_info.get("producers")
+    if not isinstance(producers, list):
+        return []
+    return [p.get("url") for p in producers if isinstance(p, dict) and p.get("url") is not None]
+
+
+async def sync_all_streams(retries: int = 1, force: bool = False) -> None:
+    """Synchronize all enabled cameras from SQLite into go2rtc.
+
+    By default (force=False), only added, removed, or changed streams are modified
+    so active live viewers on untouched cameras are not disconnected.
+    """
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE enabled = 1"
@@ -43,6 +56,9 @@ async def sync_all_streams(retries: int = 1) -> None:
 
     for attempt in range(retries):
         try:
+            removed = 0
+            updated = 0
+            unchanged = 0
             async with httpx.AsyncClient(timeout=8.0) as client:
                 # Fetch existing streams in go2rtc
                 resp = await client.get(f"{GO2RTC_URL}/api/streams")
@@ -53,18 +69,28 @@ async def sync_all_streams(retries: int = 1) -> None:
                 for name in list(existing.keys()):
                     if name.startswith("cam_") and name not in desired:
                         await client.delete(f"{GO2RTC_URL}/api/streams", params={"src": name})
+                        removed += 1
 
-                # Add / update desired streams
+                # Add / update desired streams only when missing, changed, or forced
                 for name, rtsp_url in desired.items():
-                    # Delete first to replace source cleanly if URL changed
                     if name in existing:
+                        if not force and _existing_producer_urls(existing[name]) == [rtsp_url]:
+                            unchanged += 1
+                            continue
                         await client.delete(f"{GO2RTC_URL}/api/streams", params={"src": name})
                     await client.put(
                         f"{GO2RTC_URL}/api/streams",
                         params={"name": name, "src": rtsp_url},
                     )
+                    updated += 1
 
-            logger.info("Synced %d stream(s) to go2rtc", len(desired))
+            logger.info(
+                "Synced go2rtc streams: total=%d (updated=%d, unchanged=%d, removed=%d)",
+                len(desired),
+                updated,
+                unchanged,
+                removed,
+            )
             return
         except Exception as exc:
             logger.warning("go2rtc sync attempt %d/%d failed: %s", attempt + 1, retries, exc)

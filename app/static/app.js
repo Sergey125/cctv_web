@@ -410,6 +410,8 @@
     const showTitle = window.CctvI18n.t("Показать пароль", "Show password");
     const hideTitle = window.CctvI18n.t("Скрыть пароль", "Hide password");
     root.querySelectorAll(".pass-eye-btn").forEach((btn) => {
+      if (btn.dataset.eyeWired) return;
+      btn.dataset.eyeWired = "1";
       btn.addEventListener("click", () => {
         const input = btn.previousElementSibling;
         if (!input) return;
@@ -423,6 +425,7 @@
       });
     });
   }
+  wirePasswordEyes(document);
 
   $("#btn-change-pass").addEventListener("click", () => {
     openModal(
@@ -1415,11 +1418,16 @@
         e.stopPropagation();
         if (!video.src && !video.srcObject) return;
         if (video.paused) {
-          if (video.buffered && video.buffered.length > 0) {
-            const end = video.buffered.end(video.buffered.length - 1);
-            video.currentTime = Math.max(0, end - 0.2);
+          const activePlayer = state.players.get(slotIdx);
+          if (activePlayer && typeof activePlayer.resumeLive === "function") {
+            activePlayer.resumeLive();
+          } else {
+            if (video.buffered && video.buffered.length > 0) {
+              const end = video.buffered.end(video.buffered.length - 1);
+              video.currentTime = Math.max(0, end - 0.2);
+            }
+            video.play().catch(() => {});
           }
-          video.play().catch(() => {});
           pauseBtn.innerHTML = "&#9208;";
           pauseBtn.classList.remove("active-state");
         } else {
@@ -1665,7 +1673,7 @@
         </label>
         <div id="export-pass-wrap" class="hidden">
           <label>${window.CctvI18n.t("Пароль для шифрования бэкапа", "Backup encryption password")}
-            <input type="password" name="backup_pass" id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="${window.CctvI18n.t("Минимум 4 символа", "At least 4 characters")}" />
+            ${renderPasswordWrap("backup_pass", `id="export-pass-input" minlength="4" autocomplete="new-password" placeholder="${window.CctvI18n.t("Минимум 4 символа", "At least 4 characters")}"`)}
           </label>
         </div>
         <div class="modal-actions">
@@ -1676,6 +1684,7 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
+        wirePasswordEyes(body);
         const passWrap = body.querySelector("#export-pass-wrap");
         const passInput = body.querySelector("#export-pass-input");
         body.querySelectorAll('input[name="exp_mode"]').forEach((r) => {
@@ -2091,14 +2100,12 @@
           <label>${window.CctvI18n.t("Пароль регистратора", "Recorder password")}
             ${
               isEdit
-                ? `<div style="display:flex;align-items:center;gap:6px;margin-top:4px">
-                     <input type="password" name="password" id="rec-pass-input" value="" placeholder="${window.CctvI18n.t("Не изменяется", "Unchanged")}" autocomplete="new-password" disabled />
-                   </div>
+                ? `${renderPasswordWrap("password", `id="rec-pass-input" value="" placeholder="${window.CctvI18n.t("Не изменяется", "Unchanged")}" autocomplete="new-password" disabled`)}
                    <label class="perm-item" style="margin-top:6px;font-size:12px;color:var(--muted)">
                      <input type="checkbox" id="rec-change-pass-cb" />
                      ${window.CctvI18n.t("Изменить пароль", "Change password")}
                    </label>`
-                : `<input type="password" name="password" value="" autocomplete="new-password" />`
+                : renderPasswordWrap("password", 'value="" autocomplete="new-password"')
             }
           </label>
         </div>
@@ -2121,6 +2128,7 @@
       `,
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
+        wirePasswordEyes(body);
         const sel = body.querySelector("#rec-preset-select");
         const customBox = body.querySelector("#custom-tpl-box");
         sel.onchange = () => customBox.classList.toggle("hidden", sel.value !== "custom");
@@ -2278,10 +2286,16 @@
               .join("") +
             `</div>`;
 
+      const actualRec = (cam.actual_recorder_name || "").trim();
+      const groupName = (cam.group_name || "").trim();
+      const recCellHtml = groupName
+        ? `${actualRec ? esc(actualRec) : `<span class="muted">${window.CctvI18n.t("Отдельная", "Standalone")}</span>`} <span class="badge blue" title="${window.CctvI18n.t("Группа камер", "Camera group")}">${esc(groupName)}</span>`
+        : esc(actualRec || cam.recorder_name);
+
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td>${cam.id}</td>
-        <td>${esc(cam.recorder_name)}</td>
+        <td>${recCellHtml}</td>
         <td><b>${esc(cam.name)}</b></td>
         <td>${aliasesHtml}</td>
         <td>#${cam.channel}</td>

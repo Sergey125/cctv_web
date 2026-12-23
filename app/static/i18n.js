@@ -18,6 +18,7 @@
   "Иванов": "Smith",
   "Пароль (минимум 4 символа)": "Password (at least 4 characters)",
   "Повторите пароль": "Repeat password",
+  "Показать пароль": "Show password",
   "Создать администратора и войти": "Create administrator and sign in",
   "или": "or",
   "Восстановить из файла бэкапа (.json)": "Restore from backup file (.json)",
@@ -164,7 +165,10 @@
   "Недостаточно прав (нужна роль admin)": "Insufficient permissions (administrator role required)",
   "Некорректный год или месяц": "Invalid year or month",
   "Некорректная дата (формат YYYY-MM-DD)": "Invalid date (use YYYY-MM-DD)",
-  "Некорректное время начала (YYYY-MM-DDTHH:MM:SS)": "Invalid start time (use YYYY-MM-DDTHH:MM:SS)"
+  "Некорректное время начала (YYYY-MM-DDTHH:MM:SS)": "Invalid start time (use YYYY-MM-DDTHH:MM:SS)",
+  "Слишком много неудачных попыток входа. Попробуйте через несколько минут.": "Too many failed sign-in attempts. Please try again in a few minutes.",
+  "Линия HTTP API (порт 9786) отклонил логин/пароль (401 Unauthorized).": "DevLine HTTP API (port 9786) rejected credentials (401 Unauthorized).",
+  "Линия HTTP API не вернул список имён камер": "DevLine HTTP API did not return a camera name list"
 };
   const error = value => language === "en" && Object.hasOwn(errorEnglish, value)
     ? errorEnglish[value] : value;

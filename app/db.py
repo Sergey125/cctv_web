@@ -228,6 +228,7 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
     try:
         yield conn
         conn.commit()
@@ -240,6 +241,11 @@ def get_db():
 
 def init_db():
     with get_db() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+        except Exception:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS roles (

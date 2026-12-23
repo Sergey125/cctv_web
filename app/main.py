@@ -354,20 +354,94 @@ async def initial_setup_import(body: BackupImportPayload):
     return await _perform_backup_import(body)
 
 
+# ---------- Login Brute-Force Protection ----------
+
+_LOGIN_FAILURES_IP_USER: Dict[Tuple[str, str], List[float]] = {}
+_LOGIN_FAILURES_IP: Dict[str, List[float]] = {}
+_LOGIN_WINDOW_SEC = 300.0
+_LOGIN_MAX_IP_USER = 8
+_LOGIN_MAX_IP = 20
+
+
+def _client_ip_for_rate_limit(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _prune_attempts(attempts: List[float], now: float) -> List[float]:
+    cutoff = now - _LOGIN_WINDOW_SEC
+    return [ts for ts in attempts if ts > cutoff]
+
+
+def _check_login_rate_limit(ip: str, username: str) -> None:
+    now = time.time()
+    key = (ip, username.lower())
+    user_attempts = _prune_attempts(_LOGIN_FAILURES_IP_USER.get(key, []), now)
+    ip_attempts = _prune_attempts(_LOGIN_FAILURES_IP.get(ip, []), now)
+    if user_attempts:
+        _LOGIN_FAILURES_IP_USER[key] = user_attempts
+    else:
+        _LOGIN_FAILURES_IP_USER.pop(key, None)
+    if ip_attempts:
+        _LOGIN_FAILURES_IP[ip] = ip_attempts
+    else:
+        _LOGIN_FAILURES_IP.pop(ip, None)
+
+    if len(user_attempts) >= _LOGIN_MAX_IP_USER or len(ip_attempts) >= _LOGIN_MAX_IP:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Слишком много неудачных попыток входа. Попробуйте через несколько минут.",
+        )
+
+
+def _record_login_failure(ip: str, username: str) -> None:
+    now = time.time()
+    key = (ip, username.lower())
+    _LOGIN_FAILURES_IP_USER.setdefault(key, []).append(now)
+    _LOGIN_FAILURES_IP.setdefault(ip, []).append(now)
+    if len(_LOGIN_FAILURES_IP_USER) > 1000:
+        cutoff = now - _LOGIN_WINDOW_SEC
+        for k in list(_LOGIN_FAILURES_IP_USER.keys()):
+            kept = [ts for ts in _LOGIN_FAILURES_IP_USER[k] if ts > cutoff]
+            if kept:
+                _LOGIN_FAILURES_IP_USER[k] = kept
+            else:
+                del _LOGIN_FAILURES_IP_USER[k]
+    if len(_LOGIN_FAILURES_IP) > 1000:
+        cutoff = now - _LOGIN_WINDOW_SEC
+        for k in list(_LOGIN_FAILURES_IP.keys()):
+            kept = [ts for ts in _LOGIN_FAILURES_IP[k] if ts > cutoff]
+            if kept:
+                _LOGIN_FAILURES_IP[k] = kept
+            else:
+                del _LOGIN_FAILURES_IP[k]
+
+
+def _clear_login_failures(ip: str, username: str) -> None:
+    _LOGIN_FAILURES_IP_USER.pop((ip, username.lower()), None)
+
+
 @app.post("/api/auth/login")
-def login(body: LoginRequest, response: Response):
+def login(body: LoginRequest, request: Request, response: Response):
+    uname = body.username.strip()
+    client_ip = _client_ip_for_rate_limit(request)
+    _check_login_rate_limit(client_ip, uname)
+
     with get_db() as conn:
         row = conn.execute(
             "SELECT id, username, password_hash, role, is_active, allow_hd, rename_mode FROM users WHERE username = ?",
-            (body.username.strip(),),
+            (uname,),
         ).fetchone()
     if not row or not verify_password(body.password, row["password_hash"]):
+        _record_login_failure(client_ip, uname)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
     if not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Пользователь отключён")
 
+    _clear_login_failures(client_ip, uname)
     ttl_sec = resolve_user_ttl_seconds(row["id"])
-    token = create_session_token(row["id"], ttl_seconds=ttl_sec)
+    token = create_session_token(row["id"], ttl_seconds=ttl_sec, password_hash=row["password_hash"])
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -398,15 +472,27 @@ def me(user=Depends(get_current_user)):
 
 
 @app.post("/api/auth/change-password")
-def change_password(body: ChangePasswordRequest, user=Depends(get_current_user)):
+def change_password(body: ChangePasswordRequest, response: Response, user=Depends(get_current_user)):
+    new_hash = hash_password(body.new_password)
     with get_db() as conn:
         row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
         if not row or not verify_password(body.current_password, row["password_hash"]):
             raise HTTPException(status_code=400, detail="Текущий пароль указан неверно")
         conn.execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
-            (hash_password(body.new_password), user["id"]),
+            (new_hash, user["id"]),
         )
+    # Re-issue session cookie for current browser while invalidating all other sessions
+    ttl_sec = resolve_user_ttl_seconds(user["id"])
+    token = create_session_token(user["id"], ttl_seconds=ttl_sec, password_hash=new_hash)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=ttl_sec,
+        path="/",
+    )
     return {"ok": True}
 
 
@@ -501,6 +587,8 @@ def list_my_cameras(user=Depends(get_current_user)):
         else:
             custom_role_id = user.get("custom_role_id")
             user_arch_allowed = 1 if user.get("allow_archive") else 0
+            ov = user.get("archive_override")
+            user_arch_override = 1 if (ov is not None and int(ov) >= 1) else 0
             rows = conn.execute(
                 """
                 SELECT DISTINCT c.id, c.recorder_id, c.group_name,
@@ -513,7 +601,8 @@ def list_my_cameras(user=Depends(get_current_user)):
                        COALESCE(r.archive_driver, '') AS archive_driver,
                        COALESCE(r.archive_note, '') AS archive_note,
                        CASE WHEN ? = 1 AND (
-                           EXISTS (SELECT 1 FROM user_camera_permissions p2 WHERE p2.user_id = ? AND p2.camera_id = c.id AND p2.allow_archive = 1)
+                           ? = 1
+                           OR EXISTS (SELECT 1 FROM user_camera_permissions p2 WHERE p2.user_id = ? AND p2.camera_id = c.id AND p2.allow_archive = 1)
                            OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM role_camera_permissions rp2 WHERE rp2.role_id = ? AND rp2.camera_id = c.id AND rp2.allow_archive = 1))
                        ) THEN 1 ELSE 0 END AS can_archive
                 FROM cameras c
@@ -527,6 +616,7 @@ def list_my_cameras(user=Depends(get_current_user)):
                 """,
                 (
                     user_arch_allowed,
+                    user_arch_override,
                     user["id"],
                     custom_role_id,
                     custom_role_id,
@@ -1481,7 +1571,9 @@ def admin_list_cameras(_=Depends(require_admin)):
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT c.*, COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
+            SELECT c.*,
+                   COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
+                   COALESCE(r.name, '') AS actual_recorder_name,
                    COALESCE(r.archive_support, 'none') AS archive_support,
                    COALESCE(r.archive_driver, '') AS archive_driver
             FROM cameras c
@@ -1559,9 +1651,13 @@ async def admin_update_camera(camera_id: int, body: CameraIn, _=Depends(require_
         if not existing:
             raise HTTPException(status_code=404, detail="Камера не найдена")
 
-        # If admin left masked '***' URL unchanged, keep the original encrypted URL
-        new_main = existing["rtsp_url"] if "***" in body.rtsp_url else encrypt_secret(body.rtsp_url.strip())
-        new_sub = existing["rtsp_sub_url"] if "***" in body.rtsp_sub_url else encrypt_secret(body.rtsp_sub_url.strip())
+        # If admin left masked URL unchanged, keep the original encrypted URL
+        existing_main_masked = mask_rtsp_url(decrypt_secret(existing["rtsp_url"]))
+        existing_sub_masked = mask_rtsp_url(decrypt_secret(existing["rtsp_sub_url"]))
+        submitted_main = body.rtsp_url.strip()
+        submitted_sub = body.rtsp_sub_url.strip()
+        new_main = existing["rtsp_url"] if submitted_main == existing_main_masked else encrypt_secret(submitted_main)
+        new_sub = existing["rtsp_sub_url"] if submitted_sub == existing_sub_masked else encrypt_secret(submitted_sub)
 
         conn.execute(
             """
@@ -1611,7 +1707,7 @@ async def admin_delete_camera(camera_id: int, _=Depends(require_admin)):
 
 @app.post("/api/admin/sync")
 async def admin_sync_streams(_=Depends(require_admin)):
-    await sync_all_streams()
+    await sync_all_streams(force=True)
     return {"ok": True}
 
 

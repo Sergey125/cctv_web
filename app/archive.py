@@ -591,7 +591,7 @@ async def get_archive_days(
                     tl = (r.json().get("result") or {}).get("timeline")
                     if isinstance(tl, list):
                         days = [i + 1 for i, v in enumerate(tl[:last_day]) if v]
-                        if days or stream_name == "video":
+                        if days:
                             return days
         return []
 
@@ -742,32 +742,35 @@ async def get_archive_timeline(
     if driver == "devline":
         ch0 = max(0, int(channel) - 1)
         async with httpx.AsyncClient(timeout=8.0) as c:
-            r = await c.post(
-                f"http://{host}:9786/rpc",
-                json={
-                    "method": "archive.get_frames_timeline",
-                    "version": 12,
-                    "params": {
-                        "channel": ch0,
-                        "stream": "video",
-                        "start_time": [d.year, d.month, d.day],
-                        "end_time": [next_d.year, next_d.month, next_d.day],
-                        "unit_len": 60,
+            for stream_name in ("video", "video2", "video3"):
+                r = await c.post(
+                    f"http://{host}:9786/rpc",
+                    json={
+                        "method": "archive.get_frames_timeline",
+                        "version": 12,
+                        "params": {
+                            "channel": ch0,
+                            "stream": stream_name,
+                            "start_time": [d.year, d.month, d.day],
+                            "end_time": [next_d.year, next_d.month, next_d.day],
+                            "unit_len": 60,
+                        },
                     },
-                },
-                auth=(user, plain_pass),
-            )
-            if r.status_code == 200:
-                tl = (r.json().get("result") or {}).get("timeline") or []
-                cur_start = None
-                for i, v in enumerate(tl):
-                    if v and cur_start is None:
-                        cur_start = i * 60
-                    elif not v and cur_start is not None:
-                        segments.append({"start": cur_start, "end": i * 60, "type": "continuous"})
-                        cur_start = None
-                if cur_start is not None:
-                    segments.append({"start": cur_start, "end": min(86400, len(tl) * 60), "type": "continuous"})
+                    auth=(user, plain_pass),
+                )
+                if r.status_code == 200:
+                    tl = (r.json().get("result") or {}).get("timeline") or []
+                    cur_start = None
+                    for i, v in enumerate(tl):
+                        if v and cur_start is None:
+                            cur_start = i * 60
+                        elif not v and cur_start is not None:
+                            segments.append({"start": cur_start, "end": i * 60, "type": "continuous"})
+                            cur_start = None
+                    if cur_start is not None:
+                        segments.append({"start": cur_start, "end": min(86400, len(tl) * 60), "type": "continuous"})
+                    if segments:
+                        break
 
     elif driver == "altcam_longse":
         ch0 = max(0, int(channel) - 1)
@@ -805,7 +808,10 @@ async def get_archive_timeline(
         day_end = datetime(d.year, d.month, d.day, 23, 59, 59)
         try:
             recs = await _qv_query_records(host, user, plain_pass, channel, day_start, day_end, max_pages=25)
-            _QV_RECORDS_CACHE[(host, int(channel), d.isoformat())] = (time.time() + _QV_RECORDS_CACHE_TTL, recs)
+            now_ts = time.time()
+            for k in [ck for ck, (exp, _) in _QV_RECORDS_CACHE.items() if exp <= now_ts]:
+                _QV_RECORDS_CACHE.pop(k, None)
+            _QV_RECORDS_CACHE[(host, int(channel), d.isoformat())] = (now_ts + _QV_RECORDS_CACHE_TTL, recs)
             for r in recs:
                 st = r["start"]
                 en = r["end"]
@@ -1022,76 +1028,81 @@ async def _stream_altcam_mp4(
         return False
 
     try:
-        # Try cached session first; if AltCam rejects playback with non-zero code, relogin once
+        # Try requested file_type (5=continuous), then fall back to motion recordings (fileType=2).
+        # For each file_type, retry once with a fresh session if AltCam rejects with non-zero code.
         first_payload: Optional[bytes] = None
         fps = 25
         is_hevc = False
+        file_types_to_try = [int(file_type), 2] if int(file_type) == 5 else [int(file_type)]
 
-        for attempt in range(2):
-            if await should_stop():
-                return
-            if attempt == 1:
+        for ft in file_types_to_try:
+            for attempt in range(2):
+                if await should_stop():
+                    return
                 if ws_conn is not None:
                     try:
                         await ws_conn.close()
                     except Exception:
                         pass
                     ws_conn = None
-                _, sid = await _altcam_login(host, user, plain_pass, force_new=True)
+                if attempt == 1:
+                    _, sid = await _altcam_login(host, user, plain_pass, force_new=True)
 
-            ws_conn = await websockets.connect(f"ws://{host}:80/playback", max_size=16 * 1024 * 1024, open_timeout=6.0)
-            await ws_conn.send(
-                json.dumps(
-                    {
-                        "action": "play",
-                        "data": {
-                            "channel": ch0,
-                            "streamNo": 0,
-                            "fileType": int(file_type),
-                            "startTime": str(ts_start),
-                            "endTime": str(ts_end),
-                            "speed": 0,
-                            "sessionID": sid,
-                        },
-                    }
+                ws_conn = await websockets.connect(f"ws://{host}:80/playback", max_size=16 * 1024 * 1024, open_timeout=6.0)
+                await ws_conn.send(
+                    json.dumps(
+                        {
+                            "action": "play",
+                            "data": {
+                                "channel": ch0,
+                                "streamNo": 0,
+                                "fileType": ft,
+                                "startTime": str(ts_start),
+                                "endTime": str(ts_end),
+                                "speed": 0,
+                                "sessionID": sid,
+                            },
+                        }
+                    )
                 )
-            )
 
-            need_relogin = False
-            for _ in range(40):
-                if await should_stop():
-                    return
-                try:
-                    msg = await asyncio.wait_for(ws_conn.recv(), timeout=4.0)
-                except asyncio.TimeoutError:
-                    break
-                if isinstance(msg, str):
+                need_relogin = False
+                for _ in range(40):
+                    if await should_stop():
+                        return
                     try:
-                        j = json.loads(msg)
-                        if j.get("code") not in (None, 0):
-                            need_relogin = True
-                            break
-                    except Exception:
-                        pass
-                    continue
-                if isinstance(msg, bytes) and len(msg) > 40:
-                    payload = msg[36:]
-                    if payload[:4] == b"\x00\x00\x00\x01" or payload[:3] == b"\x00\x00\x01":
+                        msg = await asyncio.wait_for(ws_conn.recv(), timeout=4.0)
+                    except asyncio.TimeoutError:
+                        break
+                    if isinstance(msg, str):
                         try:
-                            hdr_fps = struct.unpack_from("<I", msg, 16)[0]
-                            if 1 <= hdr_fps <= 60:
-                                fps = int(hdr_fps)
+                            j = json.loads(msg)
+                            if j.get("code") not in (None, 0):
+                                need_relogin = True
+                                break
                         except Exception:
                             pass
-                        codec_byte = msg[28]
-                        nal_start = 4 if payload[:4] == b"\x00\x00\x00\x01" else 3
-                        nal_byte = payload[nal_start] if len(payload) > nal_start else 0
-                        if codec_byte in (98, 100) or (nal_byte & 0x7E) in (0x40, 0x42, 0x44):
-                            is_hevc = True
-                        first_payload = payload
-                        break
+                        continue
+                    if isinstance(msg, bytes) and len(msg) > 40:
+                        payload = msg[36:]
+                        if payload[:4] == b"\x00\x00\x00\x01" or payload[:3] == b"\x00\x00\x01":
+                            try:
+                                hdr_fps = struct.unpack_from("<I", msg, 16)[0]
+                                if 1 <= hdr_fps <= 60:
+                                    fps = int(hdr_fps)
+                            except Exception:
+                                pass
+                            codec_byte = msg[28]
+                            nal_start = 4 if payload[:4] == b"\x00\x00\x00\x01" else 3
+                            nal_byte = payload[nal_start] if len(payload) > nal_start else 0
+                            if codec_byte in (98, 100) or (nal_byte & 0x7E) in (0x40, 0x42, 0x44):
+                                is_hevc = True
+                            first_payload = payload
+                            break
 
-            if first_payload or not need_relogin:
+                if first_payload or not need_relogin:
+                    break
+            if first_payload:
                 break
 
         if not first_payload or await should_stop():
@@ -1238,17 +1249,20 @@ async def _stream_rtsp_ffmpeg_mp4(
     )
     try:
         assert proc.stdout is not None
+        idle_ticks = 0
         while True:
             if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
                 break
             try:
                 chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
             except asyncio.TimeoutError:
-                if proc.returncode is not None:
+                idle_ticks += 1
+                if idle_ticks > 25 or proc.returncode is not None:
                     break
                 continue
             if not chunk:
                 break
+            idle_ticks = 0
             yield chunk
     finally:
         if proc.returncode is None:
@@ -1435,17 +1449,20 @@ async def _stream_tantos_qv_mp4(
 
         feeder_task = asyncio.create_task(_feed_qv())
         assert proc.stdout is not None
+        idle_ticks = 0
         while True:
             if await should_stop():
                 break
             try:
                 chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=0.6)
             except asyncio.TimeoutError:
-                if proc.returncode is not None:
+                idle_ticks += 1
+                if idle_ticks > 25 or proc.returncode is not None:
                     break
                 continue
             if not chunk:
                 break
+            idle_ticks = 0
             yield chunk
     finally:
         # Kill ffmpeg synchronously FIRST so CancelledError / generator close never leaks a zombie

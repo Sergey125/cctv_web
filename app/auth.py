@@ -14,11 +14,24 @@ SESSION_COOKIE_NAME = "cctv_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
 
 
-def create_session_token(user_id: int, ttl_seconds: Optional[int] = None) -> str:
+def _password_fingerprint(password_hash: Optional[str]) -> str:
+    return hashlib.sha256((password_hash or "").encode("utf-8")).hexdigest()[:16]
+
+
+def create_session_token(
+    user_id: int,
+    ttl_seconds: Optional[int] = None,
+    password_hash: Optional[str] = None,
+) -> str:
     ttl = SESSION_TTL_SECONDS if ttl_seconds is None else max(60, int(ttl_seconds))
+    if password_hash is None:
+        with get_db() as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+            password_hash = row["password_hash"] if row else ""
     payload = {
         "uid": user_id,
         "exp": int(time.time()) + ttl,
+        "pw": _password_fingerprint(password_hash),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
@@ -48,7 +61,7 @@ def resolve_user_ttl_seconds(user_id: int) -> int:
     return max(60, mins * 60)
 
 
-def verify_session_token(token: Optional[str]) -> Optional[int]:
+def _verify_session_payload(token: Optional[str]) -> Optional[Dict[str, Any]]:
     if not token or "." not in token:
         return None
     try:
@@ -59,19 +72,27 @@ def verify_session_token(token: Optional[str]) -> Optional[int]:
         payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
-        return int(payload["uid"])
+        payload["uid"] = int(payload["uid"])
+        return payload
     except Exception:
         return None
 
 
+def verify_session_token(token: Optional[str]) -> Optional[int]:
+    payload = _verify_session_payload(token)
+    return payload["uid"] if payload else None
+
+
 def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
-    uid = verify_session_token(token)
-    if uid is None:
+    payload = _verify_session_payload(token)
+    if payload is None:
         return None
+    uid = payload["uid"]
+    token_pw = payload.get("pw")
     with get_db() as conn:
         row = conn.execute(
             """
-            SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, u.is_active,
+            SELECT u.id, u.username, u.first_name, u.last_name, u.password_hash, u.role, u.custom_role_id, u.is_active,
                    u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.archive_override,
                    u.session_ttl_minutes, u.created_at,
                    r.name AS custom_role_name,
@@ -90,6 +111,9 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         ).fetchone()
         user = row_to_dict(row)
         if not user or not user["is_active"]:
+            return None
+        expected_pw = _password_fingerprint(user.pop("password_hash", ""))
+        if not token_pw or not hmac.compare_digest(str(token_pw), expected_pw):
             return None
         # Compute effective feature permissions
         if user["role"] == "admin":
@@ -178,6 +202,10 @@ def user_can_archive_camera(user: Dict[str, Any], camera_id: int) -> bool:
         return True
     if not user.get("allow_archive"):
         return False
+    # Explicit per-user archive override (1 = view, 2 = view + MP4) applies to all cameras the user can view
+    ov = user.get("archive_override")
+    if ov is not None and int(ov) >= 1:
+        return True
     with get_db() as conn:
         # Check explicit per-camera archive grant in role or user permissions
         if user.get("custom_role_id"):

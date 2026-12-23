@@ -39,10 +39,16 @@
           </label>
         </div>
         <label>Пароль (минимум 4 символа)
-          <input type="password" id="setup-password" minlength="4" maxlength="128" autocomplete="new-password" required />
+          <div class="password-wrap">
+            <input type="password" id="setup-password" minlength="4" maxlength="128" autocomplete="new-password" required />
+            <button type="button" class="pass-eye-btn" title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          </div>
         </label>
         <label>Повторите пароль
-          <input type="password" id="setup-password2" minlength="4" maxlength="128" autocomplete="new-password" required />
+          <div class="password-wrap">
+            <input type="password" id="setup-password2" minlength="4" maxlength="128" autocomplete="new-password" required />
+            <button type="button" class="pass-eye-btn" title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          </div>
         </label>
         <div id="setup-error" class="error-msg hidden"></div>
         <button type="submit" class="btn primary full">Создать администратора и войти</button>
@@ -69,7 +75,10 @@
           <input type="text" id="login-username" autocomplete="username" required />
         </label>
         <label>Пароль
-          <input type="password" id="login-password" autocomplete="current-password" required />
+          <div class="password-wrap">
+            <input type="password" id="login-password" autocomplete="current-password" required />
+            <button type="button" class="pass-eye-btn" title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg></button>
+          </div>
         </label>
         <div id="login-error" class="error-msg hidden"></div>
         <button type="submit" class="btn primary full">Войти</button>
@@ -397,9 +406,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=3"></script>
-  <script src="/static/player.js?v=27"></script>
-  <script src="/static/archive.js?v=31"></script>
-  <script src="/static/app.js?v=35"></script>
+  <script src="/static/i18n.js?v=4"></script>
+  <script src="/static/player.js?v=28"></script>
+  <script src="/static/archive.js?v=32"></script>
+  <script src="/static/app.js?v=36"></script>
 </body>
 </html>
