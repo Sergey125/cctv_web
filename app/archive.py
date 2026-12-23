@@ -4,6 +4,7 @@ import calendar
 import hashlib
 import json
 import logging
+import os
 import re
 import struct
 import time
@@ -22,6 +23,38 @@ logger = logging.getLogger("cctv.archive")
 # Track active playback cancel events per (host, user_id) so rapid timeline scrubbing
 # immediately tears down the previous NVR WebSocket & ffmpeg process before opening a new one.
 _ACTIVE_STREAM_CANCELS: Dict[Tuple[str, int], asyncio.Event] = {}
+
+# Shared HTTP client pool for NVR archive API calls (avoids per-request connection pool churn)
+_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=15, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+        )
+    return _HTTP_CLIENT
+
+
+async def close_archive_http_client() -> None:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed:
+        await _HTTP_CLIENT.aclose()
+    _HTTP_CLIENT = None
+
+
+# Bound concurrent archive ffmpeg processes to protect server / Raspberry Pi CPU and RAM
+_FFMPEG_MAX_CONCURRENT = max(1, int(os.environ.get("MAX_ARCHIVE_FFMPEG", "6")))
+_FFMPEG_SEM: Optional[asyncio.Semaphore] = None
+
+
+def _get_ffmpeg_sem() -> asyncio.Semaphore:
+    global _FFMPEG_SEM
+    if _FFMPEG_SEM is None:
+        _FFMPEG_SEM = asyncio.Semaphore(_FFMPEG_MAX_CONCURRENT)
+    return _FFMPEG_SEM
 
 # Suppress httpx INFO logging so URLs with credentials never leak into logs
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -244,65 +277,67 @@ async def _altcam_login(host: str, username: str, password: str, force_new: bool
             sid = cookie.split("=", 1)[1] if "=" in cookie else cookie
             return cookie, sid
 
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        r1 = await client.post(
-            f"http://{host}/api/session/login-capabilities",
-            json={"action": "get", "data": {"username": username}},
-        )
-        if r1.status_code != 200:
-            raise RuntimeError(f"AltCam login-capabilities HTTP {r1.status_code}")
-        j1 = r1.json()
-        if j1.get("code") != 0:
-            raise RuntimeError(f"AltCam login-capabilities code={j1.get('code')}")
-        d1 = j1.get("data") or {}
-        param = d1.get("param") or {}
-        enc_types = d1.get("encryptionType") or ["sha256-1"]
-        now_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        b64_dt = base64.b64encode(now_str.encode("ascii")).decode("ascii")
-        hashed = _altcam_compute_password(
-            username,
-            str(param.get("salt", "")),
-            b64_dt,
-            password,
-            str(param.get("challenge", "")),
-            bool(param.get("enableIteration", False)),
-            int(param.get("iterations", 0)),
-        )
-        r2 = await client.post(
-            f"http://{host}/api/session/login",
-            json={
-                "action": "set",
-                "data": {
-                    "username": username,
-                    "loginEncryptionType": enc_types[0],
-                    "password": hashed,
-                    "sessionID": d1.get("sessionID", ""),
-                    "datetime": now_str,
-                },
+    client = _get_http_client()
+    r1 = await client.post(
+        f"http://{host}/api/session/login-capabilities",
+        json={"action": "get", "data": {"username": username}},
+        timeout=5.0,
+    )
+    if r1.status_code != 200:
+        raise RuntimeError(f"AltCam login-capabilities HTTP {r1.status_code}")
+    j1 = r1.json()
+    if j1.get("code") != 0:
+        raise RuntimeError(f"AltCam login-capabilities code={j1.get('code')}")
+    d1 = j1.get("data") or {}
+    param = d1.get("param") or {}
+    enc_types = d1.get("encryptionType") or ["sha256-1"]
+    now_str = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    b64_dt = base64.b64encode(now_str.encode("ascii")).decode("ascii")
+    hashed = _altcam_compute_password(
+        username,
+        str(param.get("salt", "")),
+        b64_dt,
+        password,
+        str(param.get("challenge", "")),
+        bool(param.get("enableIteration", False)),
+        int(param.get("iterations", 0)),
+    )
+    r2 = await client.post(
+        f"http://{host}/api/session/login",
+        json={
+            "action": "set",
+            "data": {
+                "username": username,
+                "loginEncryptionType": enc_types[0],
+                "password": hashed,
+                "sessionID": d1.get("sessionID", ""),
+                "datetime": now_str,
             },
-        )
-        j2 = r2.json()
-        if j2.get("code") != 0:
-            raise PermissionError("AltCam отклонил логин/пароль")
-        cookie = str((j2.get("data") or {}).get("cookie", ""))
-        if not cookie:
-            raise RuntimeError("AltCam не вернул sessionID")
-        _ALTCAM_SESSIONS[cache_key] = (cookie, now_ts + _ALTCAM_SESSION_TTL)
-        sid = cookie.split("=", 1)[1] if "=" in cookie else cookie
-        return cookie, sid
+        },
+        timeout=5.0,
+    )
+    j2 = r2.json()
+    if j2.get("code") != 0:
+        raise PermissionError("AltCam отклонил логин/пароль")
+    cookie = str((j2.get("data") or {}).get("cookie", ""))
+    if not cookie:
+        raise RuntimeError("AltCam не вернул sessionID")
+    _ALTCAM_SESSIONS[cache_key] = (cookie, now_ts + _ALTCAM_SESSION_TTL)
+    sid = cookie.split("=", 1)[1] if "=" in cookie else cookie
+    return cookie, sid
 
 
 async def _altcam_post(host: str, username: str, password: str, path: str, payload: dict) -> dict:
     cookie, _ = await _altcam_login(host, username, password, force_new=False)
-    async with httpx.AsyncClient(timeout=6.0) as client:
-        r = await client.post(f"http://{host}{path}", headers={"Cookie": cookie}, json=payload)
+    client = _get_http_client()
+    r = await client.post(f"http://{host}{path}", headers={"Cookie": cookie}, json=payload, timeout=6.0)
+    j = r.json()
+    # Retry once with fresh session if expired
+    if j.get("code") != 0:
+        cookie, _ = await _altcam_login(host, username, password, force_new=True)
+        r = await client.post(f"http://{host}{path}", headers={"Cookie": cookie}, json=payload, timeout=6.0)
         j = r.json()
-        # Retry once with fresh session if expired
-        if j.get("code") != 0:
-            cookie, _ = await _altcam_login(host, username, password, force_new=True)
-            r = await client.post(f"http://{host}{path}", headers={"Cookie": cookie}, json=payload)
-            j = r.json()
-        return j
+    return j
 
 
 # ---------- Auto-Probe Recorder Archive Capability ----------
@@ -570,29 +605,30 @@ async def get_archive_days(
 
     if driver == "devline":
         ch0 = max(0, int(channel) - 1)
-        async with httpx.AsyncClient(timeout=6.0) as c:
-            for stream_name in ("video", "video2", "video3"):
-                r = await c.post(
-                    f"http://{host}:9786/rpc",
-                    json={
-                        "method": "archive.get_frames_timeline",
-                        "version": 12,
-                        "params": {
-                            "channel": ch0,
-                            "stream": stream_name,
-                            "start_time": [year, month, 1],
-                            "end_time": [next_y, next_m, 1],
-                            "unit_len": 86400,
-                        },
+        c = _get_http_client()
+        for stream_name in ("video", "video2", "video3"):
+            r = await c.post(
+                f"http://{host}:9786/rpc",
+                json={
+                    "method": "archive.get_frames_timeline",
+                    "version": 12,
+                    "params": {
+                        "channel": ch0,
+                        "stream": stream_name,
+                        "start_time": [year, month, 1],
+                        "end_time": [next_y, next_m, 1],
+                        "unit_len": 86400,
                     },
-                    auth=(user, plain_pass),
-                )
-                if r.status_code == 200:
-                    tl = (r.json().get("result") or {}).get("timeline")
-                    if isinstance(tl, list):
-                        days = [i + 1 for i, v in enumerate(tl[:last_day]) if v]
-                        if days:
-                            return days
+                },
+                auth=(user, plain_pass),
+                timeout=6.0,
+            )
+            if r.status_code == 200:
+                tl = (r.json().get("result") or {}).get("timeline")
+                if isinstance(tl, list):
+                    days = [i + 1 for i, v in enumerate(tl[:last_day]) if v]
+                    if days:
+                        return days
         return []
 
     if driver == "altcam_longse":
@@ -741,36 +777,37 @@ async def get_archive_timeline(
 
     if driver == "devline":
         ch0 = max(0, int(channel) - 1)
-        async with httpx.AsyncClient(timeout=8.0) as c:
-            for stream_name in ("video", "video2", "video3"):
-                r = await c.post(
-                    f"http://{host}:9786/rpc",
-                    json={
-                        "method": "archive.get_frames_timeline",
-                        "version": 12,
-                        "params": {
-                            "channel": ch0,
-                            "stream": stream_name,
-                            "start_time": [d.year, d.month, d.day],
-                            "end_time": [next_d.year, next_d.month, next_d.day],
-                            "unit_len": 60,
-                        },
+        c = _get_http_client()
+        for stream_name in ("video", "video2", "video3"):
+            r = await c.post(
+                f"http://{host}:9786/rpc",
+                json={
+                    "method": "archive.get_frames_timeline",
+                    "version": 12,
+                    "params": {
+                        "channel": ch0,
+                        "stream": stream_name,
+                        "start_time": [d.year, d.month, d.day],
+                        "end_time": [next_d.year, next_d.month, next_d.day],
+                        "unit_len": 60,
                     },
-                    auth=(user, plain_pass),
-                )
-                if r.status_code == 200:
-                    tl = (r.json().get("result") or {}).get("timeline") or []
-                    cur_start = None
-                    for i, v in enumerate(tl):
-                        if v and cur_start is None:
-                            cur_start = i * 60
-                        elif not v and cur_start is not None:
-                            segments.append({"start": cur_start, "end": i * 60, "type": "continuous"})
-                            cur_start = None
-                    if cur_start is not None:
-                        segments.append({"start": cur_start, "end": min(86400, len(tl) * 60), "type": "continuous"})
-                    if segments:
-                        break
+                },
+                auth=(user, plain_pass),
+                timeout=8.0,
+            )
+            if r.status_code == 200:
+                tl = (r.json().get("result") or {}).get("timeline") or []
+                cur_start = None
+                for i, v in enumerate(tl):
+                    if v and cur_start is None:
+                        cur_start = i * 60
+                    elif not v and cur_start is not None:
+                        segments.append({"start": cur_start, "end": i * 60, "type": "continuous"})
+                        cur_start = None
+                if cur_start is not None:
+                    segments.append({"start": cur_start, "end": min(86400, len(tl) * 60), "type": "continuous"})
+                if segments:
+                    break
 
     elif driver == "altcam_longse":
         ch0 = max(0, int(channel) - 1)
@@ -950,47 +987,48 @@ async def _stream_devline_mp4(
     time_param = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
     dur_param = _fmt_hms(duration_sec)
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)) as client:
-        streams_to_try = [stream_name, "main"] if stream_name != "main" else ["main"]
-        for idx, st in enumerate(streams_to_try):
-            url = f"http://{host}:9786/cameras/{ch0}/streaming/{st}.mp4?time={time_param}&duration={dur_param}&audio=1"
-            try:
-                async with client.stream("GET", url, auth=(user, plain_pass)) as resp:
-                    if resp.status_code != 200:
-                        continue
-                    has_fallback = idx + 1 < len(streams_to_try)
-                    head_buf = bytearray()
-                    yielded = False
-                    async for chunk in resp.aiter_bytes(chunk_size=32768):
-                        if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
-                            return
-                        if not chunk:
-                            continue
-                        if not yielded and has_fallback:
-                            head_buf.extend(chunk)
-                            # Wait for enough header bytes to verify a video track exists in the MP4
-                            has_video = any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1"))
-                            if has_video or len(head_buf) >= 32768:
-                                if has_video:
-                                    yielded = True
-                                    yield bytes(head_buf)
-                                    head_buf.clear()
-                                else:
-                                    # Substream header lacks a video track — fall back to main stream
-                                    break
-                        else:
-                            yielded = True
-                            yield chunk
-                    if not yielded and head_buf:
-                        # Stream ended before 32KB: only yield if it has a video track, otherwise fall back to main
-                        if any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1")):
-                            yielded = True
-                            yield bytes(head_buf)
-                    if yielded:
+    client = _get_http_client()
+    stream_timeout = httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
+    streams_to_try = [stream_name, "main"] if stream_name != "main" else ["main"]
+    for idx, st in enumerate(streams_to_try):
+        url = f"http://{host}:9786/cameras/{ch0}/streaming/{st}.mp4?time={time_param}&duration={dur_param}&audio=1"
+        try:
+            async with client.stream("GET", url, auth=(user, plain_pass), timeout=stream_timeout) as resp:
+                if resp.status_code != 200:
+                    continue
+                has_fallback = idx + 1 < len(streams_to_try)
+                head_buf = bytearray()
+                yielded = False
+                async for chunk in resp.aiter_bytes(chunk_size=32768):
+                    if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
                         return
-            except Exception as exc:
-                logger.debug("DevLine archive stream error (%s): %s", st, exc)
-                continue
+                    if not chunk:
+                        continue
+                    if not yielded and has_fallback:
+                        head_buf.extend(chunk)
+                        # Wait for enough header bytes to verify a video track exists in the MP4
+                        has_video = any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1"))
+                        if has_video or len(head_buf) >= 32768:
+                            if has_video:
+                                yielded = True
+                                yield bytes(head_buf)
+                                head_buf.clear()
+                            else:
+                                # Substream header lacks a video track — fall back to main stream
+                                break
+                    else:
+                        yielded = True
+                        yield chunk
+                if not yielded and head_buf:
+                    # Stream ended before 32KB: only yield if it has a video track, otherwise fall back to main
+                    if any(m in head_buf for m in (b"avcC", b"hvcC", b"avc1", b"hev1", b"hvc1")):
+                        yielded = True
+                        yield bytes(head_buf)
+                if yielded:
+                    return
+        except Exception as exc:
+            logger.debug("DevLine archive stream error (%s): %s", st, exc)
+            continue
 
 
 async def _stream_altcam_mp4(
@@ -1019,6 +1057,8 @@ async def _stream_altcam_mp4(
     proc: Optional[asyncio.subprocess.Process] = None
     feeder_task: Optional[asyncio.Task] = None
     ws_conn = None
+    sem = _get_ffmpeg_sem()
+    sem_acquired = False
 
     async def should_stop() -> bool:
         if cancel_ev and cancel_ev.is_set():
@@ -1108,6 +1148,13 @@ async def _stream_altcam_mp4(
         if not first_payload or await should_stop():
             return
 
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=10.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            logger.warning("Archive ffmpeg concurrency limit (%d) reached", _FFMPEG_MAX_CONCURRENT)
+            return
+
         movflags = (
             "frag_keyframe+empty_moov+default_base_moof"
             if download
@@ -1118,7 +1165,7 @@ async def _stream_altcam_mp4(
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts",
                 "-f", "hevc", "-r", str(fps), "-i", "pipe:0",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-crf", "25", "-pix_fmt", "yuv420p",
                 "-flush_packets", "1",
                 "-movflags", movflags,
                 "-f", "mp4", "pipe:1",
@@ -1126,6 +1173,7 @@ async def _stream_altcam_mp4(
         else:
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-threads", "1",
                 "-fflags", "nobuffer+genpts+discardcorrupt",
                 "-probesize", "32768", "-analyzeduration", "0",
                 "-f", "h264", "-r", str(fps), "-i", "pipe:0",
@@ -1221,6 +1269,8 @@ async def _stream_altcam_mp4(
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
             except Exception:
                 pass
+        if sem_acquired:
+            sem.release()
 
 
 async def _stream_rtsp_ffmpeg_mp4(
@@ -1230,24 +1280,35 @@ async def _stream_rtsp_ffmpeg_mp4(
     request: Optional[Request] = None,
     cancel_ev: Optional[asyncio.Event] = None,
 ) -> AsyncGenerator[bytes, None]:
-    movflags = (
-        "frag_keyframe+empty_moov+default_base_moof"
-        if download
-        else "frag_every_frame+empty_moov+default_base_moof"
-    )
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp",
-        "-i", rtsp_url,
-        "-t", str(max(5, min(1800, int(duration_sec)))),
-        "-c:v", "copy", "-an",
-        "-flush_packets", "1",
-        "-movflags", movflags,
-        "-f", "mp4", "pipe:1",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    sem = _get_ffmpeg_sem()
+    sem_acquired = False
+    proc: Optional[asyncio.subprocess.Process] = None
     try:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=10.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            logger.warning("Archive ffmpeg concurrency limit (%d) reached", _FFMPEG_MAX_CONCURRENT)
+            return
+
+        movflags = (
+            "frag_keyframe+empty_moov+default_base_moof"
+            if download
+            else "frag_every_frame+empty_moov+default_base_moof"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-threads", "1",
+            "-rtsp_transport", "tcp",
+            "-i", rtsp_url,
+            "-t", str(max(5, min(1800, int(duration_sec)))),
+            "-c:v", "copy", "-an",
+            "-flush_packets", "1",
+            "-movflags", movflags,
+            "-f", "mp4", "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
         assert proc.stdout is not None
         idle_ticks = 0
         while True:
@@ -1265,7 +1326,7 @@ async def _stream_rtsp_ffmpeg_mp4(
             idle_ticks = 0
             yield chunk
     finally:
-        if proc.returncode is None:
+        if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
             except Exception:
@@ -1274,6 +1335,8 @@ async def _stream_rtsp_ffmpeg_mp4(
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
+        if sem_acquired:
+            sem.release()
 
 
 async def _stream_tantos_qv_mp4(
@@ -1323,9 +1386,18 @@ async def _stream_tantos_qv_mp4(
     proc: Optional[asyncio.subprocess.Process] = None
     feeder_task: Optional[asyncio.Task] = None
     conns: Dict[str, Optional[asyncio.StreamWriter]] = {"ctrl": None, "data": None}
+    sem = _get_ffmpeg_sem()
+    sem_acquired = False
 
     try:
         if await should_stop():
+            return
+
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=10.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            logger.warning("Archive ffmpeg concurrency limit (%d) reached", _FFMPEG_MAX_CONCURRENT)
             return
 
         movflags = (
@@ -1335,6 +1407,7 @@ async def _stream_tantos_qv_mp4(
         )
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-threads", "1",
             "-fflags", "nobuffer+genpts+discardcorrupt",
             "-probesize", "32768", "-analyzeduration", "0",
             "-f", "h264", "-r", "25",
@@ -1484,6 +1557,8 @@ async def _stream_tantos_qv_mp4(
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
             except Exception:
                 pass
+        if sem_acquired:
+            sem.release()
 
 
 def build_archive_stream_response(

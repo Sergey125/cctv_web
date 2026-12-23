@@ -15,6 +15,9 @@
     collapsedRecorders: new Set(),
     gridAbort: null,
     activeView: "live",
+    bgPauseTimer: null,
+    bgPausedCamIds: null,
+    bgPausedTour: false,
     tourTimer: null,
     tourRunning: false,
     savedViews: {},
@@ -213,6 +216,7 @@
 
   // ---------- Auth & Init ----------
   function showSetup() {
+    clearBgPauseState();
     destroyAllPlayers();
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
@@ -223,6 +227,7 @@
   }
 
   function showLogin() {
+    clearBgPauseState();
     destroyAllPlayers();
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
@@ -483,7 +488,17 @@
   });
 
   // ---------- Navigation ----------
+  function clearBgPauseState() {
+    if (state.bgPauseTimer) {
+      clearTimeout(state.bgPauseTimer);
+      state.bgPauseTimer = null;
+    }
+    state.bgPausedCamIds = null;
+    state.bgPausedTour = false;
+  }
+
   async function switchMainView(view, targetCamId = null) {
+    clearBgPauseState();
     state.activeView = view;
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $("#view-live").classList.toggle("hidden", view !== "live");
@@ -533,6 +548,47 @@
     for (const player of state.players.values()) player.destroy();
     state.players.clear();
   }
+
+  // Auto-pause live streams after 30s in a hidden browser tab to save CPU, GPU, and NVR bandwidth
+  // (skipped whenever local PC video recording is active).
+  document.addEventListener("visibilitychange", () => {
+    if (!state.user) return;
+    if (document.hidden) {
+      if (state.activeView !== "live" || state.players.size === 0 || state.recorders.size > 0) return;
+      if (state.bgPauseTimer) clearTimeout(state.bgPauseTimer);
+      state.bgPauseTimer = setTimeout(() => {
+        state.bgPauseTimer = null;
+        if (!document.hidden || state.activeView !== "live" || state.recorders.size > 0) return;
+        const playingIds = state.slots.filter((s) => s && s.playing).map((s) => s.cameraId);
+        if (playingIds.length === 0) return;
+        state.bgPausedCamIds = new Set(playingIds);
+        state.bgPausedTour = state.tourRunning;
+        stopTour();
+        for (const player of state.players.values()) player.destroy();
+        state.players.clear();
+        $$(".grid-cell .cell-overlay").forEach((ov) => {
+          ov.textContent = window.CctvI18n.t("Приостановлено в фоне", "Paused in background");
+          ov.classList.remove("hidden");
+        });
+      }, 30000);
+    } else {
+      if (state.bgPauseTimer) {
+        clearTimeout(state.bgPauseTimer);
+        state.bgPauseTimer = null;
+      }
+      if (state.bgPausedCamIds && state.activeView === "live") {
+        const resumeIds = state.bgPausedCamIds;
+        const resumeTour = state.bgPausedTour;
+        state.bgPausedCamIds = null;
+        state.bgPausedTour = false;
+        for (const s of state.slots) {
+          if (s && resumeIds.has(s.cameraId)) s.playing = true;
+        }
+        renderAllLive();
+        if (resumeTour) startTour();
+      }
+    }
+  });
 
   // ---------- Saved Views (Layout Presets) ----------
   function viewsStorageKey() {

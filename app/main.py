@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from archive import (
     build_archive_stream_response,
+    close_archive_http_client,
     get_archive_days,
     get_archive_timeline,
     probe_recorder_archive,
@@ -80,13 +81,34 @@ async def _probe_unknown_recorders_bg():
         logger.debug("Background archive probe error: %s", exc)
 
 
+_SHARED_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
+
+
+def _get_shared_http_client() -> httpx.AsyncClient:
+    global _SHARED_HTTP_CLIENT
+    if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=30, max_keepalive_connections=12, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            follow_redirects=True,
+        )
+    return _SHARED_HTTP_CLIENT
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
     asyncio.create_task(_probe_unknown_recorders_bg())
-    yield
+    try:
+        yield
+    finally:
+        global _SHARED_HTTP_CLIENT
+        if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
+            await _SHARED_HTTP_CLIENT.aclose()
+        _SHARED_HTTP_CLIENT = None
+        await close_archive_http_client()
 
 
 app = FastAPI(title="CCTV Web Viewer", lifespan=lifespan)
@@ -730,6 +752,8 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
             done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     except Exception as exc:
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
@@ -750,11 +774,11 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
     use_quality = "sub" if (effective_quality == "sub" and cam and cam["rtsp_sub_url"]) else "main"
     sname = stream_name_for(camera_id, use_quality)
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname})
-            if r.status_code != 200:
-                raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
-            return Response(content=r.content, media_type="image/jpeg")
+        client = _get_shared_http_client()
+        r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname}, timeout=8.0)
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
+        return Response(content=r.content, media_type="image/jpeg")
     except HTTPException:
         raise
     except Exception:

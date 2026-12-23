@@ -3,6 +3,11 @@ services:
     image: alexxit/go2rtc:latest
     container_name: cctv-go2rtc
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - go2rtc_data:/config
     entrypoint:
@@ -19,6 +24,11 @@ services:
     pull_policy: always
     container_name: cctv-web
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - go2rtc
     ports:
