@@ -342,6 +342,22 @@ def init_db():
                 views_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            CREATE TABLE IF NOT EXISTS archive_event_cache (
+                camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+                event_date TEXT NOT NULL,
+                start_sec INTEGER NOT NULL,
+                end_sec INTEGER NOT NULL,
+                event_type TEXT NOT NULL DEFAULT 'motion',
+                top_category TEXT NOT NULL DEFAULT 'motion',
+                labels_json TEXT NOT NULL DEFAULT '[]',
+                boxes_json TEXT NOT NULL DEFAULT '[]',
+                thumb_path TEXT NOT NULL DEFAULT '',
+                analyzed_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (camera_id, event_date, start_sec, end_sec)
+            );
+            CREATE INDEX IF NOT EXISTS idx_archive_event_cache_cam_date
+                ON archive_event_cache(camera_id, event_date);
             """
         )
 
@@ -476,3 +492,44 @@ def row_to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
 
 def rows_to_list(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
+
+
+def cleanup_old_event_cache(max_days: int = 14, max_rows: int = 3000) -> None:
+    """Prune stale cached event thumbnails and rows so disk usage stays bounded."""
+    try:
+        removed_paths: List[str] = []
+        with get_db() as conn:
+            old_rows = conn.execute(
+                "SELECT camera_id, event_date, start_sec, end_sec, thumb_path FROM archive_event_cache WHERE analyzed_at < datetime('now', ?)",
+                (f"-{int(max_days)} days",),
+            ).fetchall()
+            for r in old_rows:
+                if r["thumb_path"]:
+                    removed_paths.append(r["thumb_path"])
+            if old_rows:
+                conn.execute(
+                    "DELETE FROM archive_event_cache WHERE analyzed_at < datetime('now', ?)",
+                    (f"-{int(max_days)} days",),
+                )
+            total = conn.execute("SELECT COUNT(*) FROM archive_event_cache").fetchone()[0]
+            if total > max_rows:
+                overflow = total - max_rows
+                extra = conn.execute(
+                    "SELECT camera_id, event_date, start_sec, end_sec, thumb_path FROM archive_event_cache ORDER BY analyzed_at ASC LIMIT ?",
+                    (overflow,),
+                ).fetchall()
+                for r in extra:
+                    if r["thumb_path"]:
+                        removed_paths.append(r["thumb_path"])
+                    conn.execute(
+                        "DELETE FROM archive_event_cache WHERE camera_id = ? AND event_date = ? AND start_sec = ? AND end_sec = ?",
+                        (r["camera_id"], r["event_date"], r["start_sec"], r["end_sec"]),
+                    )
+        for p in removed_paths:
+            try:
+                if p and os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    except Exception:
+        pass

@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=30" />
+  <link rel="stylesheet" href="/static/style.css?v=31" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -241,35 +241,67 @@
           <div id="arch-cal-grid" class="arch-cal-grid"></div>
         </div>
 
-        <div class="arch-timeline-toolbar">
-          <div class="btn-group" id="arch-zoom-group" title="Масштаб шкалы времени">
-            <button class="btn small active" data-zoom="1">24ч</button>
-            <button class="btn small" data-zoom="4">6ч</button>
-            <button class="btn small" data-zoom="12">2ч</button>
+        <div class="arch-rail-tabs" id="arch-rail-tabs">
+          <button type="button" class="arch-rail-tab active" data-rail-tab="timeline">Хронология</button>
+          <button type="button" class="arch-rail-tab" data-rail-tab="events">
+            События <span id="arch-events-count" class="arch-tab-badge hidden">0</span>
+          </button>
+        </div>
+
+        <div id="arch-rail-timeline" class="arch-rail-panel">
+          <div class="arch-timeline-toolbar">
+            <div class="btn-group" id="arch-zoom-group" title="Масштаб шкалы времени">
+              <button class="btn small active" data-zoom="1">24ч</button>
+              <button class="btn small" data-zoom="4">6ч</button>
+              <button class="btn small" data-zoom="12">2ч</button>
+            </div>
+            <div class="arch-jump-wrap">
+              <input type="time" id="arch-jump-time" step="1" title="Перейти к точному времени" />
+              <button class="btn small" id="arch-btn-latest" title="К последней записи дня">Последн.</button>
+            </div>
           </div>
-          <div class="arch-jump-wrap">
-            <input type="time" id="arch-jump-time" step="1" title="Перейти к точному времени" />
-            <button class="btn small" id="arch-btn-latest" title="К последней записи дня">Последн.</button>
+
+          <div class="arch-timeline-legend">
+            <span><i class="leg-dot leg-cont"></i> Запись</span>
+            <span><i class="leg-dot leg-mot"></i> Движение</span>
+            <div class="arch-ev-nav-btns hidden" id="arch-ev-nav-btns">
+              <button type="button" class="arch-mini-btn" id="arch-btn-prev-ev" title="Предыдущее событие движения">◀</button>
+              <button type="button" class="arch-mini-btn" id="arch-btn-next-ev" title="Следующее событие движения">▶</button>
+            </div>
+            <span id="arch-seg-summary" class="muted" style="margin-left:auto"></span>
+          </div>
+
+          <div class="arch-timeline-scroll" id="arch-timeline-scroll">
+            <div class="arch-timeline-track" id="arch-timeline-track">
+              <div class="arch-tl-ruler" id="arch-tl-ruler"></div>
+              <div class="arch-tl-bars" id="arch-tl-bars"></div>
+              <div class="arch-tl-playhead hidden" id="arch-tl-playhead">
+                <span class="arch-tl-playhead-tag" id="arch-tl-playhead-tag">00:00:00</span>
+              </div>
+              <div class="arch-tl-hover hidden" id="arch-tl-hover">
+                <span class="arch-tl-hover-tag" id="arch-tl-hover-tag">00:00:00</span>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="arch-timeline-legend">
-          <span><i class="leg-dot leg-cont"></i> Запись</span>
-          <span><i class="leg-dot leg-mot"></i> Движение / Тревога</span>
-          <span id="arch-seg-summary" class="muted" style="margin-left:auto"></span>
-        </div>
-
-        <div class="arch-timeline-scroll" id="arch-timeline-scroll">
-          <div class="arch-timeline-track" id="arch-timeline-track">
-            <div class="arch-tl-ruler" id="arch-tl-ruler"></div>
-            <div class="arch-tl-bars" id="arch-tl-bars"></div>
-            <div class="arch-tl-playhead hidden" id="arch-tl-playhead">
-              <span class="arch-tl-playhead-tag" id="arch-tl-playhead-tag">00:00:00</span>
+        <div id="arch-rail-events" class="arch-rail-panel hidden">
+          <div class="arch-ev-toolbar">
+            <div class="arch-ev-filters" id="arch-ev-filters">
+              <button type="button" class="arch-ev-fbtn active" data-ev-filter="all" title="Все события регистратора">Все</button>
+              <button type="button" class="arch-ev-fbtn" data-ev-filter="motion" title="Движение">⚡ Движ.</button>
+              <button type="button" class="arch-ev-fbtn" data-ev-filter="alarm" title="Тревога">🔔 Тревога</button>
+              <button type="button" class="arch-ev-fbtn" data-ev-filter="smart" title="Смарт-события регистратора">🎯 Смарт</button>
             </div>
-            <div class="arch-tl-hover hidden" id="arch-tl-hover">
-              <span class="arch-tl-hover-tag" id="arch-tl-hover-tag">00:00:00</span>
+            <div class="arch-ev-tools">
+              <button type="button" class="arch-mini-btn" id="arch-ev-scan-all" title="Загрузить превью всех событий дня">↻ Все</button>
             </div>
           </div>
+          <div class="arch-ev-progress hidden" id="arch-ev-progress">
+            <span id="arch-ev-progress-text">Загрузка превью...</span>
+            <button type="button" class="arch-mini-btn" id="arch-ev-stop" title="Остановить загрузку">■</button>
+          </div>
+          <div class="arch-ev-list" id="arch-ev-list"></div>
         </div>
       </aside>
     </main>
@@ -411,9 +443,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=6"></script>
+  <script src="/static/i18n.js?v=7"></script>
   <script src="/static/player.js?v=28"></script>
-  <script src="/static/archive.js?v=36"></script>
+  <script src="/static/archive.js?v=37"></script>
   <script src="/static/app.js?v=42"></script>
 </body>
 </html>

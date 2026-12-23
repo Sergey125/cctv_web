@@ -9,7 +9,7 @@ import re
 import socket
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
@@ -23,9 +23,11 @@ from pydantic import BaseModel, Field
 
 from archive import (
     build_archive_stream_response,
+    build_day_events_from_segments,
     cancel_export_job,
     cleanup_expired_export_jobs,
     close_archive_http_client,
+    extract_archive_event_thumb,
     get_archive_days,
     get_archive_timeline,
     get_export_job_file,
@@ -49,8 +51,10 @@ from auth import (
     user_can_view_camera,
 )
 from db import (
+    DB_PATH,
     VENDOR_PRESETS,
     build_rtsp_url,
+    cleanup_old_event_cache,
     decrypt_secret,
     encrypt_secret,
     get_db,
@@ -109,6 +113,7 @@ def _get_shared_http_client() -> httpx.AsyncClient:
 async def lifespan(app: FastAPI):
     init_db()
     cleanup_expired_export_jobs(force_all=True)
+    cleanup_old_event_cache()
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
     asyncio.create_task(_probe_unknown_recorders_bg())
@@ -268,6 +273,17 @@ class ArchiveExportJobRequest(BaseModel):
     quality: str = Field(default="main", pattern="^(main|720p|sub|480p|360p)$")
     chunk_minutes: int = Field(default=0, ge=0, le=30)
     merge_mode: str = Field(default="per_day", pattern="^(per_day|per_camera|chunks)$")
+
+
+class ArchiveEventItemIn(BaseModel):
+    start: int = Field(ge=0, le=86399)
+    end: int = Field(ge=1, le=86400)
+    type: str = Field(default="motion", max_length=24)
+
+
+class ArchiveEventsAnalyzeRequest(BaseModel):
+    date: str = Field(min_length=10, max_length=10)
+    events: List[ArchiveEventItemIn] = Field(min_length=1, max_length=10)
 
 
 # ---------- Pages ----------
@@ -903,6 +919,219 @@ async def archive_timeline(
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Ошибка загрузки таймлайна архива: {exc}")
+
+
+def _event_thumbs_root() -> str:
+    return os.path.join(os.path.dirname(DB_PATH) or "/data", "event_thumbs")
+
+
+def _build_event_thumb_url(camera_id: int, date_str: str, start_sec: int, end_sec: int) -> str:
+    return f"/api/archive/{camera_id}/events/thumb?date={quote(date_str)}&start={int(start_sec)}&end={int(end_sec)}"
+
+
+def _serialize_cached_event(camera_id: int, date_str: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        labels = json.loads(row.get("labels_json") or "[]")
+    except Exception:
+        labels = []
+    try:
+        boxes = json.loads(row.get("boxes_json") or "[]")
+    except Exception:
+        boxes = []
+    tpath = row.get("thumb_path") or ""
+    has_thumb = bool(tpath and os.path.isfile(tpath))
+    return {
+        "start": int(row["start_sec"]),
+        "end": int(row["end_sec"]),
+        "type": row.get("event_type") or "motion",
+        "analyzed": has_thumb,
+        "top_category": row.get("top_category") or "motion",
+        "labels": labels if isinstance(labels, list) else [],
+        "boxes": boxes if isinstance(boxes, list) else [],
+        "thumb_url": _build_event_thumb_url(camera_id, date_str, row["start_sec"], row["end_sec"]) if has_thumb else "",
+    }
+
+
+@app.get("/api/archive/{camera_id}/events")
+async def archive_day_events(
+    camera_id: int,
+    date: str = Query(min_length=10, max_length=10),
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
+    try:
+        date_type.fromisoformat(date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некорректная дата (формат YYYY-MM-DD)")
+
+    try:
+        tl = await get_archive_timeline(rec, plain_pass, int(cam["channel"]), date)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Ошибка загрузки событий архива: {exc}")
+
+    raw_events = build_day_events_from_segments(tl.get("segments") or [])
+    with get_db() as conn:
+        cached_rows = conn.execute(
+            """
+            SELECT start_sec, end_sec, event_type, top_category, labels_json, boxes_json, thumb_path
+            FROM archive_event_cache
+            WHERE camera_id = ? AND event_date = ?
+            """,
+            (camera_id, date),
+        ).fetchall()
+    cache_map: Dict[Tuple[int, int], Dict[str, Any]] = {
+        (int(r["start_sec"]), int(r["end_sec"])): dict(r) for r in cached_rows
+    }
+
+    out_events: List[Dict[str, Any]] = []
+    for ev in raw_events:
+        key = (int(ev["start"]), int(ev["end"]))
+        cached = cache_map.get(key)
+        if cached and cached.get("thumb_path") and os.path.isfile(cached["thumb_path"]):
+            out_events.append(_serialize_cached_event(camera_id, date, cached))
+        else:
+            out_events.append(
+                {
+                    "start": key[0],
+                    "end": key[1],
+                    "type": ev.get("type") or "motion",
+                    "analyzed": False,
+                    "top_category": "motion",
+                    "labels": [],
+                    "boxes": [],
+                    "thumb_url": "",
+                }
+            )
+    return {
+        "camera_id": camera_id,
+        "date": date,
+        "events": out_events,
+    }
+
+
+@app.post("/api/archive/{camera_id}/events/analyze")
+async def archive_analyze_events(
+    camera_id: int,
+    body: ArchiveEventsAnalyzeRequest,
+    user=Depends(get_current_user),
+):
+    cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
+    try:
+        date_type.fromisoformat(body.date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некорректная дата (формат YYYY-MM-DD)")
+
+    thumbs_dir = os.path.join(_event_thumbs_root(), str(camera_id), body.date)
+    os.makedirs(thumbs_dir, exist_ok=True)
+
+    results: List[Dict[str, Any]] = []
+    for ev in body.events:
+        st = int(ev.start)
+        en = max(st + 1, int(ev.end))
+        ev_type = ev.type or "motion"
+        with get_db() as conn:
+            row = conn.execute(
+                """
+                SELECT start_sec, end_sec, event_type, top_category, labels_json, boxes_json, thumb_path
+                FROM archive_event_cache
+                WHERE camera_id = ? AND event_date = ? AND start_sec = ? AND end_sec = ?
+                """,
+                (camera_id, body.date, st, en),
+            ).fetchone()
+        if row and row["thumb_path"] and os.path.isfile(row["thumb_path"]):
+            results.append(_serialize_cached_event(camera_id, body.date, dict(row)))
+            continue
+
+        thumb_bytes = await extract_archive_event_thumb(rec, plain_pass, int(cam["channel"]), body.date, st, en)
+        if not thumb_bytes:
+            results.append(
+                {
+                    "start": st,
+                    "end": en,
+                    "type": ev_type,
+                    "analyzed": True,
+                    "failed": True,
+                    "top_category": ev_type,
+                    "labels": [ev_type],
+                    "boxes": [],
+                    "thumb_url": "",
+                }
+            )
+            continue
+
+        thumb_path = os.path.join(thumbs_dir, f"{st}_{en}.jpg")
+        try:
+            with open(thumb_path, "wb") as tf:
+                tf.write(thumb_bytes)
+        except OSError:
+            thumb_path = ""
+
+        labels_json = json.dumps([ev_type], ensure_ascii=False, separators=(",", ":"))
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO archive_event_cache (
+                    camera_id, event_date, start_sec, end_sec, event_type,
+                    top_category, labels_json, boxes_json, thumb_path, analyzed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, datetime('now'))
+                ON CONFLICT(camera_id, event_date, start_sec, end_sec) DO UPDATE SET
+                    event_type = excluded.event_type,
+                    top_category = excluded.top_category,
+                    labels_json = excluded.labels_json,
+                    thumb_path = excluded.thumb_path,
+                    analyzed_at = datetime('now')
+                """,
+                (
+                    camera_id,
+                    body.date,
+                    st,
+                    en,
+                    ev_type,
+                    ev_type,
+                    labels_json,
+                    thumb_path,
+                ),
+            )
+        results.append(
+            {
+                "start": st,
+                "end": en,
+                "type": ev_type,
+                "analyzed": True,
+                "top_category": ev_type,
+                "labels": [ev_type],
+                "boxes": [],
+                "thumb_url": _build_event_thumb_url(camera_id, body.date, st, en) if thumb_path else "",
+            }
+        )
+
+    return {"events": results}
+
+
+@app.get("/api/archive/{camera_id}/events/thumb")
+def archive_event_thumb(
+    camera_id: int,
+    date: str = Query(min_length=10, max_length=10),
+    start: int = Query(ge=0, le=86399),
+    end: int = Query(ge=1, le=86400),
+    user=Depends(get_current_user),
+):
+    _load_archive_camera_and_recorder(user, camera_id)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT thumb_path FROM archive_event_cache WHERE camera_id = ? AND event_date = ? AND start_sec = ? AND end_sec = ?",
+            (camera_id, date, start, end),
+        ).fetchone()
+    if not row or not row["thumb_path"]:
+        raise HTTPException(status_code=404, detail="Миниатюра события не найдена")
+    root = os.path.realpath(_event_thumbs_root())
+    real_p = os.path.realpath(row["thumb_path"])
+    if not real_p.startswith(root + os.sep) or not os.path.isfile(real_p):
+        raise HTTPException(status_code=404, detail="Миниатюра события не найдена")
+    return FileResponse(real_p, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 @app.get("/api/archive/{camera_id}/stream")

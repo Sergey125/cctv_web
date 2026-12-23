@@ -70,6 +70,16 @@
     panStartY: 0,
     activeExportJobId: null,
     autoDownloadedJobs: new Set(),
+    // Frigate-style Events Rail (AI detection + cached thumbnails)
+    railTab: "timeline",
+    events: [],
+    eventsLoadedKey: "",
+    eventsFilter: "all",
+    eventsShowBoxes: true,
+    eventsAbortCtrl: null,
+    eventsRunToken: 0,
+    eventsAnalyzing: false,
+    activeEventKey: "",
     helpers: null,
     initialized: false,
   };
@@ -369,12 +379,13 @@
       const yTop = secToY(seg.end, totalH);
       const yBot = secToY(seg.start, totalH);
       const h = Math.max(2, yBot - yTop);
+      const isEv = seg.type === "motion" || seg.type === "alarm" || seg.type === "smart";
       const el = document.createElement("div");
-      el.className = `arch-tl-seg ${seg.type === "motion" ? "motion" : "continuous"}`;
+      el.className = `arch-tl-seg ${isEv ? "motion" : "continuous"}`;
       el.style.top = `${yTop}px`;
       el.style.height = `${h}px`;
       bars.appendChild(el);
-      if (seg.type !== "motion") totalRecSec += seg.end - seg.start;
+      if (!isEv) totalRecSec += seg.end - seg.start;
     }
 
     if (summary) {
@@ -472,10 +483,11 @@
     if (initSegs.length > 0) {
       arch.segments = initSegs;
       renderTimeline();
+      onTimelineUpdatedForEvents();
       const lastSeg = arch.segments[arch.segments.length - 1];
       const startSec = Math.max(lastSeg.start, lastSeg.end - 120);
       scrollTimelineToSec(startSec);
-      playFromSecond(startSec);
+      playFromSecond(startSec, "nearest");
       return;
     }
 
@@ -493,6 +505,7 @@
       arch.segments = [];
       arch.currentSec = null;
       renderTimeline();
+      onTimelineUpdatedForEvents();
       updateClockDisplay(null);
       setOverlay(window.CctvI18n.t(`Записей за ${fmtDisplayDate(initDate)} нет`, `No recordings for ${fmtDisplayDate(initDate)}`));
     }
@@ -512,8 +525,12 @@
     if (!arch.selectedCamId) return;
     const reqCamId = arch.selectedCamId;
     stopVideo();
+    stopEventsAnalysis();
     arch.segments = [];
+    arch.events = [];
+    arch.eventsLoadedKey = "";
     renderTimeline();
+    updateEventsTabBadge();
     setOverlay(window.CctvI18n.t("Загрузка таймлайна...", "Loading timeline..."));
 
     try {
@@ -521,6 +538,7 @@
       if (arch.selectedCamId !== reqCamId || arch.selectedDate !== isoDate) return;
       arch.segments = (res && res.segments) || [];
       renderTimeline();
+      onTimelineUpdatedForEvents();
 
       if (arch.segments.length === 0) {
         arch.currentSec = null;
@@ -533,23 +551,67 @@
       const lastSeg = arch.segments[arch.segments.length - 1];
       const startSec = Math.max(lastSeg.start, lastSeg.end - 120);
       scrollTimelineToSec(startSec);
-      playFromSecond(startSec);
+      playFromSecond(startSec, "nearest");
     } catch (err) {
       setOverlay(window.CctvI18n.t("Ошибка загрузки таймлайна: ", "Could not load timeline: ") + window.CctvI18n.error(err.message));
     }
   }
 
-  function findSegmentAtOrAfter(sec) {
-    if (!arch.segments.length) return null;
-    for (const s of arch.segments) {
-      if (sec >= s.start && sec < s.end) return { sec, seg: s };
+  function getMergedRecordedIntervals() {
+    if (!arch.segments || arch.segments.length === 0) return [];
+    const sorted = arch.segments
+      .map((s) => ({ start: Math.max(0, Number(s.start) || 0), end: Math.min(86400, Number(s.end) || 0) }))
+      .filter((s) => s.end > s.start)
+      .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const s of sorted) {
+      if (merged.length && s.start <= merged[merged.length - 1].end + 3) {
+        merged[merged.length - 1].end = Math.max(merged[merged.length - 1].end, s.end);
+      } else {
+        merged.push({ start: s.start, end: s.end });
+      }
     }
-    // Find nearest next segment, or previous if beyond end
-    for (const s of arch.segments) {
-      if (s.start >= sec) return { sec: s.start, seg: s };
+    return merged;
+  }
+
+  // Resolve a target second against recorded intervals:
+  // mode = "forward" (skip empty gap ahead, endOfDay if none ahead)
+  // mode = "backward" (skip empty gap backward to previous segment)
+  // mode = "nearest" (prefer skipping forward first; only fall back to latest if past end of day)
+  function resolveRecordedSecond(sec, mode = "forward") {
+    const intervals = getMergedRecordedIntervals();
+    if (!intervals.length) return { sec, jumped: false, endOfDay: false };
+    for (const iv of intervals) {
+      if (sec >= iv.start && sec < iv.end - 1) {
+        return { sec, jumped: false, endOfDay: false, interval: iv };
+      }
     }
-    const last = arch.segments[arch.segments.length - 1];
-    return { sec: Math.max(last.start, last.end - 30), seg: last };
+    if (mode === "backward") {
+      for (let i = intervals.length - 1; i >= 0; i--) {
+        if (intervals[i].end <= sec) {
+          return { sec: Math.max(intervals[i].start, intervals[i].end - 10), jumped: true, endOfDay: false, interval: intervals[i] };
+        }
+      }
+      return { sec: intervals[0].start, jumped: true, endOfDay: false, interval: intervals[0] };
+    }
+    for (const iv of intervals) {
+      if (iv.start >= sec) {
+        return { sec: iv.start, jumped: true, endOfDay: false, interval: iv };
+      }
+    }
+    if (mode === "nearest") {
+      const last = intervals[intervals.length - 1];
+      return { sec: Math.max(last.start, last.end - 30), jumped: true, endOfDay: false, interval: last };
+    }
+    return { sec: null, jumped: false, endOfDay: true };
+  }
+
+  function findIntervalContaining(sec) {
+    const intervals = getMergedRecordedIntervals();
+    for (const iv of intervals) {
+      if (sec >= iv.start - 1 && sec <= iv.end + 1) return iv;
+    }
+    return null;
   }
 
   function findBytes(haystack, needle) {
@@ -592,15 +654,27 @@
     return out;
   }
 
-  async function playFromSecond(sec, autoSnap = false) {
+  async function playFromSecond(sec, snapMode = "forward", emptyHops = 0) {
     const cam = getSelectedCam();
     const video = $("#archive-video");
     if (!cam || !video) return;
 
     let targetSec = Math.max(0, Math.min(86390, Math.floor(sec)));
-    if (autoSnap && arch.segments.length > 0) {
-      const found = findSegmentAtOrAfter(targetSec);
-      if (found) targetSec = found.sec;
+    const mode = snapMode === true ? "nearest" : snapMode;
+    if (mode && arch.segments.length > 0) {
+      const resolved = resolveRecordedSecond(targetSec, mode);
+      if (resolved.endOfDay) {
+        stopVideo();
+        arch.currentSec = targetSec;
+        updateClockDisplay(targetSec);
+        setOverlay(`${window.CctvI18n.t("После", "After")} ${secToHMS(targetSec)} ${window.CctvI18n.t("записей за этот день больше нет", "there are no more recordings for this day")}`);
+        return;
+      }
+      if (resolved.jumped && resolved.sec !== null) {
+        targetSec = resolved.sec;
+        scrollTimelineToSec(targetSec);
+        toast(`⏭ ${window.CctvI18n.t("Пропущена пустота →", "Skipped empty gap →")} ${secToHMS(targetSec)}`);
+      }
     }
 
     stopVideo();
@@ -657,6 +731,13 @@
       }
 
       if (initBuf.length === 0) {
+        if (emptyHops < 3 && arch.segments.length > 0) {
+          const nextRes = resolveRecordedSecond(targetSec + 5, "forward");
+          if (nextRes && nextRes.sec !== null && nextRes.sec > targetSec + 1) {
+            playFromSecond(nextRes.sec, false, emptyHops + 1);
+            return;
+          }
+        }
         setOverlay(`${window.CctvI18n.t("На", "At")} ${secToHMS(targetSec)} ${window.CctvI18n.t("записи нет — выберите синий участок на шкале", "there is no recording. Select a blue area on the timeline.")}`);
         return;
       }
@@ -844,9 +925,12 @@
     if (arch.currentSec === null) return;
     const video = $("#archive-video");
     const targetSec = Math.max(0, Math.min(86390, Math.floor(arch.currentSec + deltaSec)));
+    const snapDir = deltaSec < 0 ? "backward" : "forward";
 
-    // Instant in-buffer seek if inside currently loaded MP4 chunk!
+    // Only do instant in-buffer seek if targetSec is actually inside a recorded interval (don't seek into empty gap)
+    const targetInsideRec = arch.segments.length === 0 || Boolean(findIntervalContaining(targetSec));
     if (
+      targetInsideRec &&
       video &&
       arch.playStartSec !== null &&
       video.buffered &&
@@ -862,7 +946,314 @@
         return;
       }
     }
-    playFromSecond(targetSec, false);
+    playFromSecond(targetSec, snapDir);
+  }
+
+  // ---------- Frigate-Style Recorder Events Feed & Thumbnail Cache ----------
+  const EV_TYPE_META = {
+    smart: { icon: "🎯", ru: "Смарт", en: "Smart", cls: "cat-smart" },
+    alarm: { icon: "🔔", ru: "Тревога", en: "Alarm", cls: "cat-alarm" },
+    motion: { icon: "⚡", ru: "Движение", en: "Motion", cls: "cat-motion" },
+    recording: { icon: "🎬", ru: "Запись", en: "Recording", cls: "cat-recording" },
+  };
+
+  function fmtEventDuration(sec) {
+    const s = Math.max(1, Math.round(sec));
+    if (s >= 60) {
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      return rem > 0 ? `${m}${window.CctvI18n.t("м", "m")} ${rem}${window.CctvI18n.t("с", "s")}` : `${m}${window.CctvI18n.t("м", "m")}`;
+    }
+    return `${s}${window.CctvI18n.t("с", "s")}`;
+  }
+
+  function fmtEventRelative(dateIso, startSec) {
+    const [y, m, d] = String(dateIso || "").split("-").map(Number);
+    if (!y || !m || !d) return "";
+    const evDate = new Date(y, m - 1, d, Math.floor(startSec / 3600), Math.floor((startSec % 3600) / 60), startSec % 60);
+    const diffSec = Math.floor((Date.now() - evDate.getTime()) / 1000);
+    if (diffSec >= 0 && diffSec < 60) return window.CctvI18n.t("только что", "just now");
+    if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)} ${window.CctvI18n.t("мин назад", "m ago")}`;
+    if (diffSec >= 3600 && diffSec < 86400 && dateIso === fmtDateISO(new Date())) {
+      return `${Math.floor(diffSec / 3600)} ${window.CctvI18n.t("ч назад", "h ago")}`;
+    }
+    return window.CctvI18n.t(`${pad(d)}.${pad(m)}`, `${pad(d)}/${pad(m)}`);
+  }
+
+  function stopEventsAnalysis() {
+    arch.eventsRunToken += 1;
+    arch.eventsAnalyzing = false;
+    if (arch.eventsAbortCtrl) {
+      try { arch.eventsAbortCtrl.abort(); } catch {}
+      arch.eventsAbortCtrl = null;
+    }
+    const prog = $("#arch-ev-progress");
+    if (prog) prog.classList.add("hidden");
+  }
+
+  function estimateEventsCountFromSegments() {
+    if (arch.events && arch.events.length > 0 && arch.eventsLoadedKey === `${arch.selectedCamId}:${arch.selectedDate}`) {
+      return arch.events.length;
+    }
+    const nativeEv = (arch.segments || []).filter((s) => s.type === "motion" || s.type === "alarm" || s.type === "smart");
+    const src = nativeEv.length ? nativeEv : (arch.segments || []).filter((s) => (s.end - s.start) <= 600);
+    return src.length;
+  }
+
+  function updateEventsTabBadge() {
+    const badge = $("#arch-events-count");
+    const navBtns = $("#arch-ev-nav-btns");
+    const cnt = estimateEventsCountFromSegments();
+    if (badge) {
+      badge.textContent = String(cnt);
+      badge.classList.toggle("hidden", cnt === 0);
+    }
+    if (navBtns) {
+      navBtns.classList.toggle("hidden", cnt === 0);
+    }
+  }
+
+  function onTimelineUpdatedForEvents() {
+    arch.events = [];
+    arch.eventsLoadedKey = "";
+    stopEventsAnalysis();
+    updateEventsTabBadge();
+    if (arch.railTab === "events") {
+      loadDayEvents(12);
+    }
+  }
+
+  function switchRailTab(tab) {
+    arch.railTab = tab === "events" ? "events" : "timeline";
+    $$("#arch-rail-tabs .arch-rail-tab").forEach((b) =>
+      b.classList.toggle("active", b.dataset.railTab === arch.railTab)
+    );
+    const tlPanel = $("#arch-rail-timeline");
+    const evPanel = $("#arch-rail-events");
+    if (tlPanel) tlPanel.classList.toggle("hidden", arch.railTab !== "timeline");
+    if (evPanel) evPanel.classList.toggle("hidden", arch.railTab !== "events");
+
+    if (arch.railTab === "events") {
+      const key = `${arch.selectedCamId}:${arch.selectedDate}`;
+      if (arch.selectedCamId && arch.eventsLoadedKey !== key) {
+        loadDayEvents(12);
+      } else {
+        renderEventsPanel();
+      }
+    } else {
+      stopEventsAnalysis();
+      if (arch.currentSec !== null) scrollTimelineToSec(arch.currentSec);
+    }
+  }
+
+  function renderEventsPanel() {
+    const listEl = $("#arch-ev-list");
+    if (!listEl) return;
+    updateEventsTabBadge();
+
+    if (!arch.selectedCamId) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:14px;text-align:center">${window.CctvI18n.t("Выберите камеру слева", "Select a camera on the left")}</div>`;
+      return;
+    }
+
+    if (arch.events.length === 0) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${window.CctvI18n.t("Событий от регистратора за выбранный день нет", "No recorder events for the selected day")}</div>`;
+      return;
+    }
+
+    const filtered = arch.events.filter((ev) => {
+      if (arch.eventsFilter === "all") return true;
+      const evType = ev.type || ev.top_category || "motion";
+      return evType === arch.eventsFilter;
+    });
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:18px;text-align:center">${window.CctvI18n.t("Событий такого типа от регистратора за этот день нет.", "No recorder events of this type for this day.")}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const ev of filtered) {
+      const evKey = `${ev.start}_${ev.end}`;
+      const evType = ev.type || ev.top_category || "motion";
+      const meta = EV_TYPE_META[evType] || EV_TYPE_META.motion;
+      const hm = `${pad(Math.floor(ev.start / 3600))}:${pad(Math.floor((ev.start % 3600) / 60))}`;
+      const durText = fmtEventDuration(ev.end - ev.start);
+      const relText = fmtEventRelative(arch.selectedDate, ev.start);
+      const typeLabel = window.CctvI18n.t(meta.ru, meta.en);
+
+      const card = document.createElement("div");
+      card.className = `arch-ev-card ${evKey === arch.activeEventKey ? "active" : ""}`;
+      card.dataset.evKey = evKey;
+
+      const thumbHtml = ev.thumb_url
+        ? `<img class="arch-ev-img" src="${esc(ev.thumb_url)}" loading="lazy" alt="" />`
+        : `<div class="arch-ev-placeholder">${ev.failed ? window.CctvI18n.t("Кадр недоступен", "Frame unavailable") : window.CctvI18n.t("Загрузка кадра...", "Loading frame...")}</div>`;
+
+      card.innerHTML = `
+        <div class="arch-ev-thumb-wrap ${!ev.analyzed ? "loading" : ""}">
+          ${thumbHtml}
+          <span class="arch-ev-dur-pill">${esc(durText)}</span>
+        </div>
+        <div class="arch-ev-foot">
+          <div class="arch-ev-foot-left">
+            <span class="arch-ev-dot ${meta.cls}"></span>
+            <span class="arch-ev-icon ${meta.cls}" title="${esc(typeLabel)}">${meta.icon}</span>
+            <span class="arch-ev-time">${hm}</span>
+            <span class="arch-ev-labels">${esc(typeLabel)}</span>
+          </div>
+          <span class="arch-ev-rel">${esc(relText)}</span>
+        </div>
+      `;
+
+      card.onclick = () => {
+        arch.activeEventKey = evKey;
+        $$("#arch-ev-list .arch-ev-card").forEach((c) => c.classList.toggle("active", c === card));
+        const preRoll = Math.max(0, ev.start - 2);
+        playFromSecond(preRoll, false);
+        if (!ev.analyzed) {
+          analyzeSpecificEvents([ev]);
+        }
+      };
+      frag.appendChild(card);
+    }
+    listEl.appendChild(frag);
+  }
+
+  async function analyzeSpecificEvents(evSubset) {
+    const camId = arch.selectedCamId;
+    const dateIso = arch.selectedDate;
+    if (!camId || !dateIso || !evSubset.length) return;
+    try {
+      const res = await api(`/api/archive/${camId}/events/analyze`, {
+        method: "POST",
+        body: JSON.stringify({
+          date: dateIso,
+          events: evSubset.map((e) => ({ start: e.start, end: e.end, type: e.type || "motion" })),
+        }),
+      });
+      if (arch.selectedCamId !== camId || arch.selectedDate !== dateIso) return;
+      const byKey = new Map(((res && res.events) || []).map((x) => [`${x.start}_${x.end}`, x]));
+      for (let i = 0; i < arch.events.length; i++) {
+        const k = `${arch.events[i].start}_${arch.events[i].end}`;
+        if (byKey.has(k)) arch.events[i] = byKey.get(k);
+      }
+      renderEventsPanel();
+    } catch {}
+  }
+
+  async function analyzeEventsBatch(maxToAnalyze = 12) {
+    const camId = arch.selectedCamId;
+    const dateIso = arch.selectedDate;
+    if (!camId || !dateIso) return;
+
+    const pending = arch.events.filter((e) => !e.analyzed);
+    if (pending.length === 0) return;
+
+    stopEventsAnalysis();
+    const myToken = arch.eventsRunToken;
+    const ctrl = new AbortController();
+    arch.eventsAbortCtrl = ctrl;
+    arch.eventsAnalyzing = true;
+
+    const todo = pending.slice(0, maxToAnalyze);
+    const total = todo.length;
+    const progWrap = $("#arch-ev-progress");
+    const progText = $("#arch-ev-progress-text");
+    if (progWrap) progWrap.classList.remove("hidden");
+
+    let done = 0;
+    const batchSize = 2;
+    try {
+      for (let i = 0; i < todo.length; i += batchSize) {
+        if (myToken !== arch.eventsRunToken || arch.selectedCamId !== camId || arch.selectedDate !== dateIso) return;
+        const slice = todo.slice(i, i + batchSize);
+        if (progText) {
+          progText.textContent = `${window.CctvI18n.t("Загрузка превью:", "Loading previews:")} ${done} / ${total}...`;
+        }
+        const resp = await fetch(`/api/archive/${camId}/events/analyze`, {
+          method: "POST",
+          credentials: "same-origin",
+          signal: ctrl.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            date: dateIso,
+            events: slice.map((e) => ({ start: e.start, end: e.end, type: e.type || "motion" })),
+          }),
+        });
+        if (myToken !== arch.eventsRunToken || arch.selectedCamId !== camId || arch.selectedDate !== dateIso) return;
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          const byKey = new Map(((data && data.events) || []).map((x) => [`${x.start}_${x.end}`, x]));
+          for (let j = 0; j < arch.events.length; j++) {
+            const k = `${arch.events[j].start}_${arch.events[j].end}`;
+            if (byKey.has(k)) arch.events[j] = byKey.get(k);
+          }
+        }
+        done += slice.length;
+        renderEventsPanel();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+    } finally {
+      if (myToken === arch.eventsRunToken) {
+        arch.eventsAnalyzing = false;
+        arch.eventsAbortCtrl = null;
+        if (progWrap) progWrap.classList.add("hidden");
+      }
+    }
+  }
+
+  async function loadDayEvents(autoScanCount = 12) {
+    const camId = arch.selectedCamId;
+    const dateIso = arch.selectedDate;
+    if (!camId || !dateIso) return;
+    const key = `${camId}:${dateIso}`;
+    const listEl = $("#arch-ev-list");
+    if (listEl) {
+      listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${window.CctvI18n.t("Загрузка событий...", "Loading events...")}</div>`;
+    }
+    try {
+      const res = await api(`/api/archive/${camId}/events?date=${dateIso}`);
+      if (arch.selectedCamId !== camId || arch.selectedDate !== dateIso) return;
+      arch.events = (res && res.events) || [];
+      arch.eventsLoadedKey = key;
+      renderEventsPanel();
+      if (arch.events.some((e) => !e.analyzed) && autoScanCount > 0) {
+        analyzeEventsBatch(autoScanCount);
+      }
+    } catch (err) {
+      if (listEl) {
+        listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${window.CctvI18n.error(err.message)}</div>`;
+      }
+    }
+  }
+
+  function jumpToAdjacentEvent(dir) {
+    const mot = (arch.segments || []).filter((s) => s.type === "motion");
+    const src = mot.length ? mot : (arch.segments || []);
+    if (!src.length) return;
+    const cur = arch.currentSec !== null ? arch.currentSec : 0;
+    const ordered = [...src].sort((a, b) => a.start - b.start);
+    if (dir > 0) {
+      const next = ordered.find((s) => s.start > cur + 3);
+      if (next) {
+        scrollTimelineToSec(next.start);
+        playFromSecond(Math.max(0, next.start - 2), false);
+      } else {
+        toast(window.CctvI18n.t("Это последнее событие за день", "This is the last event of the day"));
+      }
+    } else {
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (ordered[i].start < cur - 5) {
+          scrollTimelineToSec(ordered[i].start);
+          playFromSecond(Math.max(0, ordered[i].start - 2), false);
+          return;
+        }
+      }
+      toast(window.CctvI18n.t("Это первое событие за день", "This is the first event of the day"));
+    }
   }
 
   // ---------- Download & Multi-Camera Date-Range Export Modal ----------
@@ -1563,6 +1954,12 @@
     video.addEventListener("error", () => {
       clearWaitTimer();
       if (arch.playStartSec !== null) {
+        const cur = arch.currentSec !== null ? arch.currentSec : arch.playStartSec;
+        const nextRes = resolveRecordedSecond(cur + 5, "forward");
+        if (nextRes && nextRes.sec !== null && nextRes.sec > cur + 2 && nextRes.jumped) {
+          playFromSecond(nextRes.sec, false, 1);
+          return;
+        }
         setOverlay(window.CctvI18n.t("Не удалось загрузить видео на выбранное время — попробуйте другой участок таймлайна", "Could not load video at the selected time. Try a different section of the timeline."));
       }
     });
@@ -1575,17 +1972,36 @@
       const elapsed = Math.max(0, video.currentTime - (arch.mediaBaseOffset || 0));
       arch.currentSec = Math.min(86399, arch.playStartSec + elapsed);
       updateClockDisplay(arch.currentSec);
+
+      // If current playback crossed out of a recorded interval into an empty gap, jump forward automatically
+      if (!video.paused && arch.segments.length > 0 && elapsed > 3) {
+        const curIv = findIntervalContaining(arch.currentSec);
+        if (!curIv) {
+          const nextRes = resolveRecordedSecond(arch.currentSec + 1, "forward");
+          if (nextRes && nextRes.sec !== null && nextRes.sec > arch.currentSec + 3) {
+            scrollTimelineToSec(nextRes.sec);
+            toast(`⏭ ${window.CctvI18n.t("Пропущена пустота →", "Skipped empty gap →")} ${secToHMS(nextRes.sec)}`);
+            playFromSecond(nextRes.sec, false);
+          }
+        }
+      }
     });
     video.addEventListener("ended", () => {
       if (arch.playStartSec === null) return;
-      const elapsed = Math.max(10, (video.currentTime || arch.segmentDuration) - (arch.mediaBaseOffset || 0));
-      const nextSec = Math.floor(arch.playStartSec + elapsed);
-      if (nextSec < 86380) {
-        const nextSeg = findSegmentAtOrAfter(nextSec);
-        if (nextSeg && nextSeg.sec > arch.playStartSec + 2) {
-          playFromSecond(nextSeg.sec, false);
+      const elapsed = Math.max(5, (video.currentTime || arch.segmentDuration) - (arch.mediaBaseOffset || 0));
+      const nextSec = Math.floor(arch.playStartSec + elapsed) + 1;
+      if (nextSec < 86385) {
+        const nextRes = resolveRecordedSecond(nextSec, "forward");
+        if (nextRes && nextRes.sec !== null && nextRes.sec > arch.playStartSec + 1) {
+          if (nextRes.jumped) {
+            scrollTimelineToSec(nextRes.sec);
+            toast(`⏭ ${window.CctvI18n.t("Пропущена пустота →", "Skipped empty gap →")} ${secToHMS(nextRes.sec)}`);
+          }
+          playFromSecond(nextRes.sec, false);
+          return;
         }
       }
+      setOverlay(window.CctvI18n.t("Записи за этот день закончились", "End of recordings for this day"));
     });
 
     // Transport buttons
@@ -1767,7 +2183,7 @@
       const s = hmsToSec(e.target.value);
       if (s !== null && arch.selectedCamId) {
         scrollTimelineToSec(s);
-        playFromSecond(s, false);
+        playFromSecond(s, "nearest");
       }
     });
     $("#arch-btn-latest").onclick = () => {
@@ -1775,8 +2191,49 @@
       const last = arch.segments[arch.segments.length - 1];
       const s = Math.max(last.start, last.end - 60);
       scrollTimelineToSec(s);
-      playFromSecond(s, false);
+      playFromSecond(s, "nearest");
     };
+
+    // Rail tabs (Timeline / Recorder Events) & Event filters
+    $$("#arch-rail-tabs .arch-rail-tab").forEach((btn) => {
+      btn.onclick = () => switchRailTab(btn.dataset.railTab);
+    });
+    $$("#arch-ev-filters .arch-ev-fbtn").forEach((btn) => {
+      btn.onclick = () => {
+        arch.eventsFilter = btn.dataset.evFilter || "all";
+        $$("#arch-ev-filters .arch-ev-fbtn").forEach((b) => b.classList.toggle("active", b === btn));
+        renderEventsPanel();
+      };
+    });
+    const scanAllBtn = $("#arch-ev-scan-all");
+    if (scanAllBtn) {
+      scanAllBtn.onclick = () => {
+        if (arch.events.some((e) => !e.analyzed)) {
+          analyzeEventsBatch(arch.events.length);
+        } else {
+          toast(window.CctvI18n.t("Все превью за этот день уже загружены", "All previews for this day are already loaded"));
+        }
+      };
+    }
+    const stopEvBtn = $("#arch-ev-stop");
+    if (stopEvBtn) stopEvBtn.onclick = stopEventsAnalysis;
+
+    const prevEvBtn = $("#arch-btn-prev-ev");
+    const nextEvBtn = $("#arch-btn-next-ev");
+    if (prevEvBtn) prevEvBtn.onclick = () => jumpToAdjacentEvent(-1);
+    if (nextEvBtn) nextEvBtn.onclick = () => jumpToAdjacentEvent(1);
+
+    // Progressive infinite-scroll analysis as user scrolls down Events feed
+    const evListEl = $("#arch-ev-list");
+    if (evListEl) {
+      evListEl.addEventListener("scroll", () => {
+        if (arch.eventsAnalyzing || arch.railTab !== "events") return;
+        const nearBottom = evListEl.scrollTop + evListEl.clientHeight >= evListEl.scrollHeight - 240;
+        if (nearBottom && arch.events.some((e) => !e.analyzed)) {
+          analyzeEventsBatch(8);
+        }
+      });
+    }
 
     // Interactive Vertical Timeline Scrubbing (hover + click + drag)
     const track = $("#arch-timeline-track");
@@ -1814,7 +2271,7 @@
       if (!arch.draggingTl) return;
       arch.draggingTl = false;
       if (arch.selectedCamId && arch.currentSec !== null) {
-        playFromSecond(arch.currentSec, true);
+        playFromSecond(arch.currentSec, "nearest");
       }
     });
   }
@@ -1859,6 +2316,7 @@
     },
     stop() {
       stopVideo();
+      stopEventsAnalysis();
     },
     // Programmatic helpers (used by diagnostics / automation)
     playAt(sec, quality) {

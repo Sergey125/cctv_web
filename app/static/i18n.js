@@ -102,7 +102,23 @@
   "К последней записи дня": "Jump to the last recording of the day",
   "Последн.": "Latest",
   "Запись": "Recording",
+  "Движение": "Motion",
   "Движение / Тревога": "Motion / Alarm",
+  "Хронология": "Timeline",
+  "События": "Events",
+  "Все": "All",
+  "Все события регистратора": "All recorder events",
+  "⚡ Движ.": "⚡ Motion",
+  "🔔 Тревога": "🔔 Alarm",
+  "Тревога": "Alarm",
+  "🎯 Смарт": "🎯 Smart",
+  "Смарт-события регистратора": "Recorder smart events",
+  "↻ Все": "↻ All",
+  "Загрузить превью всех событий дня": "Load previews for all events of the day",
+  "Загрузка превью...": "Loading previews...",
+  "Остановить загрузку": "Stop loading",
+  "Предыдущее событие движения": "Previous motion event",
+  "Следующее событие движения": "Next motion event",
   "Регистраторы": "Recorders",
   "Камеры": "Cameras",
   "Роли": "Roles",
@@ -183,7 +199,8 @@
   "Нет доступа к этой выгрузке": "You do not have access to this export",
   "Файл экспорта ещё не готов": "The export file is not ready yet",
   "За выбранный период записей на указанных камерах не найдено": "No recordings found for the selected cameras and date range",
-  "Не удалось скачать ни одного видеофрагмента за выбранный период": "Could not download any video clips for the selected period"
+  "Не удалось скачать ни одного видеофрагмента за выбранный период": "Could not download any video clips for the selected period",
+  "Миниатюра события не найдена": "Event thumbnail not found"
 };
   const error = value => language === "en" && Object.hasOwn(errorEnglish, value)
     ? errorEnglish[value] : value;

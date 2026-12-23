@@ -816,7 +816,7 @@ async def get_archive_timeline(
         ch0 = max(0, int(channel) - 1)
         day_start = int(datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=timezone.utc).timestamp())
         day_end = day_start + 86399
-        for ft, seg_type in ((5, "continuous"), (2, "motion")):
+        for ft, seg_type in ((5, "continuous"), (2, "motion"), (3, "alarm"), (4, "smart")):
             try:
                 j = await _altcam_post(
                     host,
@@ -2510,6 +2510,195 @@ def get_export_job_file(job_id: str, user: Dict[str, Any]) -> Tuple[str, str, st
     # Refresh TTL on download so an active transfer never expires mid-stream
     job["finished_at"] = time.time()
     return job["file_path"], job["filename"], job["media_type"]
+
+
+def build_day_events_from_segments(segments: List[Dict[str, Any]], max_events: int = 200) -> List[Dict[str, Any]]:
+    """
+    Build clean Frigate-style event intervals strictly from what the recorder itself reported (newest first).
+    Prefers explicit recorder event types ('motion', 'alarm', 'smart'); on recorders that only expose
+    short clip intervals (e.g. Tantos motion clips <= 10 min), uses those native clips.
+    """
+    if not segments:
+        return []
+    native_events = [s for s in segments if s.get("type") in ("motion", "alarm", "smart")]
+    if native_events:
+        source = native_events
+    else:
+        short_clips = [s for s in segments if (int(s["end"]) - int(s["start"])) <= 600]
+        if short_clips:
+            source = [{"start": s["start"], "end": s["end"], "type": "motion"} for s in short_clips]
+        else:
+            source = [{"start": s["start"], "end": s["end"], "type": "recording"} for s in segments]
+
+    type_prio = {"smart": 3, "alarm": 2, "motion": 1, "recording": 0}
+    ordered = sorted(source, key=lambda x: (int(x["start"]), int(x["end"])))
+    merged: List[Dict[str, Any]] = []
+    for s in ordered:
+        st = max(0, min(86399, int(s["start"])))
+        en = max(st + 1, min(86400, int(s["end"])))
+        tp = s.get("type") or "motion"
+        if merged and st <= merged[-1]["end"] + 10 and (en - merged[-1]["start"]) <= 300:
+            merged[-1]["end"] = max(merged[-1]["end"], en)
+            if type_prio.get(tp, 0) > type_prio.get(merged[-1]["type"], 0):
+                merged[-1]["type"] = tp
+        else:
+            merged.append({"start": st, "end": en, "type": tp})
+
+    merged.reverse()
+    return merged[:max_events]
+
+
+_EVENT_EXTRACT_SEM: Optional[asyncio.Semaphore] = None
+
+
+def _get_event_extract_sem() -> asyncio.Semaphore:
+    global _EVENT_EXTRACT_SEM
+    if _EVENT_EXTRACT_SEM is None:
+        _EVENT_EXTRACT_SEM = asyncio.Semaphore(3)
+    return _EVENT_EXTRACT_SEM
+
+
+async def extract_archive_event_thumb(
+    rec: Dict[str, Any],
+    plain_pass: str,
+    channel: int,
+    date_str: str,
+    start_sec: int,
+    end_sec: int,
+) -> Optional[bytes]:
+    """Extract 1 representative JPEG thumbnail (480px wide) directly from the recorder for an archive event."""
+    driver = rec.get("archive_driver") or ""
+    if rec.get("archive_support") not in ("full", "partial") or not driver:
+        return None
+    try:
+        d = date.fromisoformat(date_str)
+    except ValueError:
+        return None
+
+    st_sec = max(0, min(86398, int(start_sec)))
+    en_sec = max(st_sec + 1, min(86400, int(end_sec)))
+    dur = en_sec - st_sec
+    base_dt = datetime(d.year, d.month, d.day)
+    # Grab thumbnail slightly inside the event (2s in for >=6s events) so the triggering subject is visible
+    snap_offset = min(2, max(0, dur // 3)) if dur >= 4 else 0
+    snap_sec = min(86399, st_sec + snap_offset)
+
+    sem = _get_event_extract_sem()
+    async with sem:
+        # Fast native JPEG snapshot on DevLine (:9786/cameras/{ch0}/image?time=...)
+        if driver == "devline":
+            ch0 = max(0, int(channel) - 1)
+            host = rec["host"]
+            user = rec.get("username", "")
+            client = _get_http_client()
+            ts = (base_dt + timedelta(seconds=snap_sec)).strftime("%Y-%m-%dT%H:%M:%S")
+            url = f"http://{host}:9786/cameras/{ch0}/image?time={ts}&width=480"
+            try:
+                r = await client.get(url, auth=(user, plain_pass), timeout=5.0)
+                if r.status_code == 200 and r.content and r.content[:2] == b"\xff\xd8":
+                    return r.content
+            except Exception:
+                return None
+            return None
+
+        # Grab single keyframe from recorder playback stream via lightweight ffmpeg
+        clip_dur = min(6, max(4, dur - snap_offset))
+        start_dt = base_dt + timedelta(seconds=snap_sec)
+        local_cancel = asyncio.Event()
+        gen = _build_driver_generator(
+            rec,
+            plain_pass,
+            int(channel),
+            start_dt,
+            clip_dur,
+            quality="main",
+            download=False,
+            request=None,
+            cancel_ev=local_cancel,
+        )
+        proc: Optional[asyncio.subprocess.Process] = None
+        feeder_task: Optional[asyncio.Task] = None
+        thumb: Optional[bytes] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-threads", "1",
+                "-i", "pipe:0",
+                "-vf", "scale=480:-2",
+                "-vframes", "1",
+                "-q:v", "5",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+
+            async def _feed() -> None:
+                assert proc is not None and proc.stdin is not None
+                try:
+                    async for ch in gen:
+                        if local_cancel.is_set() or proc.returncode is not None:
+                            break
+                        if ch:
+                            proc.stdin.write(ch)
+                            await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
+                    pass
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+
+            feeder_task = asyncio.create_task(_feed())
+            assert proc.stdout is not None
+            buf = bytearray()
+            deadline = time.monotonic() + 7.0
+            while thumb is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=min(rem, 4.0))
+                except asyncio.TimeoutError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                soi = buf.find(b"\xff\xd8")
+                if soi != -1:
+                    eoi = buf.find(b"\xff\xd9", soi + 2)
+                    if eoi != -1:
+                        thumb = bytes(buf[soi : eoi + 2])
+                        break
+        except Exception as exc:
+            logger.debug("Event thumbnail extraction failed cam_ch=%s %s: %s", channel, date_str, exc)
+        finally:
+            local_cancel.set()
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if feeder_task is not None:
+                if not feeder_task.done():
+                    feeder_task.cancel()
+                try:
+                    await asyncio.wait_for(feeder_task, timeout=1.5)
+                except Exception:
+                    pass
+            if proc is not None and proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except Exception:
+                    pass
+        return thumb
 
 
 def cancel_export_job(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
