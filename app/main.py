@@ -33,6 +33,7 @@ from archive import (
     get_export_job_file,
     get_export_job_status,
     probe_recorder_archive,
+    prune_archive_caches,
     start_export_job,
 )
 from auth import (
@@ -109,6 +110,30 @@ def _get_shared_http_client() -> httpx.AsyncClient:
     return _SHARED_HTTP_CLIENT
 
 
+async def _background_housekeeping_loop():
+    """Ultra-lightweight janitor: sleeps 30m, sweeps expired temp exports/thumbs/in-memory caches."""
+    try:
+        while True:
+            await asyncio.sleep(1800.0)
+            try:
+                cleanup_expired_export_jobs(force_all=False)
+                cleanup_old_event_cache()
+                prune_archive_caches()
+                now = time.time()
+                cutoff = now - _LOGIN_WINDOW_SEC
+                for store in (_LOGIN_FAILURES_IP_USER, _LOGIN_FAILURES_IP):
+                    for k in list(store.keys()):
+                        kept = [ts for ts in store[k] if ts > cutoff]
+                        if kept:
+                            store[k] = kept
+                        else:
+                            store.pop(k, None)
+            except Exception as exc:
+                logger.debug("Background housekeeping tick error: %s", exc)
+    except asyncio.CancelledError:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
@@ -117,9 +142,15 @@ async def lifespan(app: FastAPI):
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
     asyncio.create_task(_probe_unknown_recorders_bg())
+    janitor_task = asyncio.create_task(_background_housekeeping_loop())
     try:
         yield
     finally:
+        janitor_task.cancel()
+        try:
+            await janitor_task
+        except asyncio.CancelledError:
+            pass
         cleanup_expired_export_jobs(force_all=True)
         global _SHARED_HTTP_CLIENT
         if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
@@ -795,7 +826,13 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     last_ws_touch = time.monotonic()
 
     try:
-        async with websockets.connect(upstream_url, max_size=16 * 1024 * 1024) as upstream:
+        async with websockets.connect(
+            upstream_url,
+            max_size=16 * 1024 * 1024,
+            open_timeout=8.0,
+            ping_interval=20.0,
+            ping_timeout=10.0,
+        ) as upstream:
             async def client_to_upstream():
                 try:
                     while True:
@@ -818,9 +855,9 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                             last_ws_touch = now_m
                             touch_user_seen(uid)
                         if isinstance(msg, bytes):
-                            await websocket.send_bytes(msg)
+                            await asyncio.wait_for(websocket.send_bytes(msg), timeout=10.0)
                         else:
-                            await websocket.send_text(msg)
+                            await asyncio.wait_for(websocket.send_text(msg), timeout=10.0)
                 except Exception:
                     pass
 

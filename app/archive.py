@@ -587,6 +587,22 @@ async def probe_recorder_archive(
     }
 
 
+# Short-lived in-memory cache of calendar day lists (avoids repeated NVR RPC when switching months/cameras)
+_DAYS_CACHE: Dict[Tuple[str, int, int, int], Tuple[float, List[int]]] = {}
+_DAYS_CACHE_CURRENT_TTL = 60.0
+_DAYS_CACHE_PAST_TTL = 600.0
+
+
+def prune_archive_caches() -> None:
+    """Drop expired in-memory archive cache entries (called periodically by lightweight janitor)."""
+    now_ts = time.time()
+    for cache in (_TIMELINE_CACHE, _DAYS_CACHE, _QV_RECORDS_CACHE):
+        for k in [ck for ck, (exp, _) in list(cache.items()) if exp <= now_ts]:
+            cache.pop(k, None)
+    for k in [ck for ck, ev in list(_ACTIVE_STREAM_CANCELS.items()) if ev.is_set()]:
+        _ACTIVE_STREAM_CANCELS.pop(k, None)
+
+
 # ---------- Calendar Days With Recordings ----------
 
 async def get_archive_days(
@@ -602,6 +618,23 @@ async def get_archive_days(
 
     if month < 1 or month > 12 or year < 2000 or year > 2100:
         raise HTTPException(status_code=400, detail="Некорректный год или месяц")
+
+    now_ts = time.time()
+    days_key = (host, int(channel), int(year), int(month))
+    cached_days = _DAYS_CACHE.get(days_key)
+    if cached_days and cached_days[0] > now_ts:
+        return list(cached_days[1])
+
+    today = date.today()
+    is_past_month = (year, month) < (today.year, today.month)
+    ttl = _DAYS_CACHE_PAST_TTL if is_past_month else _DAYS_CACHE_CURRENT_TTL
+
+    def _store_days(vals: List[int]) -> List[int]:
+        if len(_DAYS_CACHE) > 256:
+            for k in [ck for ck, (exp, _) in list(_DAYS_CACHE.items()) if exp <= now_ts]:
+                _DAYS_CACHE.pop(k, None)
+        _DAYS_CACHE[days_key] = (time.time() + ttl, list(vals))
+        return vals
 
     last_day = calendar.monthrange(year, month)[1]
     next_y, next_m = (year + 1, 1) if month == 12 else (year, month + 1)
@@ -631,8 +664,8 @@ async def get_archive_days(
                 if isinstance(tl, list):
                     days = [i + 1 for i, v in enumerate(tl[:last_day]) if v]
                     if days:
-                        return days
-        return []
+                        return _store_days(days)
+        return _store_days([])
 
     if driver == "altcam_longse":
         ch0 = max(0, int(channel) - 1)
@@ -663,11 +696,11 @@ async def get_archive_days(
                         found_days.add(di)
             except Exception:
                 continue
-        return sorted(found_days)
+        return _store_days(sorted(found_days))
 
     if driver == "tantos_qv":
         try:
-            return await _qv_query_days(host, user, plain_pass, channel, year, month)
+            return _store_days(await _qv_query_days(host, user, plain_pass, channel, year, month))
         except Exception as exc:
             logger.debug("Tantos QV query_days error: %s", exc)
             return []
@@ -698,7 +731,7 @@ async def get_archive_days(
                 for m in re.finditer(r"<startTime>(\d{4})-(\d{2})-(\d{2})T", r.text):
                     if int(m.group(1)) == year and int(m.group(2)) == month:
                         found_days.add(int(m.group(3)))
-        return sorted(found_days)
+        return _store_days(sorted(found_days))
 
     if driver == "dahua":
         found_days = set()
@@ -735,7 +768,7 @@ async def get_archive_days(
                     await c.get(f"http://{host}/cgi-bin/mediaFileFind.cgi?action=destroy&object={obj}", auth=auth)
                 except Exception:
                     pass
-        return sorted(found_days)
+        return _store_days(sorted(found_days))
 
     return []
 
@@ -1003,9 +1036,10 @@ async def get_archive_timeline(
         "segments": _merge_segments(segments),
     }
     if len(_TIMELINE_CACHE) > 256:
-        for k in [ck for ck, (exp, _) in _TIMELINE_CACHE.items() if exp <= now_ts]:
+        for k in [ck for ck, (exp, _) in list(_TIMELINE_CACHE.items()) if exp <= now_ts]:
             _TIMELINE_CACHE.pop(k, None)
-    _TIMELINE_CACHE[tl_key] = (time.time() + _TIMELINE_CACHE_TTL, result)
+    tl_ttl = 300.0 if d < date.today() else _TIMELINE_CACHE_TTL
+    _TIMELINE_CACHE[tl_key] = (time.time() + tl_ttl, result)
     return result
 
 

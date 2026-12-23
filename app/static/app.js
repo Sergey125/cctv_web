@@ -16,8 +16,12 @@
     collapsedRecorders: new Set(),
     activeView: "live",
     bgPauseTimer: null,
-    bgPausedCamIds: null,
     bgPausedTour: false,
+    bgSuspended: false,
+    fsSlotIdx: null,
+    fsAutoHdSlot: null,
+    cellObserver: null,
+    offscreenTimers: new Map(), // slotIndex -> timerId
     tourTimer: null,
     tourRunning: false,
     savedViews: {},
@@ -29,11 +33,12 @@
     adminUsers: [],
   };
 
-  // Live date & time clock in topbar + presence heartbeat
+  // Live date & time clock in topbar + presence heartbeat (skips DOM ticks while hidden)
   function startClock() {
     const el = document.querySelector("#live-clock");
     if (!el) return;
     const tick = () => {
+      if (document.hidden) return;
       const now = new Date();
       const pad = (n) => String(n).padStart(2, "0");
       const sep = window.CctvI18n.t(".", "/");
@@ -41,6 +46,9 @@
     };
     tick();
     setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) tick();
+    });
   }
   startClock();
 
@@ -50,7 +58,7 @@
   }
   setInterval(() => {
     if (state.user && !document.hidden) sendPresencePing();
-  }, 45000);
+  }, 55000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.user) sendPresencePing();
   });
@@ -556,8 +564,10 @@
       clearTimeout(state.bgPauseTimer);
       state.bgPauseTimer = null;
     }
-    state.bgPausedCamIds = null;
+    state.bgSuspended = false;
     state.bgPausedTour = false;
+    state.fsSlotIdx = null;
+    state.fsAutoHdSlot = null;
   }
 
   async function switchMainView(view, targetCamId = null) {
@@ -606,7 +616,49 @@
     state.recorders.clear();
   }
 
+  function ensureCellObserver() {
+    if (state.cellObserver || typeof IntersectionObserver === "undefined") return state.cellObserver;
+    state.cellObserver = new IntersectionObserver(
+      (entries) => {
+        if (state.activeView !== "live" || document.hidden || state.bgSuspended) return;
+        for (const io of entries) {
+          const slotIdx = Number(io.target.dataset.slotIdx);
+          if (Number.isNaN(slotIdx)) continue;
+          const prevT = state.offscreenTimers.get(slotIdx);
+          if (io.isIntersecting) {
+            if (prevT) {
+              clearTimeout(prevT);
+              state.offscreenTimers.delete(slotIdx);
+            }
+            const player = state.players.get(slotIdx);
+            if (player) {
+              player.resume("offscreen", 40);
+            }
+          } else {
+            if (prevT || state.fsSlotIdx === slotIdx || state.recorders.has(slotIdx)) continue;
+            const t = setTimeout(() => {
+              state.offscreenTimers.delete(slotIdx);
+              if (document.hidden || state.fsSlotIdx === slotIdx || state.recorders.has(slotIdx)) return;
+              const player = state.players.get(slotIdx);
+              if (player && !player.pausedByUser) {
+                player.suspend("offscreen");
+              }
+            }, 2500);
+            state.offscreenTimers.set(slotIdx, t);
+          }
+        }
+      },
+      { threshold: 0.05 }
+    );
+    return state.cellObserver;
+  }
+
   function destroySlot(slotIdx) {
+    const offT = state.offscreenTimers.get(slotIdx);
+    if (offT) {
+      clearTimeout(offT);
+      state.offscreenTimers.delete(slotIdx);
+    }
     const rec = state.recorders.get(slotIdx);
     if (rec) {
       try { rec.stop(); } catch {}
@@ -619,6 +671,9 @@
     }
     const entry = state.cellMap.get(slotIdx);
     if (entry) {
+      if (state.cellObserver && entry.cell) {
+        try { state.cellObserver.unobserve(entry.cell); } catch {}
+      }
       if (entry.abort) entry.abort.abort();
       if (entry.cell && entry.cell.parentNode) entry.cell.remove();
       state.cellMap.delete(slotIdx);
@@ -626,6 +681,11 @@
   }
 
   function destroyAllPlayers() {
+    for (const t of state.offscreenTimers.values()) clearTimeout(t);
+    state.offscreenTimers.clear();
+    if (state.cellObserver) {
+      try { state.cellObserver.disconnect(); } catch {}
+    }
     stopAllRecordings();
     for (const player of state.players.values()) player.destroy();
     state.players.clear();
@@ -633,46 +693,113 @@
       if (entry.abort) entry.abort.abort();
     }
     state.cellMap.clear();
+    state.fsSlotIdx = null;
+    state.fsAutoHdSlot = null;
     const grid = $("#camera-grid");
     if (grid) grid.innerHTML = "";
   }
 
-  // Auto-pause live streams after 30s in a hidden browser tab to save CPU, GPU, and NVR bandwidth
-  // (skipped whenever local PC video recording is active).
+  // Game-engine occlusion culling + Auto-LOD on Fullscreen:
+  // While one camera is fullscreen, all hidden grid cameras hibernate (0% CPU/GPU/NVR load),
+  // and the fullscreen camera automatically upgrades SD -> HD when permitted.
+  document.addEventListener("fullscreenchange", () => {
+    if (state.activeView !== "live") return;
+    const fsEl = document.fullscreenElement;
+    const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
+    const newFsSlot = fsCell ? Number(fsCell.dataset.slotIdx) : null;
+
+    if (newFsSlot !== null && !Number.isNaN(newFsSlot)) {
+      state.fsSlotIdx = newFsSlot;
+      // 1. Suspend all occluded grid players (skip any actively recording to PC)
+      for (const [slotIdx, player] of state.players.entries()) {
+        if (slotIdx === newFsSlot) {
+          player.resume("occluded", 0);
+          player.resume("offscreen", 0);
+          continue;
+        }
+        if (state.recorders.has(slotIdx)) continue;
+        player.suspend("occluded");
+      }
+      // 2. Auto-LOD: boost fullscreen camera from SD -> HD temporarily (if allowed & not recording)
+      const fsSlotObj = state.slots[newFsSlot];
+      const fsCam = fsSlotObj ? state.cameraMap.get(fsSlotObj.cameraId) : null;
+      const fsPlayer = state.players.get(newFsSlot);
+      if (
+        fsPlayer &&
+        fsCam &&
+        fsCam.has_sub &&
+        canUseHd() &&
+        fsPlayer.quality === "sub" &&
+        !fsPlayer.pausedByUser &&
+        !state.recorders.has(newFsSlot)
+      ) {
+        state.fsAutoHdSlot = newFsSlot;
+        fsPlayer.setQuality("main");
+        const entry = state.cellMap.get(newFsSlot);
+        if (entry && entry.qBtn) entry.qBtn.textContent = "HD";
+      }
+    } else if (state.fsSlotIdx !== null) {
+      const prevAutoSlot = state.fsAutoHdSlot;
+      state.fsSlotIdx = null;
+      state.fsAutoHdSlot = null;
+      // Revert temporary Auto-LOD HD back to grid SD
+      if (prevAutoSlot !== null) {
+        const prevSlotObj = state.slots[prevAutoSlot];
+        const prevPlayer = state.players.get(prevAutoSlot);
+        if (prevSlotObj && prevPlayer && prevSlotObj.quality === "sub" && !state.recorders.has(prevAutoSlot)) {
+          prevPlayer.setQuality("sub");
+          const entry = state.cellMap.get(prevAutoSlot);
+          if (entry && entry.qBtn) entry.qBtn.textContent = "SD";
+        }
+      }
+      // Smoothly resume occluded grid cameras with staggered ramp
+      let stagger = 0;
+      for (const [slotIdx, player] of state.players.entries()) {
+        if (player.suspendReasons && player.suspendReasons.has("occluded")) {
+          player.resume("occluded", stagger++ * 65);
+        }
+      }
+    }
+  });
+
+  // Game-engine lightweight background mode:
+  // 3 seconds after the browser tab is hidden, live streams suspend (0% NVR/go2rtc/GPU load)
+  // while keeping each camera's frozen last frame preview; cameras with active PC recording stay live.
   document.addEventListener("visibilitychange", () => {
     if (!state.user) return;
     if (document.hidden) {
-      if (state.activeView !== "live" || state.players.size === 0 || state.recorders.size > 0) return;
+      if (state.activeView !== "live" || state.players.size === 0) return;
       if (state.bgPauseTimer) clearTimeout(state.bgPauseTimer);
       state.bgPauseTimer = setTimeout(() => {
         state.bgPauseTimer = null;
-        if (!document.hidden || state.activeView !== "live" || state.recorders.size > 0) return;
-        const playingIds = state.slots.filter((s) => s && s.playing).map((s) => s.cameraId);
-        if (playingIds.length === 0) return;
-        state.bgPausedCamIds = new Set(playingIds);
-        state.bgPausedTour = state.tourRunning;
-        stopTour();
-        for (const player of state.players.values()) player.destroy();
-        state.players.clear();
-        $$(".grid-cell .cell-overlay").forEach((ov) => {
-          ov.textContent = window.CctvI18n.t("Приостановлено в фоне", "Paused in background");
-          ov.classList.remove("hidden");
-        });
-      }, 30000);
+        if (!document.hidden || state.activeView !== "live") return;
+        let suspendedAny = false;
+        for (const [slotIdx, player] of state.players.entries()) {
+          if (state.recorders.has(slotIdx)) continue;
+          player.suspend("bg");
+          suspendedAny = true;
+        }
+        if (suspendedAny) {
+          state.bgSuspended = true;
+          state.bgPausedTour = state.tourRunning;
+          if (state.tourRunning) stopTour();
+        }
+      }, 3000);
     } else {
       if (state.bgPauseTimer) {
         clearTimeout(state.bgPauseTimer);
         state.bgPauseTimer = null;
       }
-      if (state.bgPausedCamIds && state.activeView === "live") {
-        const resumeIds = state.bgPausedCamIds;
+      if (state.bgSuspended && state.activeView === "live") {
         const resumeTour = state.bgPausedTour;
-        state.bgPausedCamIds = null;
+        state.bgSuspended = false;
         state.bgPausedTour = false;
-        for (const s of state.slots) {
-          if (s && resumeIds.has(s.cameraId)) s.playing = true;
+        let stagger = 0;
+        for (const [slotIdx, player] of state.players.entries()) {
+          if (player.suspendReasons && player.suspendReasons.has("bg")) {
+            player.resume("bg", stagger++ * 65);
+          }
         }
-        renderAllLive();
         if (resumeTour) startTour();
       }
     }
@@ -1106,13 +1233,22 @@
       const targetPage = Math.floor(idx / cellsPerPage());
       const existingPlayer = state.players.get(idx);
       if (targetPage === state.page && existingPlayer && state.slots[idx].playing) {
+        if (state.fsAutoHdSlot === idx) state.fsAutoHdSlot = null;
         state.slots[idx].quality = effectiveQ;
         saveLayout();
-        existingPlayer.setQuality(effectiveQ);
-        const cell = $(`.grid-cell[data-slot-idx="${idx}"]`);
-        if (cell) {
-          const qBtn = cell.querySelector(".btn-q");
-          if (qBtn) qBtn.textContent = effectiveQ === "sub" ? "SD" : "HD";
+        if (existingPlayer.pausedByUser) {
+          existingPlayer.quality = effectiveQ;
+          existingPlayer.resumeLive();
+        } else {
+          existingPlayer.setQuality(effectiveQ);
+        }
+        const entry = state.cellMap.get(idx);
+        if (entry) {
+          if (entry.qBtn) entry.qBtn.textContent = effectiveQ === "sub" ? "SD" : "HD";
+          if (entry.pauseBtn) {
+            entry.pauseBtn.innerHTML = "&#9208;";
+            entry.pauseBtn.classList.remove("active-state");
+          }
         }
         renderSidebar();
         return;
@@ -1388,6 +1524,9 @@
       }
     };
 
+    let startStaggerIdx = 0;
+    const observer = ensureCellObserver();
+
     for (let i = 0; i < perPage; i++) {
       const slotIdx = start + i;
       const slot = state.slots[slotIdx] || null;
@@ -1454,10 +1593,15 @@
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
           state.players.set(slotIdx, newPlayer);
-          newPlayer.start();
+          if (state.fsSlotIdx !== null && state.fsSlotIdx !== slotIdx) {
+            newPlayer.suspend("occluded");
+          } else {
+            newPlayer.start(startStaggerIdx++ * 65);
+          }
         } else if (isPlaying && activePlayer) {
-          if (activePlayer.quality !== effectiveQ) {
-            activePlayer.setQuality(effectiveQ);
+          const desiredQ = state.fsAutoHdSlot === slotIdx ? "main" : effectiveQ;
+          if (activePlayer.quality !== desiredQ) {
+            activePlayer.setQuality(desiredQ);
           }
           if (existing.psBtn) {
             existing.psBtn.innerHTML = "&#9632;";
@@ -1474,7 +1618,7 @@
           if (existing.dot) existing.dot.className = "status-dot";
           if (existing.overlay) {
             existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
-            existing.overlay.classList.remove("hidden");
+            existing.overlay.classList.remove("hidden", "lite-badge");
           }
           if (existing.psBtn) {
             existing.psBtn.innerHTML = "&#9654;";
@@ -1637,13 +1781,14 @@
         applyTransform();
       });
 
-      // --- Pause / Resume ---
+      // --- Pause / Resume (true zero-bandwidth pause when not recording) ---
       const pauseBtn = cell.querySelector(".btn-h-pause");
       pauseBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        if (!video.src && !video.srcObject) return;
-        if (video.paused) {
-          const activePlayer = state.players.get(slotIdx);
+        const activePlayer = state.players.get(slotIdx);
+        if (!activePlayer && !video.src && !video.srcObject) return;
+        const isPaused = activePlayer ? Boolean(activePlayer.pausedByUser || video.paused) : video.paused;
+        if (isPaused) {
           if (activePlayer && typeof activePlayer.resumeLive === "function") {
             activePlayer.resumeLive();
           } else {
@@ -1656,7 +1801,11 @@
           pauseBtn.innerHTML = "&#9208;";
           pauseBtn.classList.remove("active-state");
         } else {
-          video.pause();
+          if (activePlayer && typeof activePlayer.pauseLive === "function" && !state.recorders.has(slotIdx)) {
+            activePlayer.pauseLive();
+          } else {
+            video.pause();
+          }
           pauseBtn.innerHTML = "&#9654;";
           pauseBtn.classList.add("active-state");
         }
@@ -1673,6 +1822,14 @@
       cell.querySelector(".btn-h-snap").addEventListener("click", (e) => {
         e.stopPropagation();
         if (!video.videoWidth || !video.videoHeight) {
+          if (video.poster && video.poster.startsWith("data:image/")) {
+            const a = document.createElement("a");
+            a.href = video.poster;
+            a.download = `${safeName(cam.name)}_${fileStamp()}.jpg`;
+            a.click();
+            showToast(`${window.CctvI18n.t("Снимок сохранён:", "Snapshot saved:")} ${cam.name}`);
+            return;
+          }
           showToast(window.CctvI18n.t("Нет активного видео для снимка", "No active video to capture"));
           return;
         }
@@ -1778,16 +1935,23 @@
       });
 
       const updateStatus = (status, text) => {
-        dot.className = `status-dot ${status}`;
-        state.camStatuses.set(cam.id, status);
+        const dotStatus = status === "suspended" || status === "paused" ? "connecting" : status;
+        dot.className = `status-dot ${dotStatus}`;
+        state.camStatuses.set(cam.id, dotStatus);
         const sbDot = $(`#sb-dot-${cam.id}`);
-        if (sbDot) sbDot.className = `status-dot ${status}`;
+        if (sbDot) sbDot.className = `status-dot ${dotStatus}`;
 
+        const hasPoster = Boolean(video.poster);
         if (status === "online") {
           overlay.classList.add("hidden");
+          overlay.classList.remove("lite-badge");
+        } else if ((status === "paused" || status === "suspended" || status === "connecting") && hasPoster) {
+          overlay.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
+          overlay.classList.add("lite-badge");
+          overlay.classList.remove("hidden");
         } else {
           overlay.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
-          overlay.classList.remove("hidden");
+          overlay.classList.remove("lite-badge", "hidden");
         }
       };
 
@@ -1809,10 +1973,16 @@
         abort: cellAbort,
       });
 
+      if (observer) observer.observe(cell);
+
       if (isPlaying) {
         const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
         state.players.set(slotIdx, player);
-        player.start();
+        if (state.fsSlotIdx !== null && state.fsSlotIdx !== slotIdx) {
+          player.suspend("occluded");
+        } else {
+          player.start(startStaggerIdx++ * 65);
+        }
       }
 
       psBtn.addEventListener("click", (e) => {
@@ -1829,6 +1999,7 @@
           e.stopPropagation();
           const curSlot = state.slots[slotIdx];
           if (!curSlot) return;
+          if (state.fsAutoHdSlot === slotIdx) state.fsAutoHdSlot = null;
           curSlot.quality = curSlot.quality === "sub" ? "main" : "sub";
           qBtn.textContent = curSlot.quality === "sub" ? "SD" : "HD";
           saveLayout();
@@ -1847,7 +2018,11 @@
           curSlot.playing = true;
           renderAllLive();
         } else if (curPlayer) {
-          curPlayer.start();
+          curPlayer.pausedByUser = false;
+          pauseBtn.innerHTML = "&#9208;";
+          pauseBtn.classList.remove("active-state");
+          curPlayer.resume(null, 0);
+          curPlayer.start(0);
         }
       });
 

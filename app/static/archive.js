@@ -60,6 +60,15 @@
     playSessionId: 0,
     abortCtrl: null,
     objectUrl: null,
+    streamReaderDone: false,
+    waitTimer: null,
+    stallTimer: null,
+    mseFallbackTimer: null,
+    stallRetries: 0,
+    lastProgressCt: -1,
+    bgPauseTimer: null,
+    bgResumeSec: null,
+    bgResumeWasPlaying: false,
     draggingTl: false,
     // Digital zoom in fullscreen
     dz: 1,
@@ -146,8 +155,36 @@
     }
   }
 
-  function stopVideo() {
+  function clearPlaybackTimers() {
+    if (arch.waitTimer) {
+      clearTimeout(arch.waitTimer);
+      arch.waitTimer = null;
+    }
+    if (arch.stallTimer) {
+      clearTimeout(arch.stallTimer);
+      arch.stallTimer = null;
+    }
+    if (arch.mseFallbackTimer) {
+      clearTimeout(arch.mseFallbackTimer);
+      arch.mseFallbackTimer = null;
+    }
+  }
+
+  function clearBgArchiveTimer() {
+    if (arch.bgPauseTimer) {
+      clearTimeout(arch.bgPauseTimer);
+      arch.bgPauseTimer = null;
+    }
+  }
+
+  function stopVideo(preserveBgState = false) {
     arch.playSessionId += 1;
+    clearPlaybackTimers();
+    if (!preserveBgState) {
+      clearBgArchiveTimer();
+      arch.bgResumeSec = null;
+      arch.bgResumeWasPlaying = false;
+    }
     if (arch.abortCtrl) {
       try { arch.abortCtrl.abort(); } catch {}
       arch.abortCtrl = null;
@@ -164,6 +201,8 @@
     }
     arch.playStartSec = null;
     arch.mediaBaseOffset = 0;
+    arch.streamReaderDone = false;
+    arch.lastProgressCt = -1;
     updatePlayBtn();
   }
 
@@ -694,11 +733,24 @@
     arch.playStartSec = targetSec;
     arch.mediaBaseOffset = 0;
     arch.currentSec = targetSec;
+    arch.streamReaderDone = false;
+    arch.lastProgressCt = -1;
+    if (emptyHops === 0) arch.stallRetries = 0;
     updateClockDisplay(targetSec);
+
+    // Limit requested clip duration to the current recorded interval (+8s margin) so the NVR
+    // doesn't scan across long empty gaps or over-read unneeded footage
+    let reqDuration = arch.segmentDuration;
+    if (arch.segments.length > 0) {
+      const curIv = findIntervalContaining(targetSec);
+      if (curIv && curIv.end > targetSec) {
+        reqDuration = Math.max(30, Math.min(arch.segmentDuration, Math.ceil(curIv.end - targetSec) + 8));
+      }
+    }
 
     const startParam = `${arch.selectedDate}T${secToHMS(targetSec)}`;
     const q = canHd() ? arch.quality : "sub";
-    const url = `/api/archive/${cam.id}/stream?start=${encodeURIComponent(startParam)}&duration=${arch.segmentDuration}&quality=${q}&_=${Date.now()}`;
+    const url = `/api/archive/${cam.id}/stream?start=${encodeURIComponent(startParam)}&duration=${reqDuration}&quality=${q}&_=${Date.now()}`;
 
     setOverlay(`${window.CctvI18n.t("Загрузка записи с", "Loading recording from")} ${secToHMS(targetSec)}...`);
 
@@ -772,6 +824,28 @@
       const queue = [initBuf];
       let startedPlayback = false;
       let readerFinished = streamDone;
+      arch.streamReaderDone = streamDone;
+      let fellBackToNative = false;
+
+      const fallbackToNativeVideo = () => {
+        if (fellBackToNative || sessionId !== arch.playSessionId) return;
+        fellBackToNative = true;
+        try { ctrl.abort(); } catch {}
+        if (arch.objectUrl) {
+          try { URL.revokeObjectURL(arch.objectUrl); } catch {}
+          arch.objectUrl = null;
+        }
+        arch.streamReaderDone = false;
+        video.src = url;
+        video.playbackRate = arch.speed;
+        video.load();
+        video.play().catch(() => {
+          video.muted = true;
+          const mb = $("#arch-btn-mute");
+          if (mb) mb.textContent = "🔇";
+          video.play().catch(() => {});
+        });
+      };
 
       const tryFinish = () => {
         if (readerFinished && queue.length === 0 && !sb.updating && ms.readyState === "open") {
@@ -780,7 +854,7 @@
       };
 
       const pumpQueue = () => {
-        if (sessionId !== arch.playSessionId || ms.readyState !== "open" || sb.updating) return;
+        if (fellBackToNative || sessionId !== arch.playSessionId || ms.readyState !== "open" || sb.updating) return;
         if (queue.length > 0) {
           // Batch queued chunks into one appendBuffer call (faster & fewer MSE stalls)
           let next;
@@ -802,11 +876,18 @@
           } catch (err) {
             if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0) {
               // Trim old buffer behind currentTime
-              const removeEnd = Math.max(sb.buffered.start(0), video.currentTime - 15);
+              const removeEnd = Math.max(sb.buffered.start(0), video.currentTime - 10);
               if (removeEnd > sb.buffered.start(0) + 1) {
                 queue.unshift(next);
                 try { sb.remove(sb.buffered.start(0), removeEnd); } catch {}
               }
+            } else if (!startedPlayback || sb.buffered.length === 0) {
+              // Codec/container rejected before playback started -> switch cleanly to native demuxer
+              fallbackToNativeVideo();
+            } else if (readerFinished) {
+              // Trailing metadata box (e.g. mfra) rejected at end of stream -> finish cleanly
+              queue.length = 0;
+              tryFinish();
             }
           }
         } else {
@@ -826,7 +907,7 @@
           for (let i = 0; i < b.length - 1; i++) {
             const gapStart = b.end(i);
             const gapEnd = b.start(i + 1);
-            if (ct >= gapStart - 0.25 && ct < gapEnd && gapEnd - gapStart <= 15) {
+            if (ct >= gapStart - 0.3 && ct < gapEnd) {
               video.currentTime = gapEnd + 0.02;
               if (video.paused === false) video.play().catch(() => {});
               return true;
@@ -837,7 +918,7 @@
       };
 
       sb.addEventListener("updateend", () => {
-        if (sessionId !== arch.playSessionId) return;
+        if (fellBackToNative || sessionId !== arch.playSessionId) return;
         if (sb.buffered.length > 0) {
           const bStart = sb.buffered.start(0);
           if (!startedPlayback) {
@@ -859,31 +940,21 @@
             if (video.readyState >= 2 && video.videoWidth > 0) {
               setOverlay(null);
             } else {
-              setTimeout(() => {
+              arch.mseFallbackTimer = setTimeout(() => {
+                arch.mseFallbackTimer = null;
                 if (sessionId !== arch.playSessionId) return;
                 const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
                 const noFrames = video.videoWidth === 0 || (q && q.totalVideoFrames === 0 && video.readyState < 3);
                 if (noFrames && video.readyState < 3) {
-                  try { ctrl.abort(); } catch {}
-                  if (arch.objectUrl) {
-                    try { URL.revokeObjectURL(arch.objectUrl); } catch {}
-                    arch.objectUrl = null;
-                  }
-                  video.src = url;
-                  video.playbackRate = arch.speed;
-                  video.load();
-                  video.play().catch(() => {
-                    video.muted = true;
-                    video.play().catch(() => {});
-                  });
+                  fallbackToNativeVideo();
                 }
-              }, 4000);
+              }, 3500);
             }
           } else if (jumpOverBufferGap()) {
             // Skipped across PTS gap between adjacent NVR clips
-          } else if (!sb.updating && video.currentTime - bStart > 60) {
-            // Drop already-watched media to keep memory low
-            try { sb.remove(bStart, video.currentTime - 30); return; } catch {}
+          } else if (!sb.updating && video.currentTime - bStart > 35) {
+            // Drop already-watched media aggressively to keep browser memory lean
+            try { sb.remove(bStart, video.currentTime - 15); return; } catch {}
           }
         }
         pumpQueue();
@@ -891,16 +962,15 @@
 
       pumpQueue();
 
-      while (!readerFinished) {
+      while (!readerFinished && !fellBackToNative) {
         const { value, done } = await reader.read();
-        if (sessionId !== arch.playSessionId) {
+        if (sessionId !== arch.playSessionId || fellBackToNative) {
           try { reader.cancel(); } catch {}
           return;
         }
         if (value && value.length) {
-          // Backpressure: some NVRs (Tantos) push archive much faster than realtime.
-          // Stop reading while the queue is large OR we already have > 40s buffered ahead,
-          // so TCP backpressure throttles ffmpeg/NVR and MSE never hits QuotaExceeded.
+          // Backpressure: cap ahead buffer to ~18s (game-like on-demand streaming) so we don't
+          // waste RAM, ffmpeg CPU, or NVR bandwidth buffering far ahead of the playhead.
           const aheadSec = () => {
             try {
               if (!sb.buffered.length) return 0;
@@ -909,16 +979,18 @@
           };
           while (
             sessionId === arch.playSessionId &&
-            (queue.length > 64 || (startedPlayback && aheadSec() > 40))
+            !fellBackToNative &&
+            (queue.length > 48 || (startedPlayback && aheadSec() > 18))
           ) {
             await new Promise((r) => setTimeout(r, 150));
           }
-          if (sessionId !== arch.playSessionId) return;
+          if (sessionId !== arch.playSessionId || fellBackToNative) return;
           queue.push(value);
           pumpQueue();
         }
         if (done) {
           readerFinished = true;
+          arch.streamReaderDone = true;
           tryFinish();
         }
       }
@@ -1960,40 +2032,145 @@
     const videoWrap = $("#archive-video-wrap");
     const zoomResetBtn = $("#arch-btn-zoom-reset");
 
-    let waitTimer = null;
     const clearWaitTimer = () => {
-      if (waitTimer) {
-        clearTimeout(waitTimer);
-        waitTimer = null;
+      if (arch.waitTimer) {
+        clearTimeout(arch.waitTimer);
+        arch.waitTimer = null;
+      }
+      if (arch.stallTimer) {
+        clearTimeout(arch.stallTimer);
+        arch.stallTimer = null;
       }
     };
+
+    const advanceAfterClipEnd = () => {
+      if (arch.playStartSec === null) return false;
+      const elapsed = Math.max(2, (video.currentTime || 0) - (arch.mediaBaseOffset || 0));
+      const nextSec = Math.floor(arch.playStartSec + elapsed) + 1;
+      if (nextSec < 86385) {
+        const nextRes = resolveRecordedSecond(nextSec, "forward");
+        if (nextRes && nextRes.sec !== null && nextRes.sec > arch.playStartSec + 1) {
+          if (nextRes.jumped) {
+            scrollTimelineToSec(nextRes.sec);
+            toast(`⏭ ${window.CctvI18n.t("Пропущена пустота →", "Skipped empty gap →")} ${secToHMS(nextRes.sec)}`);
+          }
+          playFromSecond(nextRes.sec, false);
+          return true;
+        }
+      }
+      setOverlay(window.CctvI18n.t("Записи за этот день закончились", "End of recordings for this day"));
+      return false;
+    };
+
+    const tryRecoverBufferingStall = () => {
+      if (arch.playStartSec === null || video.paused || document.hidden) return;
+      if (video.readyState >= 3 && video.videoWidth > 0 && video.currentTime > arch.lastProgressCt + 0.05) {
+        setOverlay(null);
+        return;
+      }
+      // 1. Jump over any buffered range gap regardless of size
+      try {
+        if (video.buffered && video.buffered.length > 0) {
+          const ct = video.currentTime;
+          for (let i = 0; i < video.buffered.length; i++) {
+            const bSt = video.buffered.start(i);
+            const bEn = video.buffered.end(i);
+            if (bSt > ct + 0.05) {
+              video.currentTime = bSt + 0.02;
+              video.play().catch(() => {});
+              return;
+            }
+            if (ct < bSt - 0.05 && bEn > bSt) {
+              video.currentTime = bSt + 0.02;
+              video.play().catch(() => {});
+              return;
+            }
+          }
+          // 2. If stream finished downloading and we reached end of buffer, advance to next segment
+          const lastEnd = video.buffered.end(video.buffered.length - 1);
+          if (arch.streamReaderDone && ct >= lastEnd - 1.5) {
+            advanceAfterClipEnd();
+            return;
+          }
+        }
+      } catch {}
+
+      // 3. Stream stalled mid-transfer (e.g. NVR hiccup / server restart): retry once, then advance or report clearly
+      const curSec = Math.floor(arch.currentSec !== null ? arch.currentSec : arch.playStartSec);
+      if (arch.stallRetries < 1) {
+        arch.stallRetries += 1;
+        const target = resolveRecordedSecond(curSec, "forward");
+        if (target && target.sec !== null) {
+          playFromSecond(target.sec, false, 1);
+          return;
+        }
+      }
+      const nextRes = resolveRecordedSecond(curSec + 5, "forward");
+      if (nextRes && nextRes.sec !== null && nextRes.sec > curSec + 2 && nextRes.jumped) {
+        arch.stallRetries = 0;
+        scrollTimelineToSec(nextRes.sec);
+        toast(`⏭ ${window.CctvI18n.t("Пропущен сбойный участок →", "Skipped stalled section →")} ${secToHMS(nextRes.sec)}`);
+        playFromSecond(nextRes.sec, false, 1);
+        return;
+      }
+      stopVideo();
+      setOverlay(window.CctvI18n.t("Буферизация прервалась — нажмите ▶ или выберите другой участок таймлайна", "Buffering timed out — press ▶ or pick another section of the timeline"));
+    };
+
+    const scheduleBufferingWatchdog = () => {
+      clearWaitTimer();
+      if (arch.playStartSec === null || video.paused || document.hidden) return;
+      const mySession = arch.playSessionId;
+      arch.waitTimer = setTimeout(() => {
+        arch.waitTimer = null;
+        if (mySession !== arch.playSessionId || arch.playStartSec === null || video.paused || document.hidden) return;
+        if (video.readyState < 3 || video.videoWidth === 0) {
+          setOverlay(window.CctvI18n.t("Буферизация...", "Buffering..."));
+        }
+      }, 450);
+      arch.stallTimer = setTimeout(() => {
+        arch.stallTimer = null;
+        if (mySession !== arch.playSessionId || arch.playStartSec === null || video.paused || document.hidden) return;
+        tryRecoverBufferingStall();
+      }, 5500);
+    };
+
     video.addEventListener("playing", () => {
       clearWaitTimer();
       setOverlay(null);
       video.playbackRate = arch.speed;
       updatePlayBtn();
     });
-    video.addEventListener("pause", updatePlayBtn);
-    video.addEventListener("waiting", () => {
+    video.addEventListener("loadeddata", () => {
+      if (video.videoWidth > 0 && !video.paused) {
+        clearWaitTimer();
+        setOverlay(null);
+      }
+    });
+    video.addEventListener("pause", () => {
       clearWaitTimer();
+      updatePlayBtn();
+    });
+    video.addEventListener("waiting", () => {
       if (arch.playStartSec !== null && video.buffered && video.buffered.length > 0) {
         const ct = video.currentTime;
         for (let i = 0; i < video.buffered.length - 1; i++) {
           const gapStart = video.buffered.end(i);
           const gapEnd = video.buffered.start(i + 1);
-          if (ct >= gapStart - 0.3 && ct < gapEnd && gapEnd - gapStart <= 15) {
+          if (ct >= gapStart - 0.3 && ct < gapEnd) {
             video.currentTime = gapEnd + 0.02;
             video.play().catch(() => {});
             return;
           }
         }
       }
-      if (arch.playStartSec !== null && video.readyState < 3) {
-        waitTimer = setTimeout(() => {
-          if (arch.playStartSec !== null && video.readyState < 3) {
-            setOverlay(window.CctvI18n.t("Буферизация...", "Buffering..."));
-          }
-        }, 450);
+      if (arch.playStartSec !== null && !video.paused && (video.readyState < 3 || video.videoWidth === 0)) {
+        scheduleBufferingWatchdog();
+      }
+    });
+    video.addEventListener("stalled", () => {
+      if (arch.playStartSec !== null && !video.paused && !document.hidden && video.readyState < 3) {
+        scheduleBufferingWatchdog();
       }
     });
     video.addEventListener("canplay", () => {
@@ -2014,7 +2191,14 @@
     });
     video.addEventListener("timeupdate", () => {
       if (arch.playStartSec === null || Number.isNaN(video.currentTime)) return;
-      if (!video.paused && video.readyState >= 3) {
+      const progressed = video.currentTime > arch.lastProgressCt + 0.05;
+      if (progressed) {
+        arch.lastProgressCt = video.currentTime;
+        if (video.currentTime - (arch.mediaBaseOffset || 0) > 1.5) {
+          arch.stallRetries = 0;
+        }
+      }
+      if (!video.paused && video.videoWidth > 0 && (video.readyState >= 3 || (video.readyState >= 2 && progressed))) {
         clearWaitTimer();
         setOverlay(null);
       }
@@ -2044,21 +2228,47 @@
       }
     });
     video.addEventListener("ended", () => {
-      if (arch.playStartSec === null) return;
-      const elapsed = Math.max(5, (video.currentTime || arch.segmentDuration) - (arch.mediaBaseOffset || 0));
-      const nextSec = Math.floor(arch.playStartSec + elapsed) + 1;
-      if (nextSec < 86385) {
-        const nextRes = resolveRecordedSecond(nextSec, "forward");
-        if (nextRes && nextRes.sec !== null && nextRes.sec > arch.playStartSec + 1) {
-          if (nextRes.jumped) {
-            scrollTimelineToSec(nextRes.sec);
-            toast(`⏭ ${window.CctvI18n.t("Пропущена пустота →", "Skipped empty gap →")} ${secToHMS(nextRes.sec)}`);
+      clearWaitTimer();
+      advanceAfterClipEnd();
+    });
+
+    // Game-engine background optimization for Archive: pause decode immediately when tab hides,
+    // and release NVR/ffmpeg stream after 5s in background; auto-resume on return.
+    document.addEventListener("visibilitychange", () => {
+      const viewArch = $("#view-archive");
+      const isArchiveVisible = Boolean(viewArch && !viewArch.classList.contains("hidden"));
+      if (!isArchiveVisible) return;
+      if (document.hidden) {
+        stopEventsAnalysis();
+        if (arch.playStartSec !== null) {
+          const wasPlaying = !video.paused;
+          arch.bgResumeWasPlaying = wasPlaying;
+          arch.bgResumeSec = arch.currentSec !== null ? Math.floor(arch.currentSec) : arch.playStartSec;
+          if (wasPlaying) video.pause();
+          clearBgArchiveTimer();
+          arch.bgPauseTimer = setTimeout(() => {
+            arch.bgPauseTimer = null;
+            if (!document.hidden || arch.bgResumeSec === null) return;
+            stopVideo(true);
+            setOverlay(window.CctvI18n.t("Архив приостановлен в фоне", "Archive paused in background"));
+          }, 5000);
+        }
+      } else {
+        clearBgArchiveTimer();
+        if (arch.bgResumeSec !== null) {
+          const resumeSec = arch.bgResumeSec;
+          const shouldPlay = arch.bgResumeWasPlaying;
+          arch.bgResumeSec = null;
+          arch.bgResumeWasPlaying = false;
+          if (arch.playStartSec !== null && video.src) {
+            if (shouldPlay) video.play().catch(() => {});
+          } else if (shouldPlay && arch.selectedCamId) {
+            playFromSecond(resumeSec, false);
+          } else if (arch.selectedCamId) {
+            setOverlay(window.CctvI18n.t("Пауза — нажмите ▶ для продолжения", "Paused — press ▶ to continue"));
           }
-          playFromSecond(nextRes.sec, false);
-          return;
         }
       }
-      setOverlay(window.CctvI18n.t("Записи за этот день закончились", "End of recordings for this day"));
     });
 
     // Transport buttons

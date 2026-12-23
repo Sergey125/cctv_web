@@ -630,6 +630,17 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   padding: 8px;
   pointer-events: none;
 }
+.cell-overlay.lite-badge {
+  inset: auto 8px 8px auto;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #e2e8f0;
+  background: rgba(15, 19, 28, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(4px);
+}
 
 .cell-footer {
   height: 26px;

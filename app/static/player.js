@@ -1,7 +1,9 @@
 /**
- * Lightweight go2rtc MSE-over-WebSocket player.
- * Connects to our authenticated FastAPI WebSocket proxy (/api/ws/{cam_id}?quality=...)
- * and plays fMP4 streams via MediaSource Extensions with automatic reconnect.
+ * Lightweight go2rtc MSE-over-WebSocket player with game-engine-style lifecycle:
+ * - On-demand streaming: connects only while actively viewed (occlusion/frustum/tab culling)
+ * - True zero-bandwidth pause & background suspend with frozen lightweight frame preview
+ * - Zero-copy single-chunk MSE appends, tight buffer memory trimming & dead-stream watchdog
+ * - Staggered startup & jittered backoff to avoid CPU / NVR spikes
  */
 class CCTVPlayer {
   constructor(videoEl, cameraId, quality, onStatus) {
@@ -14,15 +16,66 @@ class CCTVPlayer {
     this.sb = null;
     this.queue = [];
     this.destroyed = false;
+    this.suspendReasons = new Set();
+    this.pausedByUser = false;
     this.reconnectTimer = null;
+    this.startDelayTimer = null;
+    this.watchdogTimer = null;
     this.reconnectDelay = 2000;
     this.objectUrl = null;
-    this.pausedDrop = false;
+    this.lastDataAt = 0;
+    this._onFirstPlay = null;
   }
 
-  start() {
-    if (this.destroyed) return;
-    this.cleanupConnection();
+  get suspended() {
+    return this.suspendReasons.size > 0;
+  }
+
+  captureFrozenFrame(maxW = 480, quality = 0.68) {
+    try {
+      const v = this.video;
+      if (!v || !v.videoWidth || !v.videoHeight) return false;
+      const scale = maxW > 0 ? Math.min(1, maxW / v.videoWidth) : 1;
+      const w = Math.max(16, Math.round(v.videoWidth * scale));
+      const h = Math.max(16, Math.round(v.videoHeight * scale));
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      c.getContext("2d").drawImage(v, 0, 0, w, h);
+      const dataUrl = c.toDataURL("image/jpeg", quality);
+      if (dataUrl && dataUrl.length > 64) {
+        v.poster = dataUrl;
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  clearPoster() {
+    if (this.video && this.video.poster) {
+      this.video.removeAttribute("poster");
+    }
+  }
+
+  start(delayMs = 0) {
+    if (this.destroyed || this.suspended || this.pausedByUser) return;
+    clearTimeout(this.startDelayTimer);
+    this.startDelayTimer = null;
+    if (delayMs > 0) {
+      this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
+      this.startDelayTimer = setTimeout(() => {
+        this.startDelayTimer = null;
+        this._connect();
+      }, delayMs);
+    } else {
+      this._connect();
+    }
+  }
+
+  _connect() {
+    if (this.destroyed || this.suspended || this.pausedByUser) return;
+    if (document.hidden) return;
+    this.cleanupConnection(true);
     this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
 
     const MS = window.MediaSource || window.ManagedMediaSource;
@@ -37,9 +90,11 @@ class CCTVPlayer {
     const ws = new WebSocket(wsUrl);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.lastDataAt = Date.now();
 
     ws.onopen = () => {
       if (this.destroyed || this.ws !== ws) return;
+      this.lastDataAt = Date.now();
       const codecs = [
         "avc1.640029",
         "avc1.64002A",
@@ -60,10 +115,12 @@ class CCTVPlayer {
         .join(",");
 
       ws.send(JSON.stringify({ type: "mse", value: codecs }));
+      this._startWatchdog();
     };
 
     ws.onmessage = (ev) => {
       if (this.destroyed || this.ws !== ws) return;
+      this.lastDataAt = Date.now();
 
       if (typeof ev.data === "string") {
         let msg;
@@ -91,10 +148,29 @@ class CCTVPlayer {
     };
 
     ws.onclose = () => {
-      if (this.destroyed || this.ws !== ws) return;
+      if (this.destroyed || this.suspended || this.pausedByUser || this.ws !== ws) return;
+      this._stopWatchdog();
       this.onStatus("error", window.CctvI18n.t("Нет сигнала — переподключение...", "No signal — reconnecting..."));
       this.scheduleReconnect();
     };
+  }
+
+  _startWatchdog() {
+    this._stopWatchdog();
+    this.watchdogTimer = setInterval(() => {
+      if (this.destroyed || this.suspended || this.pausedByUser || document.hidden) return;
+      if (Date.now() - this.lastDataAt > 18000) {
+        // Stream went silent without closing WS -> reconnect cleanly
+        this._connect();
+      }
+    }, 6000);
+  }
+
+  _stopWatchdog() {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
   }
 
   initMediaSource(MS, mimeType) {
@@ -111,6 +187,19 @@ class CCTVPlayer {
     this.video.src = this.objectUrl;
     this.video.muted = true;
     this.video.playsInline = true;
+
+    if (this._onFirstPlay) {
+      this.video.removeEventListener("playing", this._onFirstPlay);
+      this._onFirstPlay = null;
+    }
+    this._onFirstPlay = () => {
+      this.clearPoster();
+      if (this._onFirstPlay) {
+        this.video.removeEventListener("playing", this._onFirstPlay);
+        this._onFirstPlay = null;
+      }
+    };
+    this.video.addEventListener("playing", this._onFirstPlay);
 
     ms.addEventListener(
       "sourceopen",
@@ -140,33 +229,27 @@ class CCTVPlayer {
     if (!this.sb || this.sb.updating || this.queue.length === 0) return;
     if (!this.ms || this.ms.readyState !== "open") return;
 
-    // When the user paused live playback, cap buffered ahead so memory stays bounded
-    // and the paused frame is preserved without triggering QuotaExceeded restarts.
-    if (this.video.paused && this.video.buffered && this.video.buffered.length > 0) {
-      const end = this.video.buffered.end(this.video.buffered.length - 1);
-      if (end - this.video.currentTime > 10) {
-        this.queue = [];
-        this.pausedDrop = true;
-        return;
+    // Fast path: single chunk -> zero copy allocation
+    let payload;
+    if (this.queue.length === 1) {
+      payload = this.queue.pop();
+    } else {
+      let totalLen = 0;
+      for (const chunk of this.queue) totalLen += chunk.byteLength;
+      payload = new Uint8Array(totalLen);
+      let offset = 0;
+      for (const chunk of this.queue) {
+        payload.set(chunk, offset);
+        offset += chunk.byteLength;
       }
+      this.queue = [];
     }
-
-    // Concatenate queued chunks to reduce append overhead
-    let totalLen = 0;
-    for (const chunk of this.queue) totalLen += chunk.byteLength;
-    const merged = new Uint8Array(totalLen);
-    let offset = 0;
-    for (const chunk of this.queue) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    this.queue = [];
 
     try {
-      this.sb.appendBuffer(merged);
+      this.sb.appendBuffer(payload);
     } catch (err) {
       // QuotaExceededError or decode error -> restart stream cleanly
-      this.start();
+      this._connect();
     }
   }
 
@@ -181,47 +264,105 @@ class CCTVPlayer {
       this.video.currentTime = Math.max(0, end - 0.15);
     }
 
-    // Free old buffered data (> 8s behind)
-    if (this.video.currentTime - start > 8) {
+    // Tight memory footprint: keep only ~1.5s behind playhead once > 4s accumulated
+    if (this.video.currentTime - start > 4) {
       try {
-        this.sb.remove(start, this.video.currentTime - 3);
+        this.sb.remove(start, this.video.currentTime - 1.5);
       } catch {
         // ignore if busy
       }
     }
   }
 
+  /**
+   * True zero-bandwidth user pause: freezes current frame into lightweight poster
+   * and closes WS + MSE so go2rtc/NVR/GPU load drops to 0%.
+   */
+  pauseLive() {
+    if (this.destroyed || this.pausedByUser) return;
+    this.pausedByUser = true;
+    // Keep full-res frozen frame on manual pause so user can still take a crisp snapshot
+    this.captureFrozenFrame(0, 0.9);
+    this.cleanupConnection(true);
+    this.onStatus("paused", window.CctvI18n.t("Пауза", "Paused"));
+  }
+
   resumeLive() {
     if (this.destroyed) return;
-    if (this.pausedDrop) {
-      this.pausedDrop = false;
-      this.start();
+    this.pausedByUser = false;
+    if (this.suspended) return;
+    this.start(0);
+  }
+
+  /**
+   * Game-engine culling (background tab / occluded behind fullscreen / scrolled off-screen):
+   * tracks independent reasons in a Set so fullscreen + tab-hide + scroll never conflict.
+   */
+  suspend(reason = "bg") {
+    if (this.destroyed) return;
+    const wasSuspended = this.suspendReasons.size > 0;
+    this.suspendReasons.add(reason);
+    if (wasSuspended) return;
+    if (!this.pausedByUser) {
+      this.captureFrozenFrame();
+      this.cleanupConnection(true);
+      const label =
+        reason === "occluded"
+          ? window.CctvI18n.t("Скрыто", "Hidden")
+          : reason === "offscreen"
+          ? window.CctvI18n.t("Вне экрана", "Off-screen")
+          : window.CctvI18n.t("Фоновый режим", "Background mode");
+      this.onStatus("suspended", label);
+    }
+  }
+
+  resume(reason = null, delayMs = 0) {
+    if (this.destroyed) return;
+    if (reason) {
+      this.suspendReasons.delete(reason);
+    } else {
+      this.suspendReasons.clear();
+    }
+    if (this.suspendReasons.size > 0) return;
+    if (this.pausedByUser) {
+      this.onStatus("paused", window.CctvI18n.t("Пауза", "Paused"));
       return;
     }
-    if (this.video.buffered && this.video.buffered.length > 0) {
-      const end = this.video.buffered.end(this.video.buffered.length - 1);
-      this.video.currentTime = Math.max(0, end - 0.15);
+    if (!this.ws && !this.startDelayTimer) {
+      this.start(delayMs);
     }
-    this.video.play().catch(() => {});
   }
 
   scheduleReconnect() {
-    if (this.destroyed) return;
+    if (this.destroyed || this.suspended || this.pausedByUser || document.hidden) return;
     clearTimeout(this.reconnectTimer);
+    // Add +/-20% jitter so multiple cameras never reconnect on the exact same tick
+    const jitter = 0.8 + Math.random() * 0.4;
+    const wait = Math.round(this.reconnectDelay * jitter);
     this.reconnectTimer = setTimeout(() => {
-      this.start();
-    }, this.reconnectDelay);
-    this.reconnectDelay = Math.min(this.reconnectDelay * 1.5, 15000);
+      this._connect();
+    }, wait);
+    this.reconnectDelay = Math.min(this.reconnectDelay * 1.5, 30000);
   }
 
   setQuality(quality) {
     if (this.quality === quality) return;
     this.quality = quality;
-    this.start();
+    if (this.destroyed || this.suspended || this.pausedByUser) return;
+    this.captureFrozenFrame();
+    this._connect();
   }
 
-  cleanupConnection() {
+  cleanupConnection(keepPoster = false) {
     clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    clearTimeout(this.startDelayTimer);
+    this.startDelayTimer = null;
+    this._stopWatchdog();
+    if (this._onFirstPlay) {
+      this.video.removeEventListener("playing", this._onFirstPlay);
+      this._onFirstPlay = null;
+    }
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -233,11 +374,11 @@ class CCTVPlayer {
     this.queue = [];
     this.sb = null;
     this.ms = null;
-    this.pausedDrop = false;
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl);
       this.objectUrl = null;
     }
+    if (!keepPoster) this.clearPoster();
     this.video.removeAttribute("src");
     try {
       this.video.load();
@@ -246,7 +387,9 @@ class CCTVPlayer {
 
   destroy() {
     this.destroyed = true;
-    this.cleanupConnection();
+    this.suspendReasons.clear();
+    this.pausedByUser = false;
+    this.cleanupConnection(false);
   }
 }
 
