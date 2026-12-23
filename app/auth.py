@@ -102,7 +102,7 @@ def resolve_user_ttl_seconds(user_id: int) -> int:
     with get_db() as conn:
         row = conn.execute(
             """
-            SELECT u.role, u.custom_role_id, u.session_ttl_minutes,
+            SELECT u.role, u.custom_role_id, u.session_ttl_minutes, u.session_ttl_override,
                    r.session_ttl_minutes AS role_ttl
             FROM users u
             LEFT JOIN roles r ON r.id = u.custom_role_id
@@ -112,8 +112,13 @@ def resolve_user_ttl_seconds(user_id: int) -> int:
         ).fetchone()
     if not row:
         return SESSION_TTL_SECONDS
-    if row["role"] != "admin" and row["custom_role_id"] and row["role_ttl"] is not None:
-        mins = int(row["role_ttl"])
+    if row["role"] != "admin" and row["custom_role_id"]:
+        if row["session_ttl_override"] is not None:
+            mins = int(row["session_ttl_override"])
+        elif row["role_ttl"] is not None:
+            mins = int(row["role_ttl"])
+        else:
+            mins = int(row["session_ttl_minutes"] if row["session_ttl_minutes"] is not None else 10080)
     else:
         mins = int(row["session_ttl_minutes"] if row["session_ttl_minutes"] is not None else 10080)
     if mins <= 0:
@@ -154,7 +159,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             """
             SELECT u.id, u.username, u.first_name, u.last_name, u.password_hash, u.role, u.custom_role_id, u.is_active,
                    u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.archive_override,
-                   u.session_ttl_minutes, u.created_at,
+                   u.session_ttl_minutes, u.session_ttl_override, u.created_at,
                    r.name AS custom_role_name,
                    r.allow_hd AS role_allow_hd,
                    r.rename_mode AS role_rename_mode,
@@ -188,7 +193,10 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["rename_mode"] = user["role_rename_mode"]
             user["allow_reorder"] = user["role_allow_reorder"]
             user["allow_fullscreen"] = user["role_allow_fullscreen"]
-            user["session_ttl_minutes"] = user["role_session_ttl_minutes"]
+            if user.get("session_ttl_override") is not None:
+                user["session_ttl_minutes"] = user["session_ttl_override"]
+            else:
+                user["session_ttl_minutes"] = user["role_session_ttl_minutes"]
             ov = user.get("archive_override")
             if ov is not None:
                 user["allow_archive"] = 1 if int(ov) >= 1 else 0

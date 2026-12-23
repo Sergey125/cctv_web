@@ -3326,7 +3326,12 @@
           ? `<span class="badge green">${esc(roleObj.name)}</span>`
           : window.CctvI18n.t("<span class=\"badge gray\">Индивидуальные</span>", "<span class=\"badge gray\">Individual</span>");
 
-      const effTtl = u.role !== "admin" && roleObj ? roleObj.session_ttl_minutes : u.session_ttl_minutes;
+      const effTtl =
+        u.role !== "admin" && roleObj
+          ? (u.session_ttl_override !== null && u.session_ttl_override !== undefined
+              ? u.session_ttl_override
+              : roleObj.session_ttl_minutes)
+          : u.session_ttl_minutes;
       const ttlBadge = `<span class="badge gray">${formatTtlLabel(effTtl)}</span>`;
 
       const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
@@ -3472,8 +3477,8 @@
             ${renderPasswordWrap("password_confirm", `${u ? "" : "required"} minlength="4" maxlength="128" autocomplete="new-password"`)}
           </label>
         </div>
-        <label id="user-ttl-wrap" class="${hasCustomRole && (!u || u.role !== "admin") ? "hidden" : ""}">${window.CctvI18n.t("Время сессии", "Session duration")}
-          <select name="session_ttl_minutes">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
+        <label id="user-ttl-wrap">${window.CctvI18n.t("Время сессии", "Session duration")}
+          <select name="session_ttl_minutes" id="user-ttl-sel">${buildTtlOptionsHtml(u ? u.session_ttl_minutes : 10080)}</select>
         </label>
 
         <label class="perm-switch-card" style="margin-bottom:10px">
@@ -3583,7 +3588,7 @@
         const indivFlags = body.querySelector("#user-individual-flags");
         const roleArchOv = body.querySelector("#user-role-arch-override");
         const camsLabel = body.querySelector("#user-cams-label");
-        const ttlWrap = body.querySelector("#user-ttl-wrap");
+        const ttlSel = body.querySelector("#user-ttl-sel");
 
         const userArchCb = body.querySelector("#user-allow-arch");
         const userDlCb = body.querySelector("#user-allow-arch-dl");
@@ -3597,17 +3602,51 @@
         userArchCb.onchange = syncUserArchUi;
         syncUserArchUi();
 
+        let savedIndivTtl = u && u.session_ttl_minutes !== undefined && u.session_ttl_minutes !== null ? String(u.session_ttl_minutes) : "10080";
+        let savedRoleTtlOv = u && u.session_ttl_override !== null && u.session_ttl_override !== undefined ? String(u.session_ttl_override) : "role";
+        let prevHasRoleMode = Boolean(customRoleInput.value && roleSel.value !== "admin");
+
+        const renderUserTtlOptions = (useRoleMode, roleObj) => {
+          if (useRoleMode && roleObj) {
+            const roleLabel = `${window.CctvI18n.t("Как в роли", "Inherit from role")} (${formatTtlLabel(roleObj.session_ttl_minutes)})`;
+            ttlSel.innerHTML =
+              `<option value="role">${esc(roleLabel)}</option>` +
+              SESSION_TTL_OPTIONS.map(([m, lbl]) => `<option value="${m}">${lbl}</option>`).join("");
+            ttlSel.value = savedRoleTtlOv;
+          } else {
+            ttlSel.innerHTML = buildTtlOptionsHtml(Number(savedIndivTtl));
+            ttlSel.value = savedIndivTtl;
+          }
+        };
+
+        ttlSel.addEventListener("change", () => {
+          const isRoleMode = Boolean(customRoleInput.value && roleSel.value !== "admin");
+          if (isRoleMode) savedRoleTtlOv = ttlSel.value;
+          else savedIndivTtl = ttlSel.value;
+        });
+
         const syncUserRoleVisibility = () => {
           const isAdminRole = roleSel.value === "admin";
           const picked = Boolean(customRoleInput.value);
+          const isRoleMode = !isAdminRole && picked;
+          const roleObj = isRoleMode ? state.adminRoles.find((r) => String(r.id) === String(customRoleInput.value)) : null;
           permsSec.classList.toggle("hidden", isAdminRole);
           indivFlags.classList.toggle("hidden", picked);
           roleArchOv.classList.toggle("hidden", !picked);
-          ttlWrap.classList.toggle("hidden", !isAdminRole && picked);
           camsLabel.textContent = picked
             ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)")
             : window.CctvI18n.t("Камеры: Просмотр, Архив и Скачивание", "Cameras: View, Archive and Download");
+          if (prevHasRoleMode !== isRoleMode || isRoleMode) {
+            renderUserTtlOptions(isRoleMode, roleObj);
+            prevHasRoleMode = isRoleMode;
+          }
         };
+
+        // Initialize TTL options on modal open
+        {
+          const initRoleObj = prevHasRoleMode ? state.adminRoles.find((r) => String(r.id) === String(customRoleInput.value)) : null;
+          renderUserTtlOptions(prevHasRoleMode, initRoleObj);
+        }
 
         body.querySelectorAll("#user-role-picker .role-pick-card").forEach((card) => {
           card.onclick = () => {
@@ -3660,6 +3699,10 @@
           const customRoleVal = customRoleInput.value;
           const ovVal = fd.get("arch_ov") || "role";
           const archiveOverride = customRoleVal && ovVal !== "role" ? Number(ovVal) : null;
+          const isRoleMode = fd.get("role") !== "admin" && Boolean(customRoleVal);
+          const ttlRaw = ttlSel.value;
+          const sessionTtlOverride = isRoleMode && ttlRaw !== "role" ? Number(ttlRaw) : null;
+          const sessionTtlMinutes = isRoleMode ? Number(savedIndivTtl) : Number(ttlRaw);
 
           try {
             if (u) {
@@ -3676,7 +3719,9 @@
                 allow_archive_download: userArchCb.checked && userDlCb.checked,
                 archive_override: archiveOverride,
                 clear_archive_override: archiveOverride === null,
-                session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
+                session_ttl_minutes: sessionTtlMinutes,
+                session_ttl_override: sessionTtlOverride,
+                clear_session_ttl_override: sessionTtlOverride === null,
                 camera_ids: camIds,
                 archive_camera_ids: archIds,
                 download_camera_ids: dlIds,
@@ -3700,7 +3745,8 @@
                   allow_archive: userArchCb.checked,
                   allow_archive_download: userArchCb.checked && userDlCb.checked,
                   archive_override: archiveOverride,
-                  session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
+                  session_ttl_minutes: sessionTtlMinutes,
+                  session_ttl_override: sessionTtlOverride,
                   camera_ids: camIds,
                   archive_camera_ids: archIds,
                   download_camera_ids: dlIds,

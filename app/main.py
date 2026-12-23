@@ -231,6 +231,7 @@ class UserCreate(BaseModel):
     allow_archive_download: bool = False
     archive_override: Optional[int] = None
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
+    session_ttl_override: Optional[int] = Field(default=None, ge=0, le=525600)
     camera_ids: List[int] = []
     archive_camera_ids: List[int] = []
     download_camera_ids: List[int] = []
@@ -251,6 +252,8 @@ class UserUpdate(BaseModel):
     archive_override: Optional[int] = None
     clear_archive_override: bool = False
     session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
+    session_ttl_override: Optional[int] = Field(default=None, ge=0, le=525600)
+    clear_session_ttl_override: bool = False
     camera_ids: Optional[List[int]] = None
     archive_camera_ids: Optional[List[int]] = None
     download_camera_ids: Optional[List[int]] = None
@@ -2001,7 +2004,7 @@ def admin_list_users(_=Depends(require_admin)):
                 """
                 SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
                        u.is_active, u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download,
-                       u.archive_override, u.session_ttl_minutes, u.last_login_at, u.last_seen_at, u.created_at
+                       u.archive_override, u.session_ttl_minutes, u.session_ttl_override, u.last_login_at, u.last_seen_at, u.created_at
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.custom_role_id
                 ORDER BY u.id
@@ -2042,14 +2045,15 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
         eff_arch = 1 if (body.role == "admin" or body.allow_archive or len(arch_set) > 0) else 0
         eff_arch_dl = 1 if (body.role == "admin" or (eff_arch and (body.allow_archive_download or len(dl_set) > 0))) else 0
         eff_ov = None if body.role == "admin" else body.archive_override
+        eff_ttl_ov = None if (body.role == "admin" or not custom_rid) else body.session_ttl_override
         cur = conn.execute(
             """
             INSERT INTO users (
                 username, first_name, last_name, password_hash, role, custom_role_id,
                 is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
-                archive_override, session_ttl_minutes
+                archive_override, session_ttl_minutes, session_ttl_override
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.username.strip(),
@@ -2065,6 +2069,7 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
                 eff_arch_dl,
                 eff_ov,
                 body.session_ttl_minutes,
+                eff_ttl_ov,
             ),
         )
         uid = cur.lastrowid
@@ -2102,9 +2107,9 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
         if body.role is not None:
             conn.execute("UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
             if body.role == "admin":
-                conn.execute("UPDATE users SET custom_role_id = NULL, archive_override = NULL WHERE id = ?", (user_id,))
+                conn.execute("UPDATE users SET custom_role_id = NULL, archive_override = NULL, session_ttl_override = NULL WHERE id = ?", (user_id,))
         if body.clear_custom_role:
-            conn.execute("UPDATE users SET custom_role_id = NULL WHERE id = ?", (user_id,))
+            conn.execute("UPDATE users SET custom_role_id = NULL, session_ttl_override = NULL WHERE id = ?", (user_id,))
         elif body.custom_role_id is not None:
             conn.execute("UPDATE users SET custom_role_id = ? WHERE id = ?", (body.custom_role_id, user_id))
         if body.is_active is not None:
@@ -2125,6 +2130,13 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
             conn.execute(
                 "UPDATE users SET session_ttl_minutes = ? WHERE id = ?",
                 (body.session_ttl_minutes, user_id),
+            )
+        if body.clear_session_ttl_override:
+            conn.execute("UPDATE users SET session_ttl_override = NULL WHERE id = ?", (user_id,))
+        elif body.session_ttl_override is not None:
+            conn.execute(
+                "UPDATE users SET session_ttl_override = ? WHERE id = ?",
+                (body.session_ttl_override, user_id),
             )
         if body.camera_ids is not None or body.archive_camera_ids is not None or body.download_camera_ids is not None:
             dl_set = set(body.download_camera_ids or [])
@@ -2399,9 +2411,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 INSERT INTO users (
                     username, first_name, last_name, password_hash, role, custom_role_id,
                     is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
-                    archive_override, session_ttl_minutes, last_login_at, last_seen_at
+                    archive_override, session_ttl_minutes, session_ttl_override, last_login_at, last_seen_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     u["username"],
@@ -2417,6 +2429,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if u.get("allow_archive_download", 0) else 0,
                     u.get("archive_override"),
                     int(u.get("session_ttl_minutes", 10080)),
+                    u.get("session_ttl_override"),
                     u.get("last_login_at"),
                     u.get("last_seen_at"),
                 ),
