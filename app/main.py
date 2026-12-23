@@ -1011,23 +1011,35 @@ async def archive_day_events(
     }
 
 
+_LAST_EVENT_CACHE_PRUNE = 0.0
+
+
 @app.post("/api/archive/{camera_id}/events/analyze")
 async def archive_analyze_events(
     camera_id: int,
     body: ArchiveEventsAnalyzeRequest,
+    request: Request,
     user=Depends(get_current_user),
 ):
+    global _LAST_EVENT_CACHE_PRUNE
     cam, rec, plain_pass = _load_archive_camera_and_recorder(user, camera_id)
     try:
         date_type.fromisoformat(body.date)
     except ValueError:
         raise HTTPException(status_code=400, detail="Некорректная дата (формат YYYY-MM-DD)")
 
+    now_t = time.time()
+    if now_t - _LAST_EVENT_CACHE_PRUNE > 21600.0:
+        _LAST_EVENT_CACHE_PRUNE = now_t
+        cleanup_old_event_cache()
+
     thumbs_dir = os.path.join(_event_thumbs_root(), str(camera_id), body.date)
     os.makedirs(thumbs_dir, exist_ok=True)
 
     results: List[Dict[str, Any]] = []
     for ev in body.events:
+        if await request.is_disconnected():
+            break
         st = int(ev.start)
         en = max(st + 1, int(ev.end))
         ev_type = ev.type or "motion"

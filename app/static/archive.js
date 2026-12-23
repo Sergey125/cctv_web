@@ -70,12 +70,11 @@
     panStartY: 0,
     activeExportJobId: null,
     autoDownloadedJobs: new Set(),
-    // Frigate-style Events Rail (AI detection + cached thumbnails)
+    // Frigate-style Events Rail (native recorder events + cached thumbnails)
     railTab: "timeline",
     events: [],
     eventsLoadedKey: "",
     eventsFilter: "all",
-    eventsShowBoxes: true,
     eventsAbortCtrl: null,
     eventsRunToken: 0,
     eventsAnalyzing: false,
@@ -433,6 +432,16 @@
     if (!cam) return;
     arch.selectedCamId = cam.id;
     stopVideo();
+    stopEventsAnalysis();
+    arch.events = [];
+    arch.eventsLoadedKey = "";
+    arch.activeEventKey = "";
+    if (arch.railTab === "events") {
+      const listEl = $("#arch-ev-list");
+      if (listEl) {
+        listEl.innerHTML = `<div class="muted small-text" style="padding:16px;text-align:center">${window.CctvI18n.t("Загрузка событий...", "Loading events...")}</div>`;
+      }
+    }
     renderArchiveSidebar();
 
     $("#archive-cam-title").textContent = `${cam.recorder_name} — ${cam.name}`;
@@ -1046,10 +1055,65 @@
     }
   }
 
+  function syncEventFilterButtons() {
+    const counts = { all: arch.events.length, motion: 0, alarm: 0, smart: 0 };
+    for (const ev of arch.events) {
+      const tp = ev.type || ev.top_category || "motion";
+      if (Object.prototype.hasOwnProperty.call(counts, tp)) counts[tp] += 1;
+    }
+    if (arch.eventsFilter !== "all" && (counts[arch.eventsFilter] || 0) === 0) {
+      arch.eventsFilter = "all";
+    }
+    $$("#arch-ev-filters .arch-ev-fbtn").forEach((btn) => {
+      const f = btn.dataset.evFilter || "all";
+      const hide = f !== "all" && (counts[f] || 0) === 0;
+      btn.classList.toggle("hidden", hide);
+      btn.classList.toggle("active", f === arch.eventsFilter);
+    });
+  }
+
+  function buildEventCardInnerHtml(ev) {
+    const evType = ev.type || ev.top_category || "motion";
+    const meta = EV_TYPE_META[evType] || EV_TYPE_META.motion;
+    const hm = `${pad(Math.floor(ev.start / 3600))}:${pad(Math.floor((ev.start % 3600) / 60))}`;
+    const durText = fmtEventDuration(ev.end - ev.start);
+    const relText = fmtEventRelative(arch.selectedDate, ev.start);
+    const typeLabel = window.CctvI18n.t(meta.ru, meta.en);
+    const thumbHtml = ev.thumb_url
+      ? `<img class="arch-ev-img" src="${esc(ev.thumb_url)}" loading="lazy" alt="" />`
+      : `<div class="arch-ev-placeholder">${ev.failed ? window.CctvI18n.t("Кадр недоступен", "Frame unavailable") : window.CctvI18n.t("Загрузка кадра...", "Loading frame...")}</div>`;
+    return `
+      <div class="arch-ev-thumb-wrap ${!ev.analyzed ? "loading" : ""}">
+        ${thumbHtml}
+        <span class="arch-ev-dur-pill">${esc(durText)}</span>
+      </div>
+      <div class="arch-ev-foot">
+        <div class="arch-ev-foot-left">
+          <span class="arch-ev-dot ${meta.cls}"></span>
+          <span class="arch-ev-icon ${meta.cls}" title="${esc(typeLabel)}">${meta.icon}</span>
+          <span class="arch-ev-time">${hm}</span>
+          <span class="arch-ev-labels">${esc(typeLabel)}</span>
+        </div>
+        <span class="arch-ev-rel">${esc(relText)}</span>
+      </div>
+    `;
+  }
+
+  function patchEventCardInPlace(ev) {
+    const listEl = $("#arch-ev-list");
+    if (!listEl) return false;
+    const evKey = `${ev.start}_${ev.end}`;
+    const card = listEl.querySelector(`.arch-ev-card[data-ev-key="${evKey}"]`);
+    if (!card) return false;
+    card.innerHTML = buildEventCardInnerHtml(ev);
+    return true;
+  }
+
   function renderEventsPanel() {
     const listEl = $("#arch-ev-list");
     if (!listEl) return;
     updateEventsTabBadge();
+    syncEventFilterButtons();
 
     if (!arch.selectedCamId) {
       listEl.innerHTML = `<div class="muted small-text" style="padding:14px;text-align:center">${window.CctvI18n.t("Выберите камеру слева", "Select a camera on the left")}</div>`;
@@ -1076,42 +1140,19 @@
     const frag = document.createDocumentFragment();
     for (const ev of filtered) {
       const evKey = `${ev.start}_${ev.end}`;
-      const evType = ev.type || ev.top_category || "motion";
-      const meta = EV_TYPE_META[evType] || EV_TYPE_META.motion;
-      const hm = `${pad(Math.floor(ev.start / 3600))}:${pad(Math.floor((ev.start % 3600) / 60))}`;
-      const durText = fmtEventDuration(ev.end - ev.start);
-      const relText = fmtEventRelative(arch.selectedDate, ev.start);
-      const typeLabel = window.CctvI18n.t(meta.ru, meta.en);
-
       const card = document.createElement("div");
       card.className = `arch-ev-card ${evKey === arch.activeEventKey ? "active" : ""}`;
       card.dataset.evKey = evKey;
-
-      const thumbHtml = ev.thumb_url
-        ? `<img class="arch-ev-img" src="${esc(ev.thumb_url)}" loading="lazy" alt="" />`
-        : `<div class="arch-ev-placeholder">${ev.failed ? window.CctvI18n.t("Кадр недоступен", "Frame unavailable") : window.CctvI18n.t("Загрузка кадра...", "Loading frame...")}</div>`;
-
-      card.innerHTML = `
-        <div class="arch-ev-thumb-wrap ${!ev.analyzed ? "loading" : ""}">
-          ${thumbHtml}
-          <span class="arch-ev-dur-pill">${esc(durText)}</span>
-        </div>
-        <div class="arch-ev-foot">
-          <div class="arch-ev-foot-left">
-            <span class="arch-ev-dot ${meta.cls}"></span>
-            <span class="arch-ev-icon ${meta.cls}" title="${esc(typeLabel)}">${meta.icon}</span>
-            <span class="arch-ev-time">${hm}</span>
-            <span class="arch-ev-labels">${esc(typeLabel)}</span>
-          </div>
-          <span class="arch-ev-rel">${esc(relText)}</span>
-        </div>
-      `;
+      card.innerHTML = buildEventCardInnerHtml(ev);
 
       card.onclick = () => {
         arch.activeEventKey = evKey;
         $$("#arch-ev-list .arch-ev-card").forEach((c) => c.classList.toggle("active", c === card));
-        const preRoll = Math.max(0, ev.start - 2);
-        playFromSecond(preRoll, false);
+        // Clamp 2s pre-roll inside recorded footage so we never seek into an empty gap before clip start
+        const iv = findIntervalContaining(ev.start);
+        const targetStart = iv ? Math.max(iv.start, ev.start - 2) : ev.start;
+        scrollTimelineToSec(targetStart);
+        playFromSecond(targetStart, false);
         if (!ev.analyzed) {
           analyzeSpecificEvents([ev]);
         }
@@ -1137,9 +1178,11 @@
       const byKey = new Map(((res && res.events) || []).map((x) => [`${x.start}_${x.end}`, x]));
       for (let i = 0; i < arch.events.length; i++) {
         const k = `${arch.events[i].start}_${arch.events[i].end}`;
-        if (byKey.has(k)) arch.events[i] = byKey.get(k);
+        if (byKey.has(k)) {
+          arch.events[i] = byKey.get(k);
+          patchEventCardInPlace(arch.events[i]);
+        }
       }
-      renderEventsPanel();
     } catch {}
   }
 
@@ -1188,11 +1231,13 @@
           const byKey = new Map(((data && data.events) || []).map((x) => [`${x.start}_${x.end}`, x]));
           for (let j = 0; j < arch.events.length; j++) {
             const k = `${arch.events[j].start}_${arch.events[j].end}`;
-            if (byKey.has(k)) arch.events[j] = byKey.get(k);
+            if (byKey.has(k)) {
+              arch.events[j] = byKey.get(k);
+              patchEventCardInPlace(arch.events[j]);
+            }
           }
         }
         done += slice.length;
-        renderEventsPanel();
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -1231,24 +1276,28 @@
   }
 
   function jumpToAdjacentEvent(dir) {
-    const mot = (arch.segments || []).filter((s) => s.type === "motion");
-    const src = mot.length ? mot : (arch.segments || []);
+    const nativeEv = (arch.segments || []).filter((s) => s.type === "motion" || s.type === "alarm" || s.type === "smart");
+    const src = nativeEv.length ? nativeEv : (arch.segments || []);
     if (!src.length) return;
     const cur = arch.currentSec !== null ? arch.currentSec : 0;
     const ordered = [...src].sort((a, b) => a.start - b.start);
     if (dir > 0) {
       const next = ordered.find((s) => s.start > cur + 3);
       if (next) {
-        scrollTimelineToSec(next.start);
-        playFromSecond(Math.max(0, next.start - 2), false);
+        const iv = findIntervalContaining(next.start);
+        const startAt = iv ? Math.max(iv.start, next.start - 2) : next.start;
+        scrollTimelineToSec(startAt);
+        playFromSecond(startAt, false);
       } else {
         toast(window.CctvI18n.t("Это последнее событие за день", "This is the last event of the day"));
       }
     } else {
       for (let i = ordered.length - 1; i >= 0; i--) {
         if (ordered[i].start < cur - 5) {
-          scrollTimelineToSec(ordered[i].start);
-          playFromSecond(Math.max(0, ordered[i].start - 2), false);
+          const iv = findIntervalContaining(ordered[i].start);
+          const startAt = iv ? Math.max(iv.start, ordered[i].start - 2) : ordered[i].start;
+          scrollTimelineToSec(startAt);
+          playFromSecond(startAt, false);
           return;
         }
       }
@@ -1973,10 +2022,18 @@
       arch.currentSec = Math.min(86399, arch.playStartSec + elapsed);
       updateClockDisplay(arch.currentSec);
 
-      // If current playback crossed out of a recorded interval into an empty gap, jump forward automatically
-      if (!video.paused && arch.segments.length > 0 && elapsed > 3) {
+      // Only auto-skip in timeupdate if both far past recorded interval AND video buffer is nearly drained
+      // (avoids cutting off VFR clips early when wall clock slightly outpaces video PTS)
+      if (!video.paused && arch.segments.length > 0 && elapsed > 4) {
         const curIv = findIntervalContaining(arch.currentSec);
-        if (!curIv) {
+        const recentIv = findIntervalContaining(arch.currentSec - 4);
+        let aheadSec = 999;
+        try {
+          if (video.buffered && video.buffered.length > 0) {
+            aheadSec = video.buffered.end(video.buffered.length - 1) - video.currentTime;
+          }
+        } catch {}
+        if (!curIv && !recentIv && aheadSec < 1.0) {
           const nextRes = resolveRecordedSecond(arch.currentSec + 1, "forward");
           if (nextRes && nextRes.sec !== null && nextRes.sec > arch.currentSec + 3) {
             scrollTimelineToSec(nextRes.sec);

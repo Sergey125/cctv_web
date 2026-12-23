@@ -760,6 +760,11 @@ def _merge_segments(segs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged
 
 
+# Short-lived in-memory cache of timeline responses (avoids hitting the NVR twice when switching to Events tab)
+_TIMELINE_CACHE: Dict[Tuple[str, int, str], Tuple[float, Dict[str, Any]]] = {}
+_TIMELINE_CACHE_TTL = 15.0
+
+
 async def get_archive_timeline(
     rec: Dict[str, Any],
     plain_pass: str,
@@ -775,6 +780,12 @@ async def get_archive_timeline(
     host = rec["host"]
     user = rec.get("username", "")
     next_d = d + timedelta(days=1)
+
+    now_ts = time.time()
+    tl_key = (host, int(channel), d.isoformat())
+    cached_tl = _TIMELINE_CACHE.get(tl_key)
+    if cached_tl and cached_tl[0] > now_ts:
+        return cached_tl[1]
 
     segments: List[Dict[str, Any]] = []
 
@@ -816,7 +827,14 @@ async def get_archive_timeline(
         ch0 = max(0, int(channel) - 1)
         day_start = int(datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=timezone.utc).timestamp())
         day_end = day_start + 86399
-        for ft, seg_type in ((5, "continuous"), (2, "motion"), (3, "alarm"), (4, "smart")):
+        # Warm session once before parallel queries so we don't trigger 4 redundant logins
+        try:
+            await _altcam_login(host, user, plain_pass, force_new=False)
+        except Exception:
+            pass
+
+        async def _query_ft(ft: int, seg_type: str) -> List[Dict[str, Any]]:
+            out_s: List[Dict[str, Any]] = []
             try:
                 j = await _altcam_post(
                     host,
@@ -839,9 +857,19 @@ async def get_archive_timeline(
                 for it in (j.get("data") or {}).get("itemList") or []:
                     st = int(it.get("startTime", 0)) - day_start
                     en = int(it.get("endTime", 0)) - day_start
-                    segments.append({"start": st, "end": en, "type": seg_type})
+                    out_s.append({"start": st, "end": en, "type": seg_type})
             except Exception:
-                continue
+                pass
+            return out_s
+
+        batches = await asyncio.gather(
+            _query_ft(5, "continuous"),
+            _query_ft(2, "motion"),
+            _query_ft(3, "alarm"),
+            _query_ft(4, "smart"),
+        )
+        for batch in batches:
+            segments.extend(batch)
 
     elif driver == "tantos_qv":
         day_start = datetime(d.year, d.month, d.day, 0, 0, 0)
@@ -887,19 +915,35 @@ async def get_archive_timeline(
                 headers={"Content-Type": "application/xml"},
             )
             if r.status_code == 200:
-                pat = re.compile(
-                    r"<startTime>(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})[^<]*</startTime>\s*"
+                item_pat = re.compile(r"<searchMatchItem>(.*?)</searchMatchItem>", re.S)
+                ts_pat = re.compile(
+                    r"<startTime>(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})[^<]*</startTime>.*?"
                     r"<endTime>(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})[^<]*</endTime>",
                     re.S,
                 )
-                for m in pat.finditer(r.text):
+                ev_pat = re.compile(r"<eventType>([^<]+)</eventType>", re.I)
+                for im in item_pat.finditer(r.text):
+                    block = im.group(1)
+                    m = ts_pat.search(block)
+                    if not m:
+                        continue
                     s_sec = int(m.group(2)) * 3600 + int(m.group(3)) * 60 + int(m.group(4))
                     e_sec = int(m.group(6)) * 3600 + int(m.group(7)) * 60 + int(m.group(8))
                     if m.group(1) != d.isoformat():
                         s_sec = 0
                     if m.group(5) != d.isoformat():
                         e_sec = 86400
-                    segments.append({"start": s_sec, "end": e_sec, "type": "continuous"})
+                    seg_t = "continuous"
+                    em = ev_pat.search(block)
+                    if em:
+                        ev_low = em.group(1).strip().lower()
+                        if any(k in ev_low for k in ("line", "field", "human", "vehicle", "smart", "intrusion")):
+                            seg_t = "smart"
+                        elif any(k in ev_low for k in ("alarm", "io")):
+                            seg_t = "alarm"
+                        elif any(k in ev_low for k in ("vmd", "motion")):
+                            seg_t = "motion"
+                    segments.append({"start": s_sec, "end": e_sec, "type": seg_t})
 
     elif driver == "dahua":
         async with httpx.AsyncClient(timeout=8.0) as c:
@@ -925,6 +969,7 @@ async def get_archive_timeline(
                     )
                     starts = {}
                     ends = {}
+                    flags_map = {}
                     for line in rn.text.splitlines():
                         ms = re.match(r"items\[(\d+)\]\.StartTime=(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2})", line)
                         if ms:
@@ -932,6 +977,9 @@ async def get_archive_timeline(
                         me = re.match(r"items\[(\d+)\]\.EndTime=(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2})", line)
                         if me:
                             ends[me.group(1)] = (me.group(2), int(me.group(3)) * 3600 + int(me.group(4)) * 60 + int(me.group(5)))
+                        mf = re.match(r"items\[(\d+)\]\.Flags\[\d+\]=(.+)", line)
+                        if mf:
+                            flags_map.setdefault(mf.group(1), []).append(mf.group(2).strip().lower())
                     for idx, (sd, ss) in starts.items():
                         if idx in ends:
                             ed, es = ends[idx]
@@ -939,7 +987,9 @@ async def get_archive_timeline(
                                 ss = 0
                             if ed != d.isoformat():
                                 es = 86400
-                            segments.append({"start": ss, "end": es, "type": "continuous"})
+                            fl = " ".join(flags_map.get(idx, []))
+                            seg_t = "smart" if "event" in fl or "ivs" in fl else ("alarm" if "alarm" in fl else ("motion" if "motion" in fl else "continuous"))
+                            segments.append({"start": ss, "end": es, "type": seg_t})
                 finally:
                     try:
                         await c.get(f"http://{host}/cgi-bin/mediaFileFind.cgi?action=close&object={obj}", auth=auth)
@@ -947,11 +997,16 @@ async def get_archive_timeline(
                     except Exception:
                         pass
 
-    return {
+    result = {
         "date": d.isoformat(),
         "driver": driver,
         "segments": _merge_segments(segments),
     }
+    if len(_TIMELINE_CACHE) > 256:
+        for k in [ck for ck, (exp, _) in _TIMELINE_CACHE.items() if exp <= now_ts]:
+            _TIMELINE_CACHE.pop(k, None)
+    _TIMELINE_CACHE[tl_key] = (time.time() + _TIMELINE_CACHE_TTL, result)
+    return result
 
 
 # ---------- MP4 Archive Streaming & Export ----------
@@ -2554,7 +2609,7 @@ _EVENT_EXTRACT_SEM: Optional[asyncio.Semaphore] = None
 def _get_event_extract_sem() -> asyncio.Semaphore:
     global _EVENT_EXTRACT_SEM
     if _EVENT_EXTRACT_SEM is None:
-        _EVENT_EXTRACT_SEM = asyncio.Semaphore(3)
+        _EVENT_EXTRACT_SEM = asyncio.Semaphore(2)
     return _EVENT_EXTRACT_SEM
 
 
