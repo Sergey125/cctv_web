@@ -11,9 +11,9 @@
     recorderFilter: "all",
     players: new Map(), // slotIndex -> CCTVPlayer
     recorders: new Map(), // slotIndex -> { mr, timer, stop }
+    cellMap: new Map(), // slotIndex -> { cell, camId, camName, hasSub, video, dot, overlay, psBtn, qBtn, pauseBtn, updateStatus, abort }
     camStatuses: new Map(), // cameraId -> 'online'|'connecting'|'error'|'stopped'
     collapsedRecorders: new Set(),
-    gridAbort: null,
     activeView: "live",
     bgPauseTimer: null,
     bgPausedCamIds: null,
@@ -543,10 +543,35 @@
     state.recorders.clear();
   }
 
+  function destroySlot(slotIdx) {
+    const rec = state.recorders.get(slotIdx);
+    if (rec) {
+      try { rec.stop(); } catch {}
+      state.recorders.delete(slotIdx);
+    }
+    const player = state.players.get(slotIdx);
+    if (player) {
+      player.destroy();
+      state.players.delete(slotIdx);
+    }
+    const entry = state.cellMap.get(slotIdx);
+    if (entry) {
+      if (entry.abort) entry.abort.abort();
+      if (entry.cell && entry.cell.parentNode) entry.cell.remove();
+      state.cellMap.delete(slotIdx);
+    }
+  }
+
   function destroyAllPlayers() {
     stopAllRecordings();
     for (const player of state.players.values()) player.destroy();
     state.players.clear();
+    for (const entry of state.cellMap.values()) {
+      if (entry.abort) entry.abort.abort();
+    }
+    state.cellMap.clear();
+    const grid = $("#camera-grid");
+    if (grid) grid.innerHTML = "";
   }
 
   // Auto-pause live streams after 30s in a hidden browser tab to save CPU, GPU, and NVR bandwidth
@@ -882,7 +907,6 @@
   });
 
   $("#btn-stop-all").addEventListener("click", () => {
-    destroyAllPlayers();
     for (const s of state.slots) {
       if (s) s.playing = false;
     }
@@ -1062,23 +1086,6 @@
     if (idx !== -1) {
       state.slots[idx].playing = false;
       state.camStatuses.set(camId, "stopped");
-      const existingPlayer = state.players.get(idx);
-      if (existingPlayer) {
-        existingPlayer.destroy();
-        state.players.delete(idx);
-        const cell = $(`.grid-cell[data-slot-idx="${idx}"]`);
-        if (cell) {
-          const dot = cell.querySelector(".status-dot");
-          const ov = cell.querySelector(".cell-overlay");
-          const psBtn = cell.querySelector(".btn-play-stop");
-          if (dot) dot.className = "status-dot";
-          if (ov) { ov.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped"); ov.classList.remove("hidden"); }
-          if (psBtn) { psBtn.innerHTML = "&#9654;"; psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream"); }
-        }
-        updateGridBar();
-        renderSidebar();
-        return;
-      }
       renderAllLive();
     }
   }
@@ -1243,6 +1250,8 @@
                   if (s && s.cameraId === cam.id) {
                     el.textContent = cam.name;
                     el.title = `${cam.recorder_name} — ${cam.name}`;
+                    const entry = state.cellMap.get(Number(cell.dataset.slotIdx));
+                    if (entry) entry.camName = cam.name;
                   }
                 });
               } catch (err) {
@@ -1267,33 +1276,28 @@
   }
 
   function renderGrid() {
-    if (state.gridAbort) state.gridAbort.abort();
-    state.gridAbort = new AbortController();
-    const gridSignal = state.gridAbort.signal;
-    destroyAllPlayers();
     const grid = $("#camera-grid");
-    grid.innerHTML = "";
     grid.style.gridTemplateColumns = `repeat(${state.gridSize}, minmax(0, 1fr))`;
     grid.style.gridTemplateRows = `repeat(${state.gridSize}, minmax(0, 1fr))`;
 
     const perPage = cellsPerPage();
     const start = state.page * perPage;
+    const visibleSlots = new Set();
+    for (let i = 0; i < perPage; i++) visibleSlots.add(start + i);
 
-    for (let i = 0; i < perPage; i++) {
-      const slotIdx = start + i;
-      const slot = state.slots[slotIdx] || null;
-      const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
+    // Tear down only slots that are no longer on the current page
+    for (const slotIdx of Array.from(state.cellMap.keys())) {
+      if (!visibleSlots.has(slotIdx)) destroySlot(slotIdx);
+    }
+    for (const slotIdx of Array.from(state.players.keys())) {
+      if (!visibleSlots.has(slotIdx)) destroySlot(slotIdx);
+    }
 
-      const cell = document.createElement("div");
-      cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
-      cell.dataset.slotIdx = slotIdx;
-
+    const bindCellDropAndSelect = (cell, slotIdx) => {
       cell.addEventListener("click", () => {
         state.selectedSlot = slotIdx;
         $$(".grid-cell").forEach((c) => c.classList.toggle("selected", Number(c.dataset.slotIdx) === slotIdx));
       });
-
-      // Drag-and-drop target on every cell (if reorder allowed)
       if (canReorder()) {
         cell.addEventListener("dragover", (e) => {
           e.preventDefault();
@@ -1319,19 +1323,126 @@
           } catch {}
         });
       }
+    };
 
+    for (let i = 0; i < perPage; i++) {
+      const slotIdx = start + i;
+      const slot = state.slots[slotIdx] || null;
+      const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
+      const existing = state.cellMap.get(slotIdx);
+
+      // Case 1: Empty slot
       if (!cam) {
-        cell.innerHTML = `
-          <div class="cell-video-wrap">
-            <div class="cell-placeholder">
-              <span>${window.CctvI18n.t("Ячейка", "Cell")} ${slotIdx + 1}</span>
-              <span style="font-size:11px;opacity:0.7">${canReorder() ? window.CctvI18n.t("Перетащите камеру слева", "Drag a camera from the left") : window.CctvI18n.t("Пусто", "Empty")}</span>
+        let entry = existing;
+        if (!entry || entry.camId !== null) {
+          destroySlot(slotIdx);
+          const cell = document.createElement("div");
+          cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
+          cell.dataset.slotIdx = slotIdx;
+          bindCellDropAndSelect(cell, slotIdx);
+          cell.innerHTML = `
+            <div class="cell-video-wrap">
+              <div class="cell-placeholder">
+                <span>${window.CctvI18n.t("Ячейка", "Cell")} ${slotIdx + 1}</span>
+                <span style="font-size:11px;opacity:0.7">${canReorder() ? window.CctvI18n.t("Перетащите камеру слева", "Drag a camera from the left") : window.CctvI18n.t("Пусто", "Empty")}</span>
+              </div>
             </div>
-          </div>
-        `;
-        grid.appendChild(cell);
+          `;
+          entry = { cell, camId: null, abort: null };
+          state.cellMap.set(slotIdx, entry);
+        } else {
+          entry.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
+        }
+        if (grid.children[i] !== entry.cell) {
+          grid.insertBefore(entry.cell, grid.children[i] || null);
+        }
         continue;
       }
+
+      const isPlaying = Boolean(slot.playing);
+      const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : slot.quality;
+      slot.quality = effectiveQ;
+      const qLabel = effectiveQ === "sub" ? "SD" : "HD";
+
+      // Case 2: Same camera is already mounted in this slot -> reconcile ONLY this slot in-place!
+      if (
+        existing &&
+        existing.camId === cam.id &&
+        existing.camName === cam.name &&
+        existing.hasSub === Boolean(cam.has_sub)
+      ) {
+        existing.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
+        if (existing.qBtn) existing.qBtn.textContent = qLabel;
+        const activePlayer = state.players.get(slotIdx);
+
+        if (isPlaying && !activePlayer) {
+          if (existing.dot) existing.dot.className = "status-dot connecting";
+          if (existing.overlay) {
+            existing.overlay.textContent = window.CctvI18n.t("Подключение...", "Connecting...");
+            existing.overlay.classList.remove("hidden");
+          }
+          if (existing.psBtn) {
+            existing.psBtn.innerHTML = "&#9632;";
+            existing.psBtn.title = window.CctvI18n.t("Остановить поток", "Stop stream");
+          }
+          if (existing.pauseBtn) {
+            existing.pauseBtn.innerHTML = "&#9208;";
+            existing.pauseBtn.classList.remove("active-state");
+          }
+          const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
+          state.players.set(slotIdx, newPlayer);
+          newPlayer.start();
+        } else if (isPlaying && activePlayer) {
+          if (activePlayer.quality !== effectiveQ) {
+            activePlayer.setQuality(effectiveQ);
+          }
+          if (existing.psBtn) {
+            existing.psBtn.innerHTML = "&#9632;";
+            existing.psBtn.title = window.CctvI18n.t("Остановить поток", "Stop stream");
+          }
+        } else if (!isPlaying && activePlayer) {
+          const rec = state.recorders.get(slotIdx);
+          if (rec) {
+            try { rec.stop(); } catch {}
+            state.recorders.delete(slotIdx);
+          }
+          activePlayer.destroy();
+          state.players.delete(slotIdx);
+          if (existing.dot) existing.dot.className = "status-dot";
+          if (existing.overlay) {
+            existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
+            existing.overlay.classList.remove("hidden");
+          }
+          if (existing.psBtn) {
+            existing.psBtn.innerHTML = "&#9654;";
+            existing.psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream");
+          }
+          if (existing.pauseBtn) {
+            existing.pauseBtn.innerHTML = "&#9208;";
+            existing.pauseBtn.classList.remove("active-state");
+          }
+        } else {
+          if (existing.psBtn) {
+            existing.psBtn.innerHTML = "&#9654;";
+            existing.psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream");
+          }
+        }
+
+        if (grid.children[i] !== existing.cell) {
+          grid.insertBefore(existing.cell, grid.children[i] || null);
+        }
+        continue;
+      }
+
+      // Case 3: New or different camera assigned to this slot -> rebuild only this cell
+      destroySlot(slotIdx);
+      const cellAbort = new AbortController();
+      const cellSignal = cellAbort.signal;
+
+      const cell = document.createElement("div");
+      cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
+      cell.dataset.slotIdx = slotIdx;
+      bindCellDropAndSelect(cell, slotIdx);
 
       if (canReorder()) {
         cell.draggable = true;
@@ -1339,11 +1450,6 @@
           e.dataTransfer.setData("text/plain", JSON.stringify({ type: "slot", slotIdx }));
         });
       }
-
-      const isPlaying = slot.playing;
-      const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : slot.quality;
-      slot.quality = effectiveQ;
-      const qLabel = effectiveQ === "sub" ? "SD" : "HD";
 
       const cellHasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
       cell.innerHTML = `
@@ -1456,11 +1562,11 @@
         panX = (e.clientX - panStartX) / zoom;
         panY = (e.clientY - panStartY) / zoom;
         applyTransform();
-      }, { signal: gridSignal });
+      }, { signal: cellSignal });
 
       window.addEventListener("mouseup", () => {
         panning = false;
-      }, { signal: gridSignal });
+      }, { signal: cellSignal });
 
       zoomBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -1622,38 +1728,63 @@
         }
       };
 
-      let player = null;
+      const psBtn = cell.querySelector(".btn-play-stop");
+      const qBtn = cell.querySelector(".btn-q");
+
+      state.cellMap.set(slotIdx, {
+        cell,
+        camId: cam.id,
+        camName: cam.name,
+        hasSub: Boolean(cam.has_sub),
+        video,
+        dot,
+        overlay,
+        psBtn,
+        qBtn,
+        pauseBtn,
+        updateStatus,
+        abort: cellAbort,
+      });
+
       if (isPlaying) {
-        player = new window.CCTVPlayer(video, cam.id, slot.quality, updateStatus);
+        const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
         state.players.set(slotIdx, player);
         player.start();
       }
 
-      cell.querySelector(".btn-play-stop").addEventListener("click", (e) => {
+      psBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        slot.playing = !slot.playing;
-        if (!slot.playing) state.camStatuses.set(cam.id, "stopped");
+        const curSlot = state.slots[slotIdx];
+        if (!curSlot) return;
+        curSlot.playing = !curSlot.playing;
+        if (!curSlot.playing) state.camStatuses.set(cam.id, "stopped");
         renderAllLive();
       });
 
-      const qBtn = cell.querySelector(".btn-q");
       if (qBtn) {
         qBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          slot.quality = slot.quality === "sub" ? "main" : "sub";
-          qBtn.textContent = slot.quality === "sub" ? "SD" : "HD";
+          const curSlot = state.slots[slotIdx];
+          if (!curSlot) return;
+          curSlot.quality = curSlot.quality === "sub" ? "main" : "sub";
+          qBtn.textContent = curSlot.quality === "sub" ? "SD" : "HD";
           saveLayout();
-          if (player) player.setQuality(slot.quality);
+          const curPlayer = state.players.get(slotIdx);
+          if (curPlayer) curPlayer.setQuality(curSlot.quality);
+          renderSidebar();
         });
       }
 
       cell.querySelector(".btn-reload").addEventListener("click", (e) => {
         e.stopPropagation();
-        if (!slot.playing) {
-          slot.playing = true;
+        const curSlot = state.slots[slotIdx];
+        if (!curSlot) return;
+        const curPlayer = state.players.get(slotIdx);
+        if (!curSlot.playing) {
+          curSlot.playing = true;
           renderAllLive();
-        } else if (player) {
-          player.start();
+        } else if (curPlayer) {
+          curPlayer.start();
         }
       });
 
@@ -1683,8 +1814,6 @@
       if (remBtn) {
         remBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          if (player) player.destroy();
-          state.players.delete(slotIdx);
           state.camStatuses.delete(cam.id);
           state.slots[slotIdx] = null;
           saveLayout();
@@ -1692,7 +1821,13 @@
         });
       }
 
-      grid.appendChild(cell);
+      if (grid.children[i] !== cell) {
+        grid.insertBefore(cell, grid.children[i] || null);
+      }
+    }
+
+    while (grid.children.length > perPage) {
+      grid.lastElementChild.remove();
     }
   }
 
