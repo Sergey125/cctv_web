@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CCTV Web — Веб-сервер видеонаблюдения (VMS) с прямым архивом NVR</title>
-  <meta name="description" content="Лёгкий self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Объединяет регистраторы Tantos/Qualvision, AltCam/Longse, Линия/DevLine, Hikvision, Dahua и IP-камеры в браузере с прямым просмотром архива в стиле Frigate без ActiveX." />
-  <meta name="keywords" content="видеонаблюдение, VMS, NVR, CCTV Web, Tantos архив браузер, Qualvision 34567, AltCam Longse, Линия DevLine, Hikvision, Dahua, RTSP, go2rtc, Docker, Portainer, Dockge, Frigate timeline, self-hosted" />
-  <meta property="og:title" content="CCTV Web — Self-hosted Web VMS & Direct NVR Archive" />
-  <meta property="og:description" content="Объединение видеорегистраторов (Tantos, AltCam, Линия, Hikvision, Dahua) и IP-камер в одном веб-интерфейсе с прямым просмотром архива без записи на сервер." />
+  <title>CCTV Web v1.3.3 — Защищённый веб-сервер видеонаблюдения (VMS) с прямым архивом NVR</title>
+  <meta name="description" content="Лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Встроенный HTTPS/WSS (TLS 1.2/1.3), прямой архив и события с Tantos/Qualvision, AltCam/Longse, Линия/DevLine, Hikvision и Dahua без ActiveX и без записи на сервер." />
+  <meta name="keywords" content="видеонаблюдение, VMS, NVR, CCTV Web, Tantos архив браузер, Qualvision 34567, AltCam Longse, Линия DevLine, Hikvision, Dahua, RTSP, go2rtc, HTTPS, WSS, Docker, Portainer, Dockge, Frigate timeline, self-hosted" />
+  <meta property="og:title" content="CCTV Web v1.3.3 — Hardened Self-Hosted Web VMS & Direct NVR Archive" />
+  <meta property="og:description" content="Объединение видеорегистраторов (Tantos, AltCam, Линия, Hikvision, Dahua) и IP-камер в одном HTTPS/WSS веб-интерфейсе с прямым архивом, событиями, ролями и журналом аудита." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://sergey125.github.io/cctv_web/" />
   <meta property="og:image" content="https://sergey125.github.io/cctv_web/screenshot-live.png" />
@@ -17,11 +17,12 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "CCTV Web",
+    "softwareVersion": "1.3.3",
     "applicationCategory": "SecurityApplication",
     "operatingSystem": "Linux, Docker",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://github.com/Sergey125/cctv_web",
-    "description": "Self-hosted web VMS for IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine, Hikvision, Dahua) with direct NVR archive playback via go2rtc and FastAPI."
+    "description": "Hardened self-hosted web VMS for IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine, Hikvision, Dahua) with built-in HTTPS/WSS TLS, direct NVR archive & events playback, audit log, go2rtc & Docker."
   }
   </script>
   <style>
@@ -31,7 +32,7 @@
     .wrap { max-width: 1100px; margin: 0 auto; padding: 36px 20px 64px; }
     header { text-align: center; padding: 28px 0 36px; border-bottom: 1px solid var(--border); }
     header h1 { margin: 12px 0 10px; font-size: 2.4rem; letter-spacing: -0.02em; }
-    header p { max-width: 720px; margin: 0 auto 22px; color: var(--muted); font-size: 1.08rem; }
+    header p { max-width: 760px; margin: 0 auto 22px; color: var(--muted); font-size: 1.08rem; }
     .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
     .btn { display: inline-block; padding: 11px 20px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 0.96rem; border: 1px solid var(--border); color: var(--text); background: var(--surface); }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -45,6 +46,9 @@
     figure img { width: 100%; display: block; }
     figcaption { padding: 12px 16px; color: var(--muted); font-size: 0.92rem; border-top: 1px solid var(--border); }
     pre { background: #0f1522; border: 1px solid var(--border); border-radius: 10px; padding: 16px; overflow-x: auto; font-size: 0.88rem; color: #cbd5e1; }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 0.92rem; }
+    th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
+    th { background: var(--surface); }
     footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); text-align: center; color: var(--muted); font-size: 0.9rem; }
     footer a { color: var(--cyan); text-decoration: none; }
   </style>
@@ -52,11 +56,11 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>CCTV Web</h1>
-      <p>Лёгкий self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Объединяет регистраторы Tantos, AltCam, Линия (DevLine), Hikvision, Dahua и IP-камеры в одном окне браузера — с прямым просмотром архива без ActiveX и без записи на диск сервера.</p>
+      <h1>CCTV Web <span style="font-size:1.1rem;color:var(--cyan);font-weight:600">v1.3.3</span></h1>
+      <p>Лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Объединяет регистраторы Tantos, AltCam, Линия (DevLine), Hikvision, Dahua и IP-камеры в одном окне браузера — со встроенным HTTPS/WSS, прямым архивом, лентой событий и журналом безопасности.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/Sergey125/cctv_web">Открыть на GitHub</a>
-        <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы</a>
+        <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы (v1.3.3)</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web#способы-развёртывания">Быстрый старт (Docker)</a>
         <a class="btn" href="#english-quick-start" lang="en">English instructions</a>
       </div>
@@ -65,179 +69,61 @@
     <h2>Ключевые возможности</h2>
     <div class="grid">
       <div class="card">
-        <h3>Без Internet Explorer и ActiveX</h3>
-        <p>Заменяет устаревшие ActiveX-плагины для Tantos (:34567) и AltCam на современный веб-интерфейс в Chrome, Яндекс Браузере, Safari и Firefox — с 0 байт записи на сервер.</p>
+        <h3>Встроенное шифрование HTTPS / WSS</h3>
+        <p>TLS 1.2/1.3 с автогенерацией ECDSA P-256 сертификата из коробки (двойной режим на :8080 + порт :8443), Secure-cookie, CSP, HSTS, CSRF/WS Origin защита, non-root контейнер (uid=1000) и только зашифрованные бэкапы.</p>
       </div>
       <div class="card">
-        <h3>Прямой архив с NVR (без диска сервера)</h3>
-        <p>Календарь, вертикальная шкала времени в стиле Frigate (24ч/6ч/2ч), перемотка, скорость 0.5×–4× и экспорт MP4 для Tantos (:34567), AltCam/Longse, Линия/DevLine, Hikvision и Dahua.</p>
+        <h3>Архив и лента событий в стиле Frigate</h3>
+        <p>Календарь, вертикальная шкала времени (24ч/6ч/2ч), вкладка «События» (движение / тревога / смарт от регистратора с кэшем превью), автопропуск пустоты и выгрузка цельного MP4 без фрагментов с выбором качества (HD / 720p / 480p / 360p).</p>
       </div>
       <div class="card">
-        <h3>Живой мониторинг 1×1 — 6×6</h3>
-        <p>Мгновенный MSE/WebRTC-поток через go2rtc, drag-and-drop, пресеты раскладок («Виды»), режим «Карусель», снимки JPG, запись WebM и зум колесом мыши.</p>
+        <h3>Оптимизация «как в игре»</h3>
+        <p>Работает только то, на что смотрят: Occlusion Culling + Auto-LOD в полном экране, Frustum Culling для скрытых плиток, лёгкий фон со стоп-кадром через 3 с и честная пауза с 0% трафика (~60 МБ RAM в простое).</p>
       </div>
       <div class="card">
-        <h3>Автопоиск в сети и 19 пресетов</h3>
-        <p>Сканирование подсетей по портам 554, 9784, 34567, 37777 с автоопределением бренда и добавлением регистраторов и отдельных IP-камер в 1 клик.</p>
-      </div>
-      <div class="card">
-        <h3>Гибкие роли и локальная сетка</h3>
-        <p>Готовые роли из коробки, две галочки на каждую камеру («Просмотр» и «Архив»), контроль HD и скачивания MP4, защита общей сетки (локальные изменения у себя), шифрование паролей (Fernet) и переносимые бэкапы.</p>
+        <h3>Роли, онлайн-статус и аудит</h3>
+        <p>4 стартовые роли включая «Служба безопасности (Аудит)», 3 галочки на камеру («Просмотр», «Архив», «Скачивание»), статус Онлайн, отзыв сессий («Выгнать»), журнал событий и двуязычный интерфейс RU / EN.</p>
       </div>
     </div>
 
-    <h2>Скриншоты интерфейса</h2>
+    <h2>Скриншоты интерфейса (v1.3.3)</h2>
     <div class="shots">
       <figure>
-        <img src="screenshot-live.png" alt="CCTV Web — Живой мониторинг 2x2 с деревом регистраторов и камер" loading="lazy" />
-        <figcaption>Мониторинг в реальном времени: дерево регистраторов слева, сетка 2×2, переключение SD/HD и панель управления камерой.</figcaption>
+        <img src="screenshot-live.png" alt="CCTV Web v1.3.3 — Живой мониторинг 2x2 с деревом регистраторов и камер" loading="lazy" />
+        <figcaption>Мониторинг в реальном времени: дерево регистраторов слева, сетка 2×2 (1×1 — 6×6), переключение SD/HD и сохранённые «Виды».</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-archive.png" alt="CCTV Web — Прямой просмотр архива в стиле Frigate с календарём и шкалой времени" loading="lazy" />
-        <figcaption>Архив в стиле Frigate: календарь дней с записями, вертикальный таймлайн с событиями движения, перемотка, скорость и выгрузка MP4.</figcaption>
+        <img src="screenshot-archive.png" alt="CCTV Web v1.3.3 — Прямой просмотр архива в стиле Frigate с календарём и шкалой времени" loading="lazy" />
+        <figcaption>Архив в стиле Frigate: календарь, вертикальный таймлайн, автопропуск пустоты, переходы по событиям ◀ / ▶ и пакетная выгрузка по датам.</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-roles.png" alt="CCTV Web — Панель управления ролями и правами доступа к камерам" loading="lazy" />
-        <figcaption>Настройка ролей и пользователей: две галочки напротив каждой камеры («Просмотр» и «Архив»), контроль HD и экспорта MP4.</figcaption>
+        <img src="screenshot-events.png" alt="CCTV Web v1.3.3 — Лента событий от регистратора с превью-кадрами" loading="lazy" />
+        <figcaption>Лента событий от регистратора (Движение / Тревога / Смарт) с кэшированием превью-кадров на диске и переходом в 1 клик.</figcaption>
       </figure>
-    </div>
-
-    <h2>Системные требования</h2>
-    <div class="grid">
-      <div class="card">
-        <h3>Минимум (до 10 камер)</h3>
-        <p>1–2 ядра CPU (x86-64 / ARM64), 512 МБ RAM, ~1.5 ГБ на диске под Docker-образы, 100 Мбит/с LAN. Подходит для мини-ПК с x86-64.</p>
-      </div>
-      <div class="card">
-        <h3>Рекомендуется (10–30 камер)</h3>
-        <p>2–4 ядра CPU, 1–2 ГБ RAM, 3–5 ГБ на диске, 1 Гбит/с LAN. Видео H.264 идёт без перекодирования и без записи на диск сервера.</p>
-      </div>
-      <div class="card">
-        <h3>Браузеры и ОС</h3>
-        <p>Любая ОС с Docker Compose v2; для просмотра — Chrome, Яндекс Браузер, Edge, Safari или Firefox (без ActiveX и плагинов).</p>
-      </div>
+      <figure>
+        <img src="screenshot-roles.png" alt="CCTV Web v1.3.3 — Роли, матрица прав и роль Служба безопасности (Аудит)" loading="lazy" />
+        <figcaption>Конструктор ролей: 3 галочки на камеру («Просмотр», «Архив», «Скачивание»), 5 профилей и отдельное право на журнал безопасности.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshot-security.png" alt="CCTV Web v1.3.3 — Панель безопасности, онлайн-активность и журнал аудита" loading="lazy" />
+        <figcaption>Вкладка «Безопасность»: статус HTTPS/WSS, non-root контейнера, CSP/CSRF, онлайн-активность пользователей и журнал аудита.</figcaption>
+      </figure>
     </div>
 
     <h2>Развёртывание за 1 минуту (Docker Compose / Dockge / Portainer)</h2>
-    <p><strong>Архитектура Docker-образа:</strong> доступны <code>linux/amd64</code> (x86-64) и <code>linux/arm64</code>. Для Raspberry Pi 4/5 нужна 64-битная ОС. Docker Compose автоматически выберет нужный образ. 32-битный образ не публикуется.</p>
-<pre>services:
-  go2rtc:
-    image: alexxit/go2rtc:latest
-    container_name: cctv-go2rtc
-    restart: unless-stopped
-    volumes:
-      - cctv_data:/data
-    command: ["go2rtc", "-config", "/data/go2rtc.yaml"]
-
-  web:
-    image: ghcr.io/sergey125/cctv_web:latest
-    container_name: cctv-web
-    restart: unless-stopped
-    depends_on: [go2rtc]
-    ports:
-      - "8080:8080"
-    environment:
-      - GO2RTC_URL=http://go2rtc:1984
-      - DB_PATH=/data/cctv.db
-    volumes:
-      - cctv_data:/data
-
-volumes:
-  cctv_data:</pre>
+    <p><strong>Архитектура Docker-образа:</strong> <code>linux/amd64</code> и <code>linux/arm64</code> (Raspberry Pi 4/5 64-bit). Встроенный HTTPS/WSS работает сразу на <code>https://&lt;IP&gt;:8443</code> и в двойном режиме на <code>https://&lt;IP&gt;:8080</code>.</p>
+<pre>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
+curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
+docker compose up -d</pre>
 
     <section id="english-quick-start" lang="en" aria-labelledby="english-start-heading">
-      <h2 id="english-start-heading">English Installation and Setup Guide</h2>
-      <h3>System requirements</h3>
-      <p>CCTV Web normally passes H.264 through without re-encoding and plays archives directly from the recorder, so it does not store the video archive on the application server.</p>
-      <div style="overflow-x:auto"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Minimum (up to 10 cameras)</th><th scope="col">Recommended (10–30 cameras)</th><th scope="col">Large setup (30–64 cameras)</th></tr></thead><tbody><tr><th scope="row">CPU</th><td>1–2 cores (x86-64 / ARM64)</td><td>2–4 cores</td><td>4+ cores</td></tr><tr><th scope="row">RAM</th><td>512 MB</td><td>1–2 GB</td><td>2–4 GB</td></tr><tr><th scope="row">Storage</th><td>~1.5 GB for images and the SQLite database</td><td>3–5 GB</td><td>5+ GB</td></tr><tr><th scope="row">Network</th><td>100 Mbps LAN</td><td>1 Gbps LAN</td><td>1 Gbps LAN</td></tr><tr><th scope="row">Host OS and software</th><td>Linux, Windows, or macOS with Docker and Docker Compose v2</td><td>Ubuntu, Debian, or Alpine with Docker</td><td>Linux with Docker</td></tr><tr><th scope="row">Client browser</th><td>Chrome, Edge, Yandex Browser, Safari, or Firefox with MSE/H.264 support</td><td>Current Chromium or Yandex Browser</td><td>Current Chromium or Yandex Browser</td></tr></tbody></table></div>
-      <p><strong>H.265 (HEVC):</strong> To make H.265 archive footage playable in browsers, the server converts it to H.264 on demand. Allow roughly 1–2 CPU cores per simultaneous H.265 archive stream.</p>
-      <h3>Quick start (Docker Compose)</h3>
-      <p>Install Docker and Docker Compose v2. The published image supports <code>linux/amd64</code> (x86-64) and <code>linux/arm64</code>. For Raspberry Pi 4 or 5, use a 64-bit OS; no 32-bit image is published. Docker selects the correct image automatically.</p>
+      <h2 id="english-start-heading">English Installation &amp; Overview</h2>
+      <p><strong>CCTV Web v1.3.3</strong> unifies IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine, Hikvision, Dahua) into a single hardened browser VMS with built-in <strong>HTTPS/WSS (TLS 1.2/1.3)</strong>, Frigate-style direct NVR archive &amp; native events feed, lossless single-file MP4 export, game-engine-style stream culling, non-root Docker isolation, and a dedicated read-only <strong>Security Officer (Audit)</strong> RBAC role.</p>
+      <div style="overflow-x:auto"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Minimum (up to 10 cameras)</th><th scope="col">Recommended (10–30 cameras)</th><th scope="col">Large setup (30–64 cameras)</th></tr></thead><tbody><tr><th scope="row">CPU</th><td>1–2 cores (x86-64 / ARM64)</td><td>2–4 cores</td><td>4+ cores</td></tr><tr><th scope="row">RAM</th><td>512 MB (~60 MB idle)</td><td>1–2 GB</td><td>2–4 GB</td></tr><tr><th scope="row">Storage</th><td>~1 GB for images &amp; SQLite</td><td>2–4 GB</td><td>5+ GB</td></tr><tr><th scope="row">Network</th><td>100 Mbps LAN</td><td>1 Gbps LAN</td><td>1 Gbps LAN</td></tr></tbody></table></div>
       <pre><code>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
 docker compose up -d</code></pre>
-      <p>Open <code>http://&lt;server-ip&gt;:8080</code> in your browser. To use another port, for example 8085, run <code>APP_PORT=8085 docker compose up -d</code> or set <code>APP_PORT</code> in <code>.env</code>.</p>
-      <h3>Other deployment options</h3>
-      <h4>Dockge or Portainer: paste a Compose file</h4>
-      <ul><li><strong>Dockge:</strong> Select <strong>+ Compose</strong>, name the stack <code>cctv-web</code>, paste the configuration below, and select <strong>Deploy</strong>.</li><li><strong>Portainer:</strong> Open <strong>Stacks → Add stack</strong>, name it <code>cctv-web</code>, select <strong>Web editor</strong>, paste the configuration and select <strong>Deploy the stack</strong>.</li></ul>
-      <pre><code>services:
-  go2rtc:
-    image: alexxit/go2rtc:latest
-    container_name: cctv-go2rtc
-    restart: unless-stopped
-    volumes:
-      - go2rtc_data:/config
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        [ -f /config/go2rtc.yaml ] || printf 'api:\n  listen: ":1984"\n  origin: "*"\nrtsp:\n  listen: ":8554"\nstreams:\n  _placeholder: ""\n' &gt; /config/go2rtc.yaml
-        exec go2rtc -config /config/go2rtc.yaml
-    networks:
-      - cctv_net
-
-  web:
-    image: ghcr.io/sergey125/cctv_web:latest
-    pull_policy: always
-    container_name: cctv-web
-    restart: unless-stopped
-    depends_on:
-      - go2rtc
-    ports:
-      - "${APP_PORT:-8080}:8080"
-    environment:
-      - GO2RTC_URL=http://go2rtc:1984
-      - DB_PATH=/data/cctv.db
-      - SECRET_KEY=${SECRET_KEY:-}
-    volumes:
-      - cctv_data:/data
-    networks:
-      - cctv_net
-
-volumes:
-  cctv_data:
-  go2rtc_data:
-
-networks:
-  cctv_net:
-    driver: bridge</code></pre>
-      <h4>Portainer: deploy from the GitHub repository</h4>
-      <ol><li>Open <strong>Stacks → Add stack</strong>, then name the stack <code>cctv-web</code>.</li><li>Select <strong>Repository</strong>. Set Repository URL to <code>https://github.com/Sergey125/cctv_web</code>, Repository reference to <code>refs/heads/main</code>, and Compose path to <code>compose.yaml</code>.</li><li>Select <strong>Deploy the stack</strong>.</li></ol>
-      <h4>Build locally from source</h4>
-      <pre><code>git clone https://github.com/Sergey125/cctv_web.git cctv-web
-cd cctv-web
-docker compose pull go2rtc
-docker build -t ghcr.io/sergey125/cctv_web:latest ./app
-docker compose up -d --pull never</code></pre>
-      <h4>Serve CCTV Web over HTTPS with Nginx</h4>
-      <p>Forward WebSocket upgrade headers through the reverse proxy so live video works over HTTPS. Replace the sample hostname and certificate paths with yours.</p>
-      <pre><code>server {
-    listen 443 ssl http2;
-    server_name cctv.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/cctv.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/cctv.example.com/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 86400;
-    }
-}</code></pre>
-      <h3>First sign-in</h3>
-      <p>Open <code>http://&lt;server-ip&gt;:8080</code> (or use your configured port).</p>
-      <ul><li><strong>Fresh installation:</strong> Choose an administrator username, full name, and password. If you did not set <code>SECRET_KEY</code>, the app generates it in the <code>cctv_data</code> volume.</li><li><strong>Moving from another server:</strong> On the first-run screen, select the option to restore from a <code>.json</code> backup.</li></ul>
-      <h3>Back up and restore settings</h3>
-      <ol><li>On the old server, open the settings export option. Choose an export without a password for convenient transfer, or a password-protected export for storage on a USB drive or in the cloud.</li><li>The passwordless file carries the encryption key. Treat it as sensitive. For a password-protected export the key is derived from your password with PBKDF2-HMAC-SHA256 and is not stored in the file.</li><li>On the new server, import the file during first-run setup or from Settings. The backup includes recorder settings and credentials, cameras and their names, roles, user accounts and permissions, session settings, personal camera names, the current grid and all saved views.</li></ol>
-      <h3>Update an existing installation</h3>
-      <p>Keep the <code>cctv_data</code> volume. It stores the database and settings across updates.</p>
-      <ul><li><strong>Dockge:</strong> Open the <code>cctv-web</code> stack and select <strong>Update</strong>.</li><li><strong>Portainer:</strong> Open the stack in the editor, enable <strong>Re-pull image and redeploy</strong>, and select <strong>Update the stack</strong>.</li><li><strong>Terminal:</strong> In the directory containing <code>compose.yaml</code>, run the command below.</li></ul>
-      <pre><code>docker compose pull &amp;&amp; docker compose up -d</code></pre>
+      <p>Open <code>https://&lt;server-ip&gt;:8443</code> (or <code>http://&lt;server-ip&gt;:8080</code>, which automatically redirects to HTTPS). Backups are always password-encrypted via PBKDF2-SHA256 + Fernet.</p>
     </section>
 
     <footer>
