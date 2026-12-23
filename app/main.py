@@ -170,7 +170,7 @@ _TRUST_PROXY_MODE = os.environ.get("TRUST_PROXY_HEADERS", "auto").strip().lower(
 _FORCE_SECURE_COOKIE = os.environ.get("COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
 _HTTPS_ENABLED = os.environ.get("HTTPS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 _ALLOW_INSECURE_HTTP = os.environ.get("ALLOW_INSECURE_HTTP", "0").strip().lower() in ("1", "true", "yes", "on")
-_HTTPS_PUBLIC_PORT = (os.environ.get("HTTPS_PUBLIC_PORT") or os.environ.get("HTTPS_PORT") or "8443").strip() or "8443"
+_HTTPS_PUBLIC_PORT = (os.environ.get("HTTPS_PUBLIC_PORT") or "").strip()
 
 _CSP_POLICY = (
     "default-src 'self'; "
@@ -276,12 +276,15 @@ def _host_without_port(raw_host: str) -> str:
 
 
 def _build_https_redirect_url(request: Request) -> str:
-    raw_host = request.headers.get("host") or request.url.hostname or "localhost"
-    hostname = _host_without_port(raw_host)
-    port_part = "" if _HTTPS_PUBLIC_PORT == "443" else f":{_HTTPS_PUBLIC_PORT}"
+    raw_host = (request.headers.get("host") or request.url.hostname or "localhost").strip()
     path = request.url.path or "/"
     qs = f"?{request.url.query}" if request.url.query else ""
-    return f"https://{hostname}{port_part}{path}{qs}"
+    if _HTTPS_PUBLIC_PORT:
+        hostname = _host_without_port(raw_host)
+        port_part = "" if _HTTPS_PUBLIC_PORT == "443" else f":{_HTTPS_PUBLIC_PORT}"
+        return f"https://{hostname}{port_part}{path}{qs}"
+    # Keep the exact Host:port the client used (works seamlessly on single-port 8080:8080 setups!)
+    return f"https://{raw_host}{path}{qs}"
 
 
 @app.middleware("http")
@@ -292,7 +295,7 @@ async def security_middleware(request: Request, call_next):
     # Zero-plaintext transport enforcement: never serve app, credentials, cookies, or video over HTTP
     if _HTTPS_ENABLED and not _ALLOW_INSECURE_HTTP and not is_https:
         if request.method in ("GET", "HEAD"):
-            resp = RedirectResponse(url=_build_https_redirect_url(request), status_code=308)
+            resp = RedirectResponse(url=_build_https_redirect_url(request), status_code=307)
             resp.headers["Cache-Control"] = "no-store"
             return resp
         return JSONResponse(

@@ -5,6 +5,7 @@
 """
 import asyncio
 import datetime
+import functools
 import ipaddress
 import logging
 import os
@@ -13,7 +14,7 @@ import signal
 import socket
 import ssl
 import sys
-from typing import List
+from typing import List, Optional
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -176,11 +177,117 @@ def _drop_privileges_if_root(data_dir: str, cert_path: str, key_path: str) -> No
     logger.info("Dropped container privileges to non-root uid=%d gid=%d", uid, gid)
 
 
+def _create_tls_context(cert_path: str, key_path: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return ctx
+
+
+async def _wait_readable(loop: asyncio.AbstractEventLoop, sock: socket.socket, timeout: float = 5.0) -> bool:
+    fut: asyncio.Future[bool] = loop.create_future()
+
+    def _on_ready() -> None:
+        if not fut.done():
+            fut.set_result(True)
+
+    loop.add_reader(sock.fileno(), _on_ready)
+    try:
+        await asyncio.wait_for(fut, timeout=timeout)
+        return True
+    except (asyncio.TimeoutError, OSError):
+        return False
+    finally:
+        try:
+            loop.remove_reader(sock.fileno())
+        except Exception:
+            pass
+
+
+async def _run_dual_protocol_port(
+    loop: asyncio.AbstractEventLoop,
+    host: str,
+    port: int,
+    protocol_factory,
+    ssl_ctx: ssl.SSLContext,
+    stop_event: asyncio.Event,
+) -> None:
+    """Serve BOTH native TLS (HTTPS/WSS) AND plaintext HTTP->HTTPS redirect on one port (e.g. :8080).
+
+    Peeks only TCP byte 0 via MSG_PEEK without consuming it:
+      - 0x16 (TLS ClientHello) -> hands untouched socket directly to uvicorn with SSL (real client IP preserved)
+      - anything else (HTTP)   -> hands untouched socket to uvicorn without SSL (triggers 308->HTTPS or trusted proxy)
+    This guarantees zero-breakage upgrades on older compose.yaml files that only expose 8080:8080!
+    """
+    listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen_sock.bind((host, port))
+    listen_sock.listen(128)
+    listen_sock.setblocking(False)
+
+    async def _handle_conn(conn: socket.socket) -> None:
+        conn.setblocking(False)
+        try:
+            if not await _wait_readable(loop, conn, timeout=5.0):
+                conn.close()
+                return
+            try:
+                first = conn.recv(1, socket.MSG_PEEK)
+            except OSError:
+                conn.close()
+                return
+            if not first:
+                conn.close()
+                return
+            use_ssl: Optional[ssl.SSLContext] = ssl_ctx if first[0] == 0x16 else None
+            await loop.connect_accepted_socket(protocol_factory, conn, ssl=use_ssl)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    accept_tasks = set()
+    try:
+        while not stop_event.is_set():
+            accept_fut = asyncio.ensure_future(loop.sock_accept(listen_sock))
+            stop_fut = asyncio.ensure_future(stop_event.wait())
+            done, pending = await asyncio.wait(
+                {accept_fut, stop_fut},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if stop_fut in done:
+                if accept_fut in done and not accept_fut.cancelled():
+                    try:
+                        c, _ = accept_fut.result()
+                        c.close()
+                    except Exception:
+                        pass
+                break
+            try:
+                conn, _addr = accept_fut.result()
+            except OSError:
+                continue
+            t = asyncio.create_task(_handle_conn(conn))
+            accept_tasks.add(t)
+            t.add_done_callback(accept_tasks.discard)
+    finally:
+        listen_sock.close()
+        for t in list(accept_tasks):
+            t.cancel()
+
+
 async def _serve_dual(https_enabled: bool, https_port: int, http_port: int, cert_path: str, key_path: str) -> None:
     import uvicorn
     import main  # Imported after privilege drop so DB/cache files are created as non-root
 
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
     servers = []
+    extra_tasks = []
+
     if https_enabled:
         tls_cfg = uvicorn.Config(
             main.app,
@@ -192,16 +299,34 @@ async def _serve_dual(https_enabled: bool, https_port: int, http_port: int, cert
             server_header=False,
             lifespan="on",
         )
-        servers.append(uvicorn.Server(tls_cfg))
+        primary_srv = uvicorn.Server(tls_cfg)
+        servers.append(primary_srv)
+
         if http_port > 0 and http_port != https_port:
-            redir_cfg = uvicorn.Config(
+            # Share lifespan state cleanly while serving BOTH HTTPS/WSS and HTTP->HTTPS redirect on :8080
+            dual_cfg = uvicorn.Config(
                 main.app,
                 host="0.0.0.0",
                 port=http_port,
                 server_header=False,
                 lifespan="off",
             )
-            servers.append(uvicorn.Server(redir_cfg))
+            dual_cfg.load()
+            ssl_ctx = _create_tls_context(cert_path, key_path)
+            def proto_factory():
+                lifespan_obj = getattr(primary_srv, "lifespan", None)
+                app_state = lifespan_obj.state if lifespan_obj is not None else {}
+                return dual_cfg.http_protocol_class(
+                    config=dual_cfg,
+                    server_state=primary_srv.server_state,
+                    app_state=app_state,
+                    _loop=loop,
+                )
+            extra_tasks.append(
+                asyncio.create_task(
+                    _run_dual_protocol_port(loop, "0.0.0.0", http_port, proto_factory, ssl_ctx, stop_event)
+                )
+            )
     else:
         cfg = uvicorn.Config(
             main.app,
@@ -212,13 +337,12 @@ async def _serve_dual(https_enabled: bool, https_port: int, http_port: int, cert
         )
         servers.append(uvicorn.Server(cfg))
 
-    # Disable uvicorn's internal signal handlers so we shut down all servers cleanly together
+    # Disable uvicorn's internal signal handlers so we shut down all listeners cleanly together
     for srv in servers:
         srv.install_signal_handlers = lambda: None  # type: ignore[method-assign]
 
-    loop = asyncio.get_running_loop()
-
     def _trigger_shutdown() -> None:
+        stop_event.set()
         for srv in servers:
             srv.should_exit = True
 
@@ -229,11 +353,16 @@ async def _serve_dual(https_enabled: bool, https_port: int, http_port: int, cert
             pass
 
     if https_enabled:
-        logger.info("CCTV Web TLS active on :%d (HTTP redirect/proxy listener on :%d)", https_port, http_port)
+        logger.info("CCTV Web TLS active on :%d and dual-mode HTTPS/redirect on :%d", https_port, http_port)
     else:
         logger.info("CCTV Web listening on :%d (TLS terminated externally)", http_port)
 
-    await asyncio.gather(*(srv.serve() for srv in servers))
+    try:
+        await asyncio.gather(*(srv.serve() for srv in servers))
+    finally:
+        stop_event.set()
+        if extra_tasks:
+            await asyncio.gather(*extra_tasks, return_exceptions=True)
 
 
 def run() -> None:

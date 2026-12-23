@@ -71,9 +71,11 @@ jobs:
             grep -qi "^content-security-policy:" /tmp/hdrs.txt
             grep -qi "^strict-transport-security:" /tmp/hdrs.txt
             grep -qi "^x-frame-options: DENY" /tmp/hdrs.txt
-            # Verify plaintext HTTP redirects 308 -> HTTPS and never serves app/API
+            # Verify plaintext HTTP redirects 307 -> HTTPS and never serves app/API
             http_code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080/")
-            test "$http_code" = "308"
+            test "$http_code" = "307"
+            # Verify dual-mode HTTPS works directly on port 8080 too (zero-breakage for legacy 8080-only Compose!)
+            curl -k -fsS "https://127.0.0.1:8080/api/version" | python3 -c 'import json, os, sys; assert json.load(sys.stdin)["version"] == os.environ["EXPECTED_VERSION"]'
             # Verify OpenAPI docs are disabled
             docs_code=$(curl -k -s -o /dev/null -w "%{http_code}" "$base_https/docs")
             test "$docs_code" = "404"
