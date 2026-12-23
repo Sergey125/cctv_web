@@ -29,7 +29,7 @@
     adminUsers: [],
   };
 
-  // Live date & time clock in topbar
+  // Live date & time clock in topbar + presence heartbeat
   function startClock() {
     const el = document.querySelector("#live-clock");
     if (!el) return;
@@ -43,6 +43,56 @@
     setInterval(tick, 1000);
   }
   startClock();
+
+  function sendPresencePing() {
+    if (!state.user) return;
+    fetch("/api/auth/ping", { method: "POST", credentials: "same-origin" }).catch(() => {});
+  }
+  setInterval(() => {
+    if (state.user && !document.hidden) sendPresencePing();
+  }, 45000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.user) sendPresencePing();
+  });
+
+  // Live refresh of Users tab online status every 30s while open
+  setInterval(async () => {
+    if (!state.user || state.user.role !== "admin" || state.activeView !== "settings" || document.hidden) return;
+    const usersTab = document.querySelector("#admin-tab-users");
+    if (!usersTab || usersTab.classList.contains("hidden")) return;
+    try {
+      state.adminUsers = await api("/api/admin/users");
+      renderAdminUsers();
+    } catch {}
+  }, 30000);
+
+  function parseUtcSqlDate(sqlStr) {
+    if (!sqlStr) return null;
+    const s = String(sqlStr).trim();
+    if (!s) return null;
+    const iso = s.includes("T") ? (s.endsWith("Z") ? s : `${s}Z`) : `${s.replace(" ", "T")}Z`;
+    const dt = new Date(iso);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  function fmtLocalDateTime(sqlStr, withSec = false) {
+    const dt = parseUtcSqlDate(sqlStr);
+    if (!dt) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    const sep = window.CctvI18n.t(".", "/");
+    const base = `${pad(dt.getDate())}${sep}${pad(dt.getMonth() + 1)}${sep}${dt.getFullYear()} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    return withSec ? `${base}:${pad(dt.getSeconds())}` : base;
+  }
+
+  function fmtRelativeSeen(sqlStr) {
+    const dt = parseUtcSqlDate(sqlStr);
+    if (!dt) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+    if (diffSec < 60) return window.CctvI18n.t("только что", "just now");
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} ${window.CctvI18n.t("мин назад", "min ago")}`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} ${window.CctvI18n.t("ч назад", "h ago")}`;
+    return fmtLocalDateTime(sqlStr, false);
+  }
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -3280,11 +3330,35 @@
       const ttlBadge = `<span class="badge gray">${formatTtlLabel(effTtl)}</span>`;
 
       const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ").trim();
+      const isOnline = Boolean(u.is_online);
+      const loginFull = fmtLocalDateTime(u.last_login_at, true);
+      const seenFull = fmtLocalDateTime(u.last_seen_at, true);
+      const tooltipParts = [];
+      if (loginFull) tooltipParts.push(`${window.CctvI18n.t("Последний вход:", "Last login:")} ${loginFull}`);
+      if (seenFull) tooltipParts.push(`${window.CctvI18n.t("Активность:", "Last active:")} ${seenFull}`);
+      const activityTip = tooltipParts.join("\n");
+      const activitySub = isOnline
+        ? (u.last_login_at
+            ? `${window.CctvI18n.t("Вход:", "Login:")} ${fmtLocalDateTime(u.last_login_at)}`
+            : window.CctvI18n.t("Сейчас активен", "Active now"))
+        : (u.last_login_at || u.last_seen_at
+            ? `${window.CctvI18n.t("Был:", "Seen:")} ${fmtRelativeSeen(u.last_seen_at || u.last_login_at)}`
+            : window.CctvI18n.t("Не заходил", "Never signed in"));
+      const activityCell = `
+        <div class="user-activity-cell" title="${esc(activityTip)}">
+          <span class="user-online-pill ${isOnline ? "online" : "offline"}">
+            <i class="u-dot"></i>${isOnline ? window.CctvI18n.t("Онлайн", "Online") : window.CctvI18n.t("Офлайн", "Offline")}
+          </span>
+          <span class="user-activity-sub">${esc(activitySub)}</span>
+        </div>
+      `;
+
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td><b>${esc(u.username)}</b></td>
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
+        <td>${activityCell}</td>
         <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
@@ -3311,6 +3385,18 @@
   }
 
   $("#btn-add-user").addEventListener("click", () => openUserModal(null));
+  const refreshUsersBtn = $("#btn-refresh-users");
+  if (refreshUsersBtn) {
+    refreshUsersBtn.addEventListener("click", async () => {
+      try {
+        state.adminUsers = await api("/api/admin/users");
+        renderAdminUsers();
+        showToast(window.CctvI18n.t("Статусы пользователей обновлены", "User statuses refreshed"));
+      } catch (err) {
+        showToast(window.CctvI18n.error(err.message));
+      }
+    });
+  }
 
   function openUserModal(u) {
     const permsHtml = buildCameraChecklistHtml(

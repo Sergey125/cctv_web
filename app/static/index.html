@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=28" />
+  <link rel="stylesheet" href="/static/style.css?v=29" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -371,7 +371,10 @@
         <section id="admin-tab-users" class="admin-panel hidden">
           <div class="panel-header">
             <h2>Пользователи и права доступа</h2>
-            <button class="btn primary" id="btn-add-user">+ Добавить пользователя</button>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn small" id="btn-refresh-users" title="Обновить список и статусы онлайн">↻ Обновить</button>
+              <button class="btn primary" id="btn-add-user">+ Добавить пользователя</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -380,6 +383,7 @@
                   <th>Логин</th>
                   <th>Имя и фамилия</th>
                   <th>Роль</th>
+                  <th>Активность</th>
                   <th>Статус</th>
                   <th>Доступные камеры</th>
                   <th>Действия</th>
@@ -407,9 +411,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=5"></script>
+  <script src="/static/i18n.js?v=6"></script>
   <script src="/static/player.js?v=28"></script>
-  <script src="/static/archive.js?v=33"></script>
-  <script src="/static/app.js?v=39"></script>
+  <script src="/static/archive.js?v=34"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>

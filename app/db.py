@@ -285,6 +285,8 @@ def init_db():
                 allow_archive_download INTEGER NOT NULL DEFAULT 0,
                 archive_override INTEGER DEFAULT NULL,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
+                last_login_at TEXT DEFAULT NULL,
+                last_seen_at TEXT DEFAULT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -362,6 +364,10 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN allow_archive_download INTEGER NOT NULL DEFAULT 0")
         if "archive_override" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN archive_override INTEGER DEFAULT NULL")
+        if "last_login_at" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT NULL")
+        if "last_seen_at" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN last_seen_at TEXT DEFAULT NULL")
 
         role_cols = {r[1] for r in conn.execute("PRAGMA table_info(roles)").fetchall()}
         if "session_ttl_minutes" not in role_cols:

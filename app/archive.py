@@ -1752,6 +1752,111 @@ def _serialize_export_job(job: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+async def _concat_mp4_files(
+    part_paths: List[str],
+    out_path: str,
+    job_dir: str,
+    cancel_ev: asyncio.Event,
+) -> bool:
+    """Losslessly merge/remux MP4 parts into a single seekable +faststart MP4 via ffmpeg -c copy."""
+    if not part_paths:
+        return False
+
+    sem = _get_ffmpeg_sem()
+    sem_acquired = False
+    proc: Optional[asyncio.subprocess.Process] = None
+    list_path = os.path.join(job_dir, f"concat_{uuid.uuid4().hex[:8]}.txt")
+    try:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=30.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            return False
+
+        if len(part_paths) == 1:
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-threads", "1",
+                "-i", part_paths[0],
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-y", out_path,
+            ]
+        else:
+            with open(list_path, "w", encoding="utf-8") as lf:
+                for p in part_paths:
+                    safe_p = p.replace("'", "'\\''")
+                    lf.write(f"file '{safe_p}'\n")
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-threads", "1",
+                "-f", "concat", "-safe", "0",
+                "-i", list_path,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-y", out_path,
+            ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        while proc.returncode is None:
+            if cancel_ev.is_set():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return False
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
+            return True
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise
+    except Exception as exc:
+        logger.debug("MP4 concat failed: %s", exc)
+    finally:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+        if os.path.exists(list_path):
+            try:
+                os.remove(list_path)
+            except OSError:
+                pass
+        if sem_acquired:
+            sem.release()
+
+    # For a single valid chunk (e.g. non-ffmpeg mock or non-standard header), keep it directly
+    if len(part_paths) == 1 and os.path.exists(part_paths[0]) and os.path.getsize(part_paths[0]) > 1024:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+            os.replace(part_paths[0], out_path)
+            return True
+        except OSError:
+            return False
+    if os.path.exists(out_path):
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return False
+
+
 async def _run_export_job(job: Dict[str, Any]) -> None:
     cancel_ev: asyncio.Event = job["cancel_ev"]
     job_dir: str = job["job_dir"]
@@ -1759,7 +1864,13 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
     start_dt: datetime = job["start_dt"]
     end_dt: datetime = job["end_dt"]
     quality: str = job["quality"]
-    chunk_sec: int = job["chunk_minutes"] * 60
+    merge_mode: str = job.get("merge_mode") or ("chunks" if job["chunk_minutes"] > 0 else "per_day")
+    chunk_minutes: int = int(job.get("chunk_minutes") or 0)
+    internal_step_sec: int = (
+        max(300, min(1800, (chunk_minutes or 15) * 60))
+        if merge_mode == "chunks"
+        else 1200  # 20-min reliable NVR segments, merged losslessly afterward
+    )
 
     os.makedirs(job_dir, exist_ok=True)
     zf: Optional[zipfile.ZipFile] = None
@@ -1791,7 +1902,10 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
             all_days.append(cur_d)
             cur_d += timedelta(days=1)
 
-        tasks: List[Tuple[Dict[str, Any], date, int, int]] = []
+        total_span_sec = (end_dt - start_dt).total_seconds()
+        groups: List[Dict[str, Any]] = []
+        total_segs = 0
+
         for item in cameras_data:
             if cancel_ev.is_set():
                 break
@@ -1800,6 +1914,7 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
             plain_pass = item["plain_pass"]
             job["current_camera"] = cam["name"]
 
+            cam_segs_all: List[Tuple[date, int, int]] = []
             for d in all_days:
                 if cancel_ev.is_set():
                     break
@@ -1823,114 +1938,256 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
                     segs = tl.get("segments") or []
                 except Exception as exc:
                     logger.debug("Export timeline scan error cam=%s date=%s: %s", cam["id"], d, exc)
+                    segs = []
+
+                # Partial drivers (Hikvision/Dahua RTSP) may not expose a timeline API; allow direct range export up to 6h
+                if not segs and rec.get("archive_support") == "partial" and total_span_sec <= 6 * 3600:
+                    segs = [{"start": day_start_sec, "end": day_end_sec, "type": "continuous"}]
+
+                chunks = _split_recorded_chunks(segs, day_start_sec, day_end_sec, internal_step_sec)
+                if not chunks:
                     continue
-                chunks = _split_recorded_chunks(segs, day_start_sec, day_end_sec, chunk_sec)
-                for s_sec, dur_sec in chunks:
-                    tasks.append((item, d, s_sec, dur_sec))
-                job["total_chunks"] = len(tasks)
+
+                if merge_mode == "chunks":
+                    for s_sec, dur_sec in chunks:
+                        end_sec_label = min(86399, s_sec + dur_sec)
+                        groups.append({
+                            "item": item,
+                            "segments": [(d, s_sec, dur_sec)],
+                            "single_name": f"{item['folder']}_{d.isoformat()}_{_fmt_sec_hms(s_sec)}_{_fmt_sec_hms(end_sec_label)}.mp4",
+                            "arcname": f"{item['folder']}/{d.isoformat()}/{_fmt_sec_hms(s_sec)}_{_fmt_sec_hms(end_sec_label)}.mp4",
+                            "merge": False,
+                        })
+                        total_segs += 1
+                elif merge_mode == "per_day":
+                    is_full_day = (day_start_sec == 0 and day_end_sec >= 86399)
+                    if is_full_day:
+                        day_label = d.isoformat()
+                    else:
+                        day_label = f"{d.isoformat()}_{_fmt_sec_hms(day_start_sec)}_{_fmt_sec_hms(min(86399, day_end_sec))}"
+                    groups.append({
+                        "item": item,
+                        "segments": [(d, s_sec, dur_sec) for s_sec, dur_sec in chunks],
+                        "single_name": f"{item['folder']}_{day_label}.mp4",
+                        "arcname": f"{item['folder']}/{day_label}.mp4",
+                        "merge": True,
+                    })
+                    total_segs += len(chunks)
+                else:  # per_camera
+                    for s_sec, dur_sec in chunks:
+                        cam_segs_all.append((d, s_sec, dur_sec))
+                    total_segs += len(chunks)
+
+                job["total_chunks"] = total_segs
+
+            if merge_mode == "per_camera" and cam_segs_all:
+                d1 = start_dt.strftime("%Y-%m-%d")
+                d2 = end_dt.strftime("%Y-%m-%d")
+                t1 = start_dt.strftime("%H-%M-%S")
+                t2 = end_dt.strftime("%H-%M-%S")
+                if d1 == d2:
+                    period_label = d1 if (t1 == "00-00-00" and t2 >= "23-59-59") else f"{d1}_{t1}_{t2}"
+                else:
+                    period_label = f"{d1}_to_{d2}"
+                groups.append({
+                    "item": item,
+                    "segments": cam_segs_all,
+                    "single_name": f"{item['folder']}_{period_label}.mp4",
+                    "arcname": f"{item['folder']}/{period_label}.mp4",
+                    "merge": True,
+                })
 
         if cancel_ev.is_set():
             job["status"] = "cancelled"
             return
 
-        if not tasks:
+        if not groups:
             job["status"] = "empty"
             job["error"] = "За выбранный период записей на указанных камерах не найдено"
             return
 
-        # Phase 2: Stream each recorded chunk to disk and package into MP4 (if 1 chunk) or ZIP
+        # Phase 2: Stream segments, optionally merge losslessly per group, and package as MP4 or ZIP
         job["phase"] = "downloading"
-        single_mode = len(tasks) == 1
+        single_output = len(groups) == 1
         zip_path = os.path.join(job_dir, "archive_export.zip")
-        single_mp4_path = os.path.join(job_dir, "single_clip.mp4")
+        completed_bytes = 0
 
-        if not single_mode:
+        if not single_output:
             zf = zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
 
-        tmp_chunk_path = os.path.join(job_dir, "chunk.tmp.mp4")
-
-        for item, d, s_sec, dur_sec in tasks:
+        for g_idx, grp in enumerate(groups):
             if cancel_ev.is_set():
                 break
-            if job["bytes_written"] >= _EXPORT_MAX_BYTES:
+            if completed_bytes >= _EXPORT_MAX_BYTES:
                 job["truncated"] = True
                 break
 
+            item = grp["item"]
             cam = item["cam"]
             rec = item["rec"]
             plain_pass = item["plain_pass"]
-            chunk_start_dt = datetime(d.year, d.month, d.day) + timedelta(seconds=s_sec)
-            job["current_camera"] = cam["name"]
-            job["current_date"] = d.isoformat()
-            job["current_time"] = _fmt_sec_hms(s_sec, ":")
+            downloaded_parts: List[Tuple[str, date, int, int]] = []
+            group_bytes = 0
 
-            target_path = single_mp4_path if single_mode else tmp_chunk_path
-            chunk_bytes = 0
-            try:
-                gen = _build_driver_generator(
-                    rec,
-                    plain_pass,
-                    int(cam["channel"]),
-                    chunk_start_dt,
-                    dur_sec,
-                    quality=quality,
-                    download=True,
-                    request=None,
-                    cancel_ev=cancel_ev,
-                )
+            for seg_idx, (d, s_sec, dur_sec) in enumerate(grp["segments"]):
+                if cancel_ev.is_set():
+                    break
+                if completed_bytes + group_bytes >= _EXPORT_MAX_BYTES:
+                    job["truncated"] = True
+                    break
 
-                async def _write_chunk() -> None:
-                    nonlocal chunk_bytes
-                    with open(target_path, "wb") as fp:
-                        async for data in gen:
-                            if cancel_ev.is_set():
-                                break
-                            if data:
-                                fp.write(data)
-                                chunk_bytes += len(data)
-                                if job["bytes_written"] + chunk_bytes >= _EXPORT_MAX_BYTES:
-                                    job["truncated"] = True
+                chunk_start_dt = datetime(d.year, d.month, d.day) + timedelta(seconds=s_sec)
+                job["phase"] = "downloading"
+                job["current_camera"] = cam["name"]
+                job["current_date"] = d.isoformat()
+                job["current_time"] = _fmt_sec_hms(s_sec, ":")
+
+                part_path = os.path.join(job_dir, f"g{g_idx}_p{seg_idx}.mp4")
+                chunk_bytes = 0
+                try:
+                    gen = _build_driver_generator(
+                        rec,
+                        plain_pass,
+                        int(cam["channel"]),
+                        chunk_start_dt,
+                        dur_sec,
+                        quality=quality,
+                        download=True,
+                        request=None,
+                        cancel_ev=cancel_ev,
+                    )
+
+                    async def _write_chunk() -> None:
+                        nonlocal chunk_bytes
+                        with open(part_path, "wb") as fp:
+                            async for data in gen:
+                                if cancel_ev.is_set():
                                     break
+                                if data:
+                                    fp.write(data)
+                                    chunk_bytes += len(data)
+                                    if completed_bytes + group_bytes + chunk_bytes >= _EXPORT_MAX_BYTES:
+                                        job["truncated"] = True
+                                        break
 
-                per_chunk_timeout = max(120.0, float(dur_sec) * 2.0)
-                await asyncio.wait_for(_write_chunk(), timeout=per_chunk_timeout)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("Export chunk failed cam=%s %s: %s", cam["id"], chunk_start_dt, exc)
-            finally:
-                if not single_mode and (chunk_bytes <= 1024 or cancel_ev.is_set()):
+                    per_chunk_timeout = max(120.0, float(dur_sec) * 2.0)
+                    await asyncio.wait_for(_write_chunk(), timeout=per_chunk_timeout)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Export chunk failed cam=%s %s: %s", cam["id"], chunk_start_dt, exc)
+
+                if cancel_ev.is_set():
                     try:
-                        if os.path.exists(tmp_chunk_path):
-                            os.remove(tmp_chunk_path)
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
                     except OSError:
                         pass
+                    break
+
+                if chunk_bytes > 1024 and os.path.exists(part_path):
+                    downloaded_parts.append((part_path, d, s_sec, dur_sec))
+                    group_bytes += chunk_bytes
+                    job["bytes_written"] = completed_bytes + group_bytes
+                else:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except OSError:
+                        pass
+                    job["skipped_chunks"] += 1
+
+                job["done_chunks"] += 1
 
             if cancel_ev.is_set():
+                for p, _, _, _ in downloaded_parts:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
                 break
 
-            if chunk_bytes > 1024 and os.path.exists(target_path):
-                if single_mode:
+            if not downloaded_parts:
+                continue
+
+            # Finalize group: either merge into 1 MP4 or store directly
+            final_mp4_path = os.path.join(job_dir, f"out_{g_idx}.mp4")
+            merged_ok = False
+            if grp["merge"]:
+                job["phase"] = "merging"
+                job["current_camera"] = cam["name"]
+                merged_ok = await _concat_mp4_files(
+                    [p for p, _, _, _ in downloaded_parts],
+                    final_mp4_path,
+                    job_dir,
+                    cancel_ev,
+                )
+            else:
+                try:
+                    os.replace(downloaded_parts[0][0], final_mp4_path)
+                    merged_ok = True
+                except OSError:
+                    merged_ok = False
+
+            if cancel_ev.is_set():
+                for p, _, _, _ in downloaded_parts:
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                if os.path.exists(final_mp4_path):
+                    try:
+                        os.remove(final_mp4_path)
+                    except OSError:
+                        pass
+                break
+
+            if merged_ok and os.path.exists(final_mp4_path):
+                # Clean up raw parts right away
+                for p, _, _, _ in downloaded_parts:
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                fsize = os.path.getsize(final_mp4_path)
+                if single_output:
                     job["files_count"] = 1
-                    job["bytes_written"] = chunk_bytes
-                    job["file_path"] = single_mp4_path
+                    completed_bytes = fsize
+                    job["bytes_written"] = completed_bytes
+                    job["file_path"] = final_mp4_path
                     job["media_type"] = "video/mp4"
-                    job["filename"] = f"{item['folder']}_{d.isoformat()}_{_fmt_sec_hms(s_sec)}.mp4"
+                    job["filename"] = grp["single_name"]
                 else:
                     assert zf is not None
-                    end_sec_label = min(86399, s_sec + dur_sec)
-                    arcname = f"{item['folder']}/{d.isoformat()}/{_fmt_sec_hms(s_sec)}_{_fmt_sec_hms(end_sec_label)}.mp4"
-                    await asyncio.to_thread(zf.write, tmp_chunk_path, arcname)
+                    await asyncio.to_thread(zf.write, final_mp4_path, grp["arcname"])
                     try:
-                        os.remove(tmp_chunk_path)
+                        os.remove(final_mp4_path)
                     except OSError:
                         pass
                     job["files_count"] += 1
-                    job["bytes_written"] += chunk_bytes
+                    completed_bytes += fsize
+                    job["bytes_written"] = completed_bytes
             else:
-                job["skipped_chunks"] += 1
-
-            job["done_chunks"] += 1
+                # Fallback if ffmpeg concat couldn't merge parts (e.g. codec/resolution changed mid-day):
+                # package parts inside ZIP so footage is never lost
+                if zf is None:
+                    zf = zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
+                    single_output = False
+                for p, pd, ps, pdur in downloaded_parts:
+                    if os.path.exists(p):
+                        fsize = os.path.getsize(p)
+                        pend = min(86399, ps + pdur)
+                        p_arc = f"{item['folder']}/{pd.isoformat()}/{_fmt_sec_hms(ps)}_{_fmt_sec_hms(pend)}.mp4"
+                        await asyncio.to_thread(zf.write, p, p_arc)
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                        job["files_count"] += 1
+                        completed_bytes += fsize
+                        job["bytes_written"] = completed_bytes
 
         if zf is not None:
             zf.close()
@@ -1945,7 +2202,7 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
             job["error"] = "Не удалось скачать ни одного видеофрагмента за выбранный период"
             return
 
-        if not single_mode:
+        if not single_output:
             d1 = start_dt.strftime("%Y-%m-%d")
             d2 = end_dt.strftime("%Y-%m-%d")
             date_part = d1 if d1 == d2 else f"{d1}_to_{d2}"
@@ -1979,7 +2236,8 @@ def start_export_job(
     start_dt: datetime,
     end_dt: datetime,
     quality: str = "main",
-    chunk_minutes: int = 15,
+    chunk_minutes: int = 0,
+    merge_mode: str = "per_day",
 ) -> Dict[str, Any]:
     cleanup_expired_export_jobs(force_all=False)
     active_for_user = sum(
@@ -1990,6 +2248,10 @@ def start_export_job(
             status_code=429,
             detail="У вас уже запущено 2 выгрузки архива. Дождитесь завершения или отмените текущую.",
         )
+
+    eff_mode = merge_mode if merge_mode in ("per_day", "per_camera", "chunks") else "per_day"
+    if eff_mode == "chunks" and chunk_minutes <= 0:
+        chunk_minutes = 15
 
     job_id = uuid.uuid4().hex[:16]
     job_dir = os.path.join(_EXPORT_ROOT, job_id)
@@ -2020,6 +2282,7 @@ def start_export_job(
         "end_dt": end_dt,
         "quality": quality,
         "chunk_minutes": chunk_minutes,
+        "merge_mode": eff_mode,
         "task": None,
     }
     _EXPORT_JOBS[job_id] = job

@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import Cookie, Depends, HTTPException, status
@@ -12,6 +13,65 @@ from db import SECRET_KEY, get_db, row_to_dict
 
 SESSION_COOKIE_NAME = "cctv_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 7  # 7 days
+
+_ONLINE_WINDOW_SEC = 90.0
+_SEEN_DB_INTERVAL_SEC = 60.0
+_USER_LAST_SEEN: Dict[int, float] = {}
+_USER_LAST_DB_SEEN: Dict[int, float] = {}
+_USER_LOGGED_OUT: Dict[int, float] = {}
+
+
+def touch_user_seen(user_id: int) -> None:
+    uid = int(user_id)
+    now = time.time()
+    _USER_LAST_SEEN[uid] = now
+    _USER_LOGGED_OUT.pop(uid, None)
+    if now - _USER_LAST_DB_SEEN.get(uid, 0.0) >= _SEEN_DB_INTERVAL_SEC:
+        _USER_LAST_DB_SEEN[uid] = now
+        try:
+            with get_db() as conn:
+                conn.execute("UPDATE users SET last_seen_at = datetime('now') WHERE id = ?", (uid,))
+        except Exception:
+            pass
+
+
+def record_user_login(user_id: int) -> None:
+    uid = int(user_id)
+    now = time.time()
+    _USER_LAST_SEEN[uid] = now
+    _USER_LAST_DB_SEEN[uid] = now
+    _USER_LOGGED_OUT.pop(uid, None)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE users SET last_login_at = datetime('now'), last_seen_at = datetime('now') WHERE id = ?",
+                (uid,),
+            )
+    except Exception:
+        pass
+
+
+def mark_user_offline(user_id: int) -> None:
+    uid = int(user_id)
+    _USER_LAST_SEEN.pop(uid, None)
+    _USER_LOGGED_OUT[uid] = time.time()
+
+
+def is_user_online(user_id: int, last_seen_at: Optional[str] = None) -> bool:
+    uid = int(user_id)
+    now = time.time()
+    mem_ts = _USER_LAST_SEEN.get(uid)
+    if mem_ts is not None:
+        return (now - mem_ts) <= _ONLINE_WINDOW_SEC
+    if uid in _USER_LOGGED_OUT:
+        return False
+    if last_seen_at:
+        try:
+            dt = datetime.strptime(str(last_seen_at).strip()[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            return (now - dt.timestamp()) <= _ONLINE_WINDOW_SEC
+        except Exception:
+            return False
+    return False
 
 
 def _password_fingerprint(password_hash: Optional[str]) -> str:
@@ -165,6 +225,7 @@ def get_current_user(
     user = load_user_by_token(cctv_session)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Требуется авторизация")
+    touch_user_seen(int(user["id"]))
     return user
 
 

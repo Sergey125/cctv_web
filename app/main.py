@@ -37,9 +37,13 @@ from auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
     get_current_user,
+    is_user_online,
     load_user_by_token,
+    mark_user_offline,
+    record_user_login,
     require_admin,
     resolve_user_ttl_seconds,
+    touch_user_seen,
     user_can_archive_camera,
     user_can_download_camera,
     user_can_view_camera,
@@ -259,7 +263,8 @@ class ArchiveExportJobRequest(BaseModel):
     date_to: str = Field(min_length=10, max_length=10)
     time_to: str = Field(default="23:59:59", min_length=5, max_length=8)
     quality: str = Field(default="main", pattern="^(main|sub)$")
-    chunk_minutes: int = Field(default=15, ge=5, le=30)
+    chunk_minutes: int = Field(default=0, ge=0, le=30)
+    merge_mode: str = Field(default="per_day", pattern="^(per_day|per_camera|chunks)$")
 
 
 # ---------- Pages ----------
@@ -375,6 +380,7 @@ def initial_setup(body: InitialSetupRequest, response: Response):
         )
         uid = cur.lastrowid
 
+    record_user_login(uid)
     ttl_sec = resolve_user_ttl_seconds(uid)
     token = create_session_token(uid, ttl_seconds=ttl_sec)
     response.set_cookie(
@@ -483,6 +489,7 @@ def login(body: LoginRequest, request: Request, response: Response):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Пользователь отключён")
 
     _clear_login_failures(client_ip, uname)
+    record_user_login(row["id"])
     ttl_sec = resolve_user_ttl_seconds(row["id"])
     token = create_session_token(row["id"], ttl_seconds=ttl_sec, password_hash=row["password_hash"])
     response.set_cookie(
@@ -504,8 +511,17 @@ def login(body: LoginRequest, request: Request, response: Response):
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    user = load_user_by_token(token)
+    if user:
+        mark_user_offline(int(user["id"]))
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/auth/ping")
+def auth_ping(_=Depends(get_current_user)):
     return {"ok": True}
 
 
@@ -755,6 +771,9 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     upstream_url = go2rtc_ws_url(sname)
 
     await websocket.accept()
+    uid = int(user["id"])
+    touch_user_seen(uid)
+    last_ws_touch = time.monotonic()
 
     try:
         async with websockets.connect(upstream_url, max_size=16 * 1024 * 1024) as upstream:
@@ -772,8 +791,13 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                     pass
 
             async def upstream_to_client():
+                nonlocal last_ws_touch
                 try:
                     async for msg in upstream:
+                        now_m = time.monotonic()
+                        if now_m - last_ws_touch >= 30.0:
+                            last_ws_touch = now_m
+                            touch_user_seen(uid)
                         if isinstance(msg, bytes):
                             await websocket.send_bytes(msg)
                         else:
@@ -962,6 +986,9 @@ async def create_archive_export_job(body: ArchiveExportJobRequest, user=Depends(
 
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
     eff_q = body.quality if can_hd else "sub"
+    eff_mode = body.merge_mode
+    if body.chunk_minutes > 0 and eff_mode == "per_day":
+        eff_mode = "chunks"
     return start_export_job(
         user_id=int(user["id"]),
         cameras_data=cameras_data,
@@ -969,6 +996,7 @@ async def create_archive_export_job(body: ArchiveExportJobRequest, user=Depends(
         end_dt=end_dt,
         quality=eff_q,
         chunk_minutes=body.chunk_minutes,
+        merge_mode=eff_mode,
     )
 
 
@@ -1973,7 +2001,7 @@ def admin_list_users(_=Depends(require_admin)):
                 """
                 SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
                        u.is_active, u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download,
-                       u.archive_override, u.session_ttl_minutes, u.created_at
+                       u.archive_override, u.session_ttl_minutes, u.last_login_at, u.last_seen_at, u.created_at
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.custom_role_id
                 ORDER BY u.id
@@ -1994,6 +2022,7 @@ def admin_list_users(_=Depends(require_admin)):
         u["camera_ids"] = perm_map.get(u["id"], [])
         u["archive_camera_ids"] = arch_map.get(u["id"], [])
         u["download_camera_ids"] = dl_map.get(u["id"], [])
+        u["is_online"] = is_user_online(u["id"], u.get("last_seen_at"))
     return users
 
 
@@ -2370,9 +2399,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 INSERT INTO users (
                     username, first_name, last_name, password_hash, role, custom_role_id,
                     is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
-                    archive_override, session_ttl_minutes
+                    archive_override, session_ttl_minutes, last_login_at, last_seen_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     u["username"],
@@ -2388,6 +2417,8 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if u.get("allow_archive_download", 0) else 0,
                     u.get("archive_override"),
                     int(u.get("session_ttl_minutes", 10080)),
+                    u.get("last_login_at"),
+                    u.get("last_seen_at"),
                 ),
             )
             if u.get("id") is not None:

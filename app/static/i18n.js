@@ -129,9 +129,12 @@
   "+ Создать роль": "+ Create role",
   "Создайте роль с нужными камерами и правами, затем назначайте её пользователям. При изменении роли права обновятся у всех пользователей с этой ролью.": "Create a role with the desired cameras and permissions, then assign it to users. Editing a role updates access for all users assigned to it.",
   "Пользователи и права доступа": "Users and access permissions",
+  "↻ Обновить": "↻ Refresh",
+  "Обновить список и статусы онлайн": "Refresh list and online status",
   "+ Добавить пользователя": "+ Add user",
   "Имя и фамилия": "Full name",
   "Роль": "Role",
+  "Активность": "Activity",
   "Доступные камеры": "Accessible cameras"
 };
   const t = (ru, en) => language === "en" ? en : ru;
