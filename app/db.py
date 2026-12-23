@@ -266,6 +266,7 @@ def init_db():
                 role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
                 camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
                 allow_archive INTEGER NOT NULL DEFAULT 0,
+                allow_download INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (role_id, camera_id)
             );
 
@@ -320,6 +321,7 @@ def init_db():
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
                 allow_archive INTEGER NOT NULL DEFAULT 0,
+                allow_download INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, camera_id)
             );
 
@@ -380,10 +382,30 @@ def init_db():
         rcp_cols = {r[1] for r in conn.execute("PRAGMA table_info(role_camera_permissions)").fetchall()}
         if "allow_archive" not in rcp_cols:
             conn.execute("ALTER TABLE role_camera_permissions ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+        if "allow_download" not in rcp_cols:
+            conn.execute("ALTER TABLE role_camera_permissions ADD COLUMN allow_download INTEGER NOT NULL DEFAULT 0")
+            # Backwards compatibility: existing roles with global MP4 download keep download on their archive cameras
+            conn.execute(
+                """
+                UPDATE role_camera_permissions
+                SET allow_download = 1
+                WHERE allow_archive = 1 AND role_id IN (SELECT id FROM roles WHERE allow_archive_download = 1)
+                """
+            )
 
         ucp_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_camera_permissions)").fetchall()}
         if "allow_archive" not in ucp_cols:
             conn.execute("ALTER TABLE user_camera_permissions ADD COLUMN allow_archive INTEGER NOT NULL DEFAULT 0")
+        if "allow_download" not in ucp_cols:
+            conn.execute("ALTER TABLE user_camera_permissions ADD COLUMN allow_download INTEGER NOT NULL DEFAULT 0")
+            # Backwards compatibility: existing users with global MP4 download keep download on their archive cameras
+            conn.execute(
+                """
+                UPDATE user_camera_permissions
+                SET allow_download = 1
+                WHERE allow_archive = 1 AND user_id IN (SELECT id FROM users WHERE allow_archive_download = 1)
+                """
+            )
 
         cam_cols = {r[1] for r in conn.execute("PRAGMA table_info(cameras)").fetchall()}
         if "group_name" not in cam_cols:

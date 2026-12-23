@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=27" />
+  <link rel="stylesheet" href="/static/style.css?v=28" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -178,6 +178,7 @@
         <div class="sidebar-top archive-sidebar-hdr">
           <div style="font-size:12px;font-weight:600;color:var(--text)">Камеры архива</div>
           <div class="small-text muted">Прямой просмотр с регистратора</div>
+          <button class="btn small primary full hidden" id="arch-btn-batch-export" style="margin-top:6px" title="Скачать архив по выбранным камерам и датам (ZIP / MP4)">⬇ Выгрузить по датам</button>
         </div>
         <div id="archive-cam-list" class="sidebar-cam-list"></div>
       </aside>
@@ -220,7 +221,7 @@
             </div>
             <button class="btn small" id="arch-btn-mute" title="Звук">🔇</button>
             <button class="btn small" id="arch-btn-snap" title="Снимок кадра (JPG)">📷</button>
-            <button class="btn small primary hidden" id="arch-btn-download" title="Скачать фрагмент архива в MP4">⬇ Скачать MP4</button>
+            <button class="btn small primary hidden" id="arch-btn-download" title="Скачать фрагмент или архив по датам">⬇ Скачать MP4</button>
             <button class="btn small" id="arch-btn-fs" title="Полный экран (зум колесом мыши)">⛶</button>
           </div>
         </div>
@@ -406,9 +407,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=4"></script>
+  <script src="/static/i18n.js?v=5"></script>
   <script src="/static/player.js?v=28"></script>
-  <script src="/static/archive.js?v=32"></script>
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/archive.js?v=33"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

@@ -63,6 +63,8 @@
   "Очистить": "Clear",
   "Камеры архива": "Archive cameras",
   "Прямой просмотр с регистратора": "Direct playback from recorder",
+  "⬇ Выгрузить по датам": "⬇ Export by dates",
+  "Скачать архив по выбранным камерам и датам (ZIP / MP4)": "Download archive by selected cameras and dates (ZIP / MP4)",
   "Выберите камеру слева": "Select a camera on the left",
   "Выберите камеру с поддержкой архива": "Select an archive-capable camera",
   "Сбросить зум (1×)": "Reset zoom (1×)",
@@ -80,6 +82,7 @@
   "Звук": "Audio",
   "Снимок кадра (JPG)": "Take snapshot (JPG)",
   "Скачать фрагмент архива в MP4": "Download archive clip as MP4",
+  "Скачать фрагмент или архив по датам": "Download clip or archive by dates",
   "⬇ Скачать MP4": "⬇ Download MP4",
   "Полный экран (зум колесом мыши)": "Full screen (scroll to zoom)",
   "Предыдущий месяц": "Previous month",
@@ -168,7 +171,16 @@
   "Некорректное время начала (YYYY-MM-DDTHH:MM:SS)": "Invalid start time (use YYYY-MM-DDTHH:MM:SS)",
   "Слишком много неудачных попыток входа. Попробуйте через несколько минут.": "Too many failed sign-in attempts. Please try again in a few minutes.",
   "Линия HTTP API (порт 9786) отклонил логин/пароль (401 Unauthorized).": "DevLine HTTP API (port 9786) rejected credentials (401 Unauthorized).",
-  "Линия HTTP API не вернул список имён камер": "DevLine HTTP API did not return a camera name list"
+  "Линия HTTP API не вернул список имён камер": "DevLine HTTP API did not return a camera name list",
+  "Некорректная дата или время периода": "Invalid date or time range",
+  "Время окончания должно быть позже времени начала": "End time must be after start time",
+  "Максимальный период одной выгрузки — 14 дней": "Maximum export range is 14 days",
+  "У вас уже запущено 2 выгрузки архива. Дождитесь завершения или отмените текущую.": "You already have 2 active archive exports. Wait for them to finish or cancel one.",
+  "Задача экспорта не найдена или истекла": "Export job not found or expired",
+  "Нет доступа к этой выгрузке": "You do not have access to this export",
+  "Файл экспорта ещё не готов": "The export file is not ready yet",
+  "За выбранный период записей на указанных камерах не найдено": "No recordings found for the selected cameras and date range",
+  "Не удалось скачать ни одного видеофрагмента за выбранный период": "Could not download any video clips for the selected period"
 };
   const error = value => language === "en" && Object.hasOwn(errorEnglish, value)
     ? errorEnglish[value] : value;

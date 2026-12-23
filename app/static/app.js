@@ -82,15 +82,28 @@
     return data;
   }
 
+  let modalOnClose = null;
+
   function openModal(title, html, onReady, opts = {}) {
+    if (modalOnClose) {
+      const prev = modalOnClose;
+      modalOnClose = null;
+      try { prev(); } catch {}
+    }
     $("#modal-title").textContent = title;
     $("#modal-body").innerHTML = html;
     $(".modal-box").classList.toggle("modal-wide", Boolean(opts && opts.wide));
     $("#modal-backdrop").classList.remove("hidden");
+    modalOnClose = (opts && typeof opts.onClose === "function") ? opts.onClose : null;
     if (onReady) onReady($("#modal-body"));
   }
 
   function closeModal() {
+    if (modalOnClose) {
+      const fn = modalOnClose;
+      modalOnClose = null;
+      try { fn(); } catch {}
+    }
     $("#modal-backdrop").classList.add("hidden");
     $("#modal-body").innerHTML = "";
     $(".modal-box").classList.remove("modal-wide");
@@ -2628,9 +2641,10 @@
     );
   }
 
-  function buildCameraChecklistHtml(selectedViewIds, selectedArchIds) {
+  function buildCameraChecklistHtml(selectedViewIds, selectedArchIds, selectedDlIds) {
     const viewSet = new Set(selectedViewIds || []);
     const archSet = new Set(selectedArchIds || []);
+    const dlSet = new Set(selectedDlIds || []);
     const groups = new Map();
     for (const cam of state.adminCameras) {
       const key = cam.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
@@ -2659,6 +2673,10 @@
             <input type="checkbox" class="master-arch-cb" />
             <span>${window.CctvI18n.t("&#128339; Весь архив", "&#128339; All archives")}</span>
           </label>
+          <label class="perm-pill-cb dl-pill" title="${window.CctvI18n.t("Выбрать / снять скачивание архива для всех камер", "Select / clear archive downloads for all cameras")}">
+            <input type="checkbox" class="master-dl-cb" />
+            <span>${window.CctvI18n.t("&#11015; Все скачивания", "&#11015; Download all")}</span>
+          </label>
         </div>
       </div>
     `;
@@ -2673,7 +2691,8 @@
 
       const rowsHtml = grp.cams
         .map((c) => {
-          const isArch = archSet.has(c.id);
+          const isDl = dlSet.has(c.id);
+          const isArch = archSet.has(c.id) || isDl;
           const isView = viewSet.has(c.id) || isArch;
           const noArch = c.archive_support !== "full" && c.archive_support !== "partial";
           return `
@@ -2687,6 +2706,10 @@
                 <label class="perm-pill-cb arch-pill ${noArch ? "no-arch-hint" : ""}" title="${noArch ? window.CctvI18n.t("Регистратор пока не поддерживает открытый API архива", "The recorder does not currently expose an archive API") : window.CctvI18n.t("Доступ к архиву этой камеры", "Access this camera’s archive")}">
                   <input type="checkbox" class="cam-arch-cb" value="${c.id}" ${isArch ? "checked" : ""} />
                   <span>${window.CctvI18n.t("Архив", "Archive")}</span>
+                </label>
+                <label class="perm-pill-cb dl-pill ${noArch ? "no-arch-hint" : ""}" title="${noArch ? window.CctvI18n.t("Регистратор пока не поддерживает открытый API архива", "The recorder does not currently expose an archive API") : window.CctvI18n.t("Разрешить скачивание архива этой камеры", "Allow downloading this camera’s archive")}">
+                  <input type="checkbox" class="cam-dl-cb" value="${c.id}" ${isDl ? "checked" : ""} />
+                  <span>${window.CctvI18n.t("Скачивание", "Download")}</span>
                 </label>
               </div>
             </div>
@@ -2707,6 +2730,10 @@
                 <input type="checkbox" class="grp-arch-cb" />
                 <span>${window.CctvI18n.t("Весь архив", "All archives")}</span>
               </label>
+              <label class="perm-pill-cb dl-pill">
+                <input type="checkbox" class="grp-dl-cb" />
+                <span>${window.CctvI18n.t("Все скачивания", "Download all")}</span>
+              </label>
             </div>
           </div>
           <div class="perm-matrix-list">${rowsHtml}</div>
@@ -2716,10 +2743,11 @@
     return html;
   }
 
-  function wireChecklistGroupButtons(container, onAnyArchiveChecked) {
+  function wireChecklistGroupButtons(container, onAnyArchiveChecked, onAnyDownloadChecked) {
     const syncMasterAndGroups = () => {
       const allView = Array.from(container.querySelectorAll(".cam-view-cb"));
       const allArch = Array.from(container.querySelectorAll(".cam-arch-cb"));
+      const allDl = Array.from(container.querySelectorAll(".cam-dl-cb"));
 
       const setTri = (cb, list) => {
         if (!cb || list.length === 0) return;
@@ -2730,20 +2758,26 @@
 
       setTri(container.querySelector(".master-view-cb"), allView);
       setTri(container.querySelector(".master-arch-cb"), allArch);
+      setTri(container.querySelector(".master-dl-cb"), allDl);
 
       container.querySelectorAll(".perm-group").forEach((grp) => {
         setTri(grp.querySelector(".grp-view-cb"), Array.from(grp.querySelectorAll(".cam-view-cb")));
         setTri(grp.querySelector(".grp-arch-cb"), Array.from(grp.querySelectorAll(".cam-arch-cb")));
+        setTri(grp.querySelector(".grp-dl-cb"), Array.from(grp.querySelectorAll(".cam-dl-cb")));
       });
     };
 
     const masterView = container.querySelector(".master-view-cb");
     const masterArch = container.querySelector(".master-arch-cb");
+    const masterDl = container.querySelector(".master-dl-cb");
     if (masterView) {
       masterView.onchange = () => {
         const v = masterView.checked;
         container.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = v));
-        if (!v) container.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+        if (!v) {
+          container.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+          container.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = false));
+        }
         syncMasterAndGroups();
       };
     }
@@ -2754,6 +2788,20 @@
         if (v) {
           container.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
           if (onAnyArchiveChecked) onAnyArchiveChecked();
+        } else {
+          container.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = false));
+        }
+        syncMasterAndGroups();
+      };
+    }
+    if (masterDl) {
+      masterDl.onchange = () => {
+        const v = masterDl.checked;
+        container.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = v));
+        if (v) {
+          container.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = true));
+          container.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
+          if (onAnyDownloadChecked) onAnyDownloadChecked();
         }
         syncMasterAndGroups();
       };
@@ -2762,11 +2810,15 @@
     container.querySelectorAll(".perm-group").forEach((grp) => {
       const gv = grp.querySelector(".grp-view-cb");
       const ga = grp.querySelector(".grp-arch-cb");
+      const gd = grp.querySelector(".grp-dl-cb");
       if (gv) {
         gv.onchange = () => {
           const v = gv.checked;
           grp.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = v));
-          if (!v) grp.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+          if (!v) {
+            grp.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = false));
+            grp.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = false));
+          }
           syncMasterAndGroups();
         };
       }
@@ -2777,6 +2829,20 @@
           if (v) {
             grp.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
             if (onAnyArchiveChecked) onAnyArchiveChecked();
+          } else {
+            grp.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = false));
+          }
+          syncMasterAndGroups();
+        };
+      }
+      if (gd) {
+        gd.onchange = () => {
+          const v = gd.checked;
+          grp.querySelectorAll(".cam-dl-cb").forEach((cb) => (cb.checked = v));
+          if (v) {
+            grp.querySelectorAll(".cam-arch-cb").forEach((cb) => (cb.checked = true));
+            grp.querySelectorAll(".cam-view-cb").forEach((cb) => (cb.checked = true));
+            if (onAnyDownloadChecked) onAnyDownloadChecked();
           }
           syncMasterAndGroups();
         };
@@ -2786,15 +2852,31 @@
     container.querySelectorAll(".perm-matrix-row").forEach((row) => {
       const vcb = row.querySelector(".cam-view-cb");
       const acb = row.querySelector(".cam-arch-cb");
+      const dcb = row.querySelector(".cam-dl-cb");
       if (vcb && acb) {
         vcb.onchange = () => {
-          if (!vcb.checked) acb.checked = false;
+          if (!vcb.checked) {
+            acb.checked = false;
+            if (dcb) dcb.checked = false;
+          }
           syncMasterAndGroups();
         };
         acb.onchange = () => {
           if (acb.checked) {
             vcb.checked = true;
             if (onAnyArchiveChecked) onAnyArchiveChecked();
+          } else if (dcb) {
+            dcb.checked = false;
+          }
+          syncMasterAndGroups();
+        };
+      }
+      if (dcb && vcb && acb) {
+        dcb.onchange = () => {
+          if (dcb.checked) {
+            acb.checked = true;
+            vcb.checked = true;
+            if (onAnyDownloadChecked) onAnyDownloadChecked();
           }
           syncMasterAndGroups();
         };
@@ -2847,6 +2929,7 @@
           ? window.CctvI18n.t("Имя: своё", "Name: personal")
           : window.CctvI18n.t("Без переименования", "No renaming");
       const archCount = Array.isArray(r.archive_camera_ids) ? r.archive_camera_ids.length : 0;
+      const dlCount = Array.isArray(r.download_camera_ids) ? r.download_camera_ids.length : 0;
       const hasArch = Boolean(r.allow_archive);
       const card = document.createElement("div");
       card.className = `rec-card role-card-rich ${hasArch ? "has-archive" : ""}`;
@@ -2859,7 +2942,7 @@
         <div style="display:flex;gap:5px;flex-wrap:wrap">
           <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? window.CctvI18n.t("HD разрешён", "HD allowed") : window.CctvI18n.t("Только SD", "SD only")}</span>
           <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `${window.CctvI18n.t("Архив:", "Archive:")} ${archCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Без архива", "No archive")}</span>
-          ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? window.CctvI18n.t("Скачивание MP4: да", "MP4 downloads: yes") : window.CctvI18n.t("Только просмотр", "View only")}</span>` : ""}
+          ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? `${window.CctvI18n.t("Скачивание:", "Download:")} ${dlCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Только просмотр", "View only")}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
           <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? window.CctvI18n.t("Сетка: общая", "Grid: shared") : window.CctvI18n.t("Сетка: только у себя", "Grid: personal only")}</span>
           <span class="badge gray">${window.CctvI18n.t("Сессия:", "Session:")} ${formatTtlLabel(r.session_ttl_minutes)}</span>
@@ -2942,7 +3025,11 @@
   ];
 
   function openRoleModal(r) {
-    const permsHtml = buildCameraChecklistHtml(r ? r.camera_ids : [], r ? r.archive_camera_ids : []);
+    const permsHtml = buildCameraChecklistHtml(
+      r ? r.camera_ids : [],
+      r ? r.archive_camera_ids : [],
+      r ? r.download_camera_ids : []
+    );
     const presetsHtml = ROLE_PRESETS.map(
       (p) => `<button type="button" class="btn small role-preset-btn" data-preset="${p.id}" title="${esc(p.description)}">${p.label}</button>`
     ).join("");
@@ -3034,7 +3121,7 @@
           </label>
         </div>
 
-        <div class="rbac-section-title">${window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive")}</div>
+        <div class="rbac-section-title">${window.CctvI18n.t("Камеры: Просмотр, Архив и Скачивание", "Cameras: View, Archive and Download")}</div>
         ${permsHtml}
 
         <div class="modal-actions">
@@ -3079,18 +3166,29 @@
           };
         });
 
-        wireChecklistGroupButtons(body, () => {
-          if (!archCb.checked) {
-            archCb.checked = true;
-            syncArchUi();
+        wireChecklistGroupButtons(
+          body,
+          () => {
+            if (!archCb.checked) {
+              archCb.checked = true;
+              syncArchUi();
+            }
+          },
+          () => {
+            if (!archCb.checked || !dlCb.checked) {
+              archCb.checked = true;
+              syncArchUi();
+              dlCb.checked = true;
+            }
           }
-        });
+        );
 
         body.querySelector("#role-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
           const camIds = Array.from(body.querySelectorAll(".cam-view-cb:checked")).map((cb) => Number(cb.value));
           const archIds = Array.from(body.querySelectorAll(".cam-arch-cb:checked")).map((cb) => Number(cb.value));
+          const dlIds = Array.from(body.querySelectorAll(".cam-dl-cb:checked")).map((cb) => Number(cb.value));
           const payload = {
             name: fd.get("name"),
             description: fd.get("description") || "",
@@ -3103,6 +3201,7 @@
             session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
             camera_ids: camIds,
             archive_camera_ids: archIds,
+            download_camera_ids: dlIds,
           };
           try {
             if (r) {
@@ -3214,7 +3313,11 @@
   $("#btn-add-user").addEventListener("click", () => openUserModal(null));
 
   function openUserModal(u) {
-    const permsHtml = buildCameraChecklistHtml(u ? u.camera_ids : [], u ? u.archive_camera_ids : []);
+    const permsHtml = buildCameraChecklistHtml(
+      u ? u.camera_ids : [],
+      u ? u.archive_camera_ids : [],
+      u ? u.download_camera_ids : []
+    );
     const selectedRoleId = u && u.custom_role_id ? String(u.custom_role_id) : "";
     const hasCustomRole = Boolean(selectedRoleId);
 
@@ -3374,7 +3477,7 @@
           </div>
 
           <div class="rbac-section-title" id="user-cams-label">
-            ${hasCustomRole ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)") : window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive")}
+            ${hasCustomRole ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)") : window.CctvI18n.t("Камеры: Просмотр, Архив и Скачивание", "Cameras: View, Archive and Download")}
           </div>
           ${permsHtml}
         </div>
@@ -3417,7 +3520,7 @@
           ttlWrap.classList.toggle("hidden", !isAdminRole && picked);
           camsLabel.textContent = picked
             ? window.CctvI18n.t("Дополнительные камеры (сверх выбранной роли)", "Additional cameras (beyond those in the selected role)")
-            : window.CctvI18n.t("Камеры: Просмотр и Архив", "Cameras: View and Archive");
+            : window.CctvI18n.t("Камеры: Просмотр, Архив и Скачивание", "Cameras: View, Archive and Download");
         };
 
         body.querySelectorAll("#user-role-picker .role-pick-card").forEach((card) => {
@@ -3439,18 +3542,29 @@
 
         roleSel.onchange = syncUserRoleVisibility;
 
-        wireChecklistGroupButtons(body, () => {
-          if (!customRoleInput.value && !userArchCb.checked) {
-            userArchCb.checked = true;
-            syncUserArchUi();
+        wireChecklistGroupButtons(
+          body,
+          () => {
+            if (!customRoleInput.value && !userArchCb.checked) {
+              userArchCb.checked = true;
+              syncUserArchUi();
+            }
+          },
+          () => {
+            if (!customRoleInput.value && (!userArchCb.checked || !userDlCb.checked)) {
+              userArchCb.checked = true;
+              syncUserArchUi();
+              userDlCb.checked = true;
+            }
           }
-        });
+        );
 
         body.querySelector("#user-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
           const camIds = Array.from(body.querySelectorAll(".cam-view-cb:checked")).map((cb) => Number(cb.value));
           const archIds = Array.from(body.querySelectorAll(".cam-arch-cb:checked")).map((cb) => Number(cb.value));
+          const dlIds = Array.from(body.querySelectorAll(".cam-dl-cb:checked")).map((cb) => Number(cb.value));
           const pass = String(fd.get("password") || "");
           const passConfirm = String(fd.get("password_confirm") || "");
           if ((!u || pass || passConfirm) && pass !== passConfirm) {
@@ -3479,6 +3593,7 @@
                 session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                 camera_ids: camIds,
                 archive_camera_ids: archIds,
+                download_camera_ids: dlIds,
               };
               if (pass) payload.password = pass;
               await api(`/api/admin/users/${u.id}`, { method: "PUT", body: JSON.stringify(payload) });
@@ -3502,6 +3617,7 @@
                   session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
                   camera_ids: camIds,
                   archive_camera_ids: archIds,
+                  download_camera_ids: dlIds,
                 }),
               });
               showToast(window.CctvI18n.t("Пользователь создан", "User created"));

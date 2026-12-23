@@ -222,3 +222,31 @@ def user_can_archive_camera(user: Dict[str, Any], camera_id: int) -> bool:
         if uperm is not None and uperm["allow_archive"]:
             return True
     return False
+
+
+def user_can_download_camera(user: Dict[str, Any], camera_id: int) -> bool:
+    if not user_can_archive_camera(user, camera_id):
+        return False
+    if user["role"] == "admin":
+        return True
+    if not user.get("allow_archive_download"):
+        return False
+    # Explicit per-user archive override (2 = view + MP4) applies to all cameras the user can view
+    ov = user.get("archive_override")
+    if ov is not None and int(ov) >= 2:
+        return True
+    with get_db() as conn:
+        if user.get("custom_role_id"):
+            rperm = conn.execute(
+                "SELECT allow_download FROM role_camera_permissions WHERE role_id = ? AND camera_id = ?",
+                (user["custom_role_id"], camera_id),
+            ).fetchone()
+            if rperm is not None and rperm["allow_download"]:
+                return True
+        uperm = conn.execute(
+            "SELECT allow_download FROM user_camera_permissions WHERE user_id = ? AND camera_id = ?",
+            (user["id"], camera_id),
+        ).fetchone()
+        if uperm is not None and uperm["allow_download"]:
+            return True
+    return False

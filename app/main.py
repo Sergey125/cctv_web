@@ -11,7 +11,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 import websockets
@@ -23,10 +23,15 @@ from pydantic import BaseModel, Field
 
 from archive import (
     build_archive_stream_response,
+    cancel_export_job,
+    cleanup_expired_export_jobs,
     close_archive_http_client,
     get_archive_days,
     get_archive_timeline,
+    get_export_job_file,
+    get_export_job_status,
     probe_recorder_archive,
+    start_export_job,
 )
 from auth import (
     SESSION_COOKIE_NAME,
@@ -36,6 +41,7 @@ from auth import (
     require_admin,
     resolve_user_ttl_seconds,
     user_can_archive_camera,
+    user_can_download_camera,
     user_can_view_camera,
 )
 from db import (
@@ -98,12 +104,14 @@ def _get_shared_http_client() -> httpx.AsyncClient:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    cleanup_expired_export_jobs(force_all=True)
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
     asyncio.create_task(_probe_unknown_recorders_bg())
     try:
         yield
     finally:
+        cleanup_expired_export_jobs(force_all=True)
         global _SHARED_HTTP_CLIENT
         if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
             await _SHARED_HTTP_CLIENT.aclose()
@@ -202,6 +210,7 @@ class RoleIn(BaseModel):
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
     archive_camera_ids: List[int] = []
+    download_camera_ids: List[int] = []
 
 
 class UserCreate(BaseModel):
@@ -220,6 +229,7 @@ class UserCreate(BaseModel):
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
     archive_camera_ids: List[int] = []
+    download_camera_ids: List[int] = []
 
 
 class UserUpdate(BaseModel):
@@ -239,6 +249,17 @@ class UserUpdate(BaseModel):
     session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
     camera_ids: Optional[List[int]] = None
     archive_camera_ids: Optional[List[int]] = None
+    download_camera_ids: Optional[List[int]] = None
+
+
+class ArchiveExportJobRequest(BaseModel):
+    camera_ids: List[int] = Field(min_length=1, max_length=32)
+    date_from: str = Field(min_length=10, max_length=10)
+    time_from: str = Field(default="00:00:00", min_length=5, max_length=8)
+    date_to: str = Field(min_length=10, max_length=10)
+    time_to: str = Field(default="23:59:59", min_length=5, max_length=8)
+    quality: str = Field(default="main", pattern="^(main|sub)$")
+    chunk_minutes: int = Field(default=15, ge=5, le=30)
 
 
 # ---------- Pages ----------
@@ -597,7 +618,8 @@ def list_my_cameras(user=Depends(get_current_user)):
                        COALESCE(r.archive_support, 'none') AS archive_support,
                        COALESCE(r.archive_driver, '') AS archive_driver,
                        COALESCE(r.archive_note, '') AS archive_note,
-                       1 AS can_archive
+                       1 AS can_archive,
+                       1 AS can_archive_download
                 FROM cameras c
                 LEFT JOIN recorders r ON r.id = c.recorder_id
                 LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
@@ -609,8 +631,10 @@ def list_my_cameras(user=Depends(get_current_user)):
         else:
             custom_role_id = user.get("custom_role_id")
             user_arch_allowed = 1 if user.get("allow_archive") else 0
+            user_dl_allowed = 1 if (user_arch_allowed and user.get("allow_archive_download")) else 0
             ov = user.get("archive_override")
             user_arch_override = 1 if (ov is not None and int(ov) >= 1) else 0
+            user_dl_override = 1 if (ov is not None and int(ov) >= 2) else 0
             rows = conn.execute(
                 """
                 SELECT DISTINCT c.id, c.recorder_id, c.group_name,
@@ -626,7 +650,12 @@ def list_my_cameras(user=Depends(get_current_user)):
                            ? = 1
                            OR EXISTS (SELECT 1 FROM user_camera_permissions p2 WHERE p2.user_id = ? AND p2.camera_id = c.id AND p2.allow_archive = 1)
                            OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM role_camera_permissions rp2 WHERE rp2.role_id = ? AND rp2.camera_id = c.id AND rp2.allow_archive = 1))
-                       ) THEN 1 ELSE 0 END AS can_archive
+                       ) THEN 1 ELSE 0 END AS can_archive,
+                       CASE WHEN ? = 1 AND (
+                           ? = 1
+                           OR EXISTS (SELECT 1 FROM user_camera_permissions p3 WHERE p3.user_id = ? AND p3.camera_id = c.id AND p3.allow_archive = 1 AND p3.allow_download = 1)
+                           OR (? IS NOT NULL AND EXISTS (SELECT 1 FROM role_camera_permissions rp3 WHERE rp3.role_id = ? AND rp3.camera_id = c.id AND rp3.allow_archive = 1 AND rp3.allow_download = 1))
+                       ) THEN 1 ELSE 0 END AS can_archive_download
                 FROM cameras c
                 LEFT JOIN recorders r ON r.id = c.recorder_id
                 LEFT JOIN user_camera_aliases a ON a.camera_id = c.id AND a.user_id = ?
@@ -639,6 +668,11 @@ def list_my_cameras(user=Depends(get_current_user)):
                 (
                     user_arch_allowed,
                     user_arch_override,
+                    user["id"],
+                    custom_role_id,
+                    custom_role_id,
+                    user_dl_allowed,
+                    user_dl_override,
                     user["id"],
                     custom_role_id,
                     custom_role_id,
@@ -790,7 +824,7 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
 def _load_archive_camera_and_recorder(user: Dict[str, Any], camera_id: int, require_download: bool = False):
     if not user_can_archive_camera(user, camera_id):
         raise HTTPException(status_code=403, detail="У вас нет прав на просмотр архива этой камеры")
-    if require_download and not user.get("allow_archive_download") and user.get("role") != "admin":
+    if require_download and not user_can_download_camera(user, camera_id):
         raise HTTPException(status_code=403, detail="У вас нет прав на скачивание записей из архива")
 
     with get_db() as conn:
@@ -894,6 +928,69 @@ async def archive_download(
         request=request,
         user_id=int(user["id"]),
     )
+
+
+@app.post("/api/archive/export/jobs")
+async def create_archive_export_job(body: ArchiveExportJobRequest, user=Depends(get_current_user)):
+    t_from = body.time_from.strip()
+    t_to = body.time_to.strip()
+    if len(t_from) == 5:
+        t_from += ":00"
+    if len(t_to) == 5:
+        t_to += ":59"
+    try:
+        start_dt = datetime.strptime(f"{body.date_from}T{t_from}", "%Y-%m-%dT%H:%M:%S")
+        end_dt = datetime.strptime(f"{body.date_to}T{t_to}", "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некорректная дата или время периода")
+    if end_dt <= start_dt:
+        raise HTTPException(status_code=400, detail="Время окончания должно быть позже времени начала")
+    if (end_dt - start_dt).total_seconds() > 14 * 86400:
+        raise HTTPException(status_code=400, detail="Максимальный период одной выгрузки — 14 дней")
+
+    unique_cam_ids: List[int] = []
+    seen = set()
+    for cid in body.camera_ids:
+        if cid not in seen:
+            seen.add(cid)
+            unique_cam_ids.append(int(cid))
+
+    cameras_data: List[Dict[str, Any]] = []
+    for cid in unique_cam_ids:
+        cam, rec, plain_pass = _load_archive_camera_and_recorder(user, cid, require_download=True)
+        cameras_data.append({"cam": cam, "rec": rec, "plain_pass": plain_pass})
+
+    can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
+    eff_q = body.quality if can_hd else "sub"
+    return start_export_job(
+        user_id=int(user["id"]),
+        cameras_data=cameras_data,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        quality=eff_q,
+        chunk_minutes=body.chunk_minutes,
+    )
+
+
+@app.get("/api/archive/export/jobs/{job_id}")
+def archive_export_job_status(job_id: str, user=Depends(get_current_user)):
+    return get_export_job_status(job_id, user)
+
+
+@app.get("/api/archive/export/jobs/{job_id}/file")
+def archive_export_job_download(job_id: str, user=Depends(get_current_user)):
+    file_path, filename, media_type = get_export_job_file(job_id, user)
+    ascii_fname = re.sub(r"[^a-zA-Z0-9._-]+", "_", filename)
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Disposition": f'attachment; filename="{ascii_fname}"; filename*=UTF-8\'\'{quote(filename)}',
+    }
+    return FileResponse(file_path, media_type=media_type, headers=headers)
+
+
+@app.delete("/api/archive/export/jobs/{job_id}")
+def archive_export_job_cancel(job_id: str, user=Depends(get_current_user)):
+    return cancel_export_job(job_id, user)
 
 
 # ---------- Admin: Presets ----------
@@ -1751,25 +1848,32 @@ def admin_list_roles(_=Depends(require_admin)):
                 """
             ).fetchall()
         )
-        perms = conn.execute("SELECT role_id, camera_id, allow_archive FROM role_camera_permissions").fetchall()
+        perms = conn.execute("SELECT role_id, camera_id, allow_archive, allow_download FROM role_camera_permissions").fetchall()
     perm_map: Dict[int, List[int]] = {}
     arch_map: Dict[int, List[int]] = {}
+    dl_map: Dict[int, List[int]] = {}
     for p in perms:
         perm_map.setdefault(p["role_id"], []).append(p["camera_id"])
         if p["allow_archive"]:
             arch_map.setdefault(p["role_id"], []).append(p["camera_id"])
+        if p["allow_download"]:
+            dl_map.setdefault(p["role_id"], []).append(p["camera_id"])
     for r in roles:
         r["camera_ids"] = perm_map.get(r["id"], [])
         r["archive_camera_ids"] = arch_map.get(r["id"], [])
+        r["download_camera_ids"] = dl_map.get(r["id"], [])
     return roles
 
 
 @app.post("/api/admin/roles")
 def admin_create_role(body: RoleIn, _=Depends(require_admin)):
-    arch_set = set(body.archive_camera_ids)
+    dl_set = set(body.download_camera_ids)
+    arch_set = set(body.archive_camera_ids) | dl_set
     cam_set = set(body.camera_ids) | arch_set
     eff_allow_arch = 1 if (body.allow_archive or len(arch_set) > 0) else 0
-    eff_allow_dl = 1 if (eff_allow_arch and body.allow_archive_download) else 0
+    eff_allow_dl = 1 if (eff_allow_arch and (body.allow_archive_download or len(dl_set) > 0)) else 0
+    if not eff_allow_dl:
+        dl_set = set()
     with get_db() as conn:
         existing = conn.execute("SELECT id FROM roles WHERE name = ?", (body.name.strip(),)).fetchone()
         if existing:
@@ -1797,18 +1901,21 @@ def admin_create_role(body: RoleIn, _=Depends(require_admin)):
         rid = cur.lastrowid
         for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                (rid, cid, 1 if cid in arch_set else 0),
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                (rid, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
     return {"id": rid, "name": body.name.strip()}
 
 
 @app.put("/api/admin/roles/{role_id}")
 def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
-    arch_set = set(body.archive_camera_ids)
+    dl_set = set(body.download_camera_ids)
+    arch_set = set(body.archive_camera_ids) | dl_set
     cam_set = set(body.camera_ids) | arch_set
     eff_allow_arch = 1 if (body.allow_archive or len(arch_set) > 0) else 0
-    eff_allow_dl = 1 if (eff_allow_arch and body.allow_archive_download) else 0
+    eff_allow_dl = 1 if (eff_allow_arch and (body.allow_archive_download or len(dl_set) > 0)) else 0
+    if not eff_allow_dl:
+        dl_set = set()
     with get_db() as conn:
         existing = conn.execute("SELECT id FROM roles WHERE id = ?", (role_id,)).fetchone()
         if not existing:
@@ -1841,8 +1948,8 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
         conn.execute("DELETE FROM role_camera_permissions WHERE role_id = ?", (role_id,))
         for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                (role_id, cid, 1 if cid in arch_set else 0),
+                "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                (role_id, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
     return {"ok": True}
 
@@ -1873,22 +1980,27 @@ def admin_list_users(_=Depends(require_admin)):
                 """
             ).fetchall()
         )
-        perms = conn.execute("SELECT user_id, camera_id, allow_archive FROM user_camera_permissions").fetchall()
+        perms = conn.execute("SELECT user_id, camera_id, allow_archive, allow_download FROM user_camera_permissions").fetchall()
     perm_map: Dict[int, List[int]] = {}
     arch_map: Dict[int, List[int]] = {}
+    dl_map: Dict[int, List[int]] = {}
     for p in perms:
         perm_map.setdefault(p["user_id"], []).append(p["camera_id"])
         if p["allow_archive"]:
             arch_map.setdefault(p["user_id"], []).append(p["camera_id"])
+        if p["allow_download"]:
+            dl_map.setdefault(p["user_id"], []).append(p["camera_id"])
     for u in users:
         u["camera_ids"] = perm_map.get(u["id"], [])
         u["archive_camera_ids"] = arch_map.get(u["id"], [])
+        u["download_camera_ids"] = dl_map.get(u["id"], [])
     return users
 
 
 @app.post("/api/admin/users")
 def admin_create_user(body: UserCreate, _=Depends(require_admin)):
-    arch_set = set(body.archive_camera_ids)
+    dl_set = set(body.download_camera_ids)
+    arch_set = set(body.archive_camera_ids) | dl_set
     cam_set = set(body.camera_ids) | arch_set
     with get_db() as conn:
         existing = conn.execute(
@@ -1899,7 +2011,7 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
         eff_rename = "global" if body.role == "admin" else body.rename_mode
         custom_rid = None if body.role == "admin" else body.custom_role_id
         eff_arch = 1 if (body.role == "admin" or body.allow_archive or len(arch_set) > 0) else 0
-        eff_arch_dl = 1 if (body.role == "admin" or (eff_arch and body.allow_archive_download)) else 0
+        eff_arch_dl = 1 if (body.role == "admin" or (eff_arch and (body.allow_archive_download or len(dl_set) > 0))) else 0
         eff_ov = None if body.role == "admin" else body.archive_override
         cur = conn.execute(
             """
@@ -1929,8 +2041,8 @@ def admin_create_user(body: UserCreate, _=Depends(require_admin)):
         uid = cur.lastrowid
         for cid in cam_set:
             conn.execute(
-                "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                (uid, cid, 1 if cid in arch_set else 0),
+                "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                (uid, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
     return {"id": uid, "username": body.username.strip(), "role": body.role}
 
@@ -1985,14 +2097,15 @@ def admin_update_user(user_id: int, body: UserUpdate, current_admin=Depends(requ
                 "UPDATE users SET session_ttl_minutes = ? WHERE id = ?",
                 (body.session_ttl_minutes, user_id),
             )
-        if body.camera_ids is not None or body.archive_camera_ids is not None:
-            arch_set = set(body.archive_camera_ids or [])
+        if body.camera_ids is not None or body.archive_camera_ids is not None or body.download_camera_ids is not None:
+            dl_set = set(body.download_camera_ids or [])
+            arch_set = set(body.archive_camera_ids or []) | dl_set
             cam_set = set(body.camera_ids or []) | arch_set
             conn.execute("DELETE FROM user_camera_permissions WHERE user_id = ?", (user_id,))
             for cid in cam_set:
                 conn.execute(
-                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                    (user_id, cid, 1 if cid in arch_set else 0),
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                    (user_id, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
                 )
     return {"ok": True}
 
@@ -2069,9 +2182,9 @@ def _build_export_response(passphrase: str = "") -> JSONResponse:
             cameras.append(d)
 
         roles = rows_to_list(conn.execute("SELECT * FROM roles ORDER BY id").fetchall())
-        role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id, allow_archive FROM role_camera_permissions").fetchall())
+        role_permissions = rows_to_list(conn.execute("SELECT role_id, camera_id, allow_archive, allow_download FROM role_camera_permissions").fetchall())
         users = rows_to_list(conn.execute("SELECT * FROM users ORDER BY id").fetchall())
-        permissions = rows_to_list(conn.execute("SELECT user_id, camera_id, allow_archive FROM user_camera_permissions").fetchall())
+        permissions = rows_to_list(conn.execute("SELECT user_id, camera_id, allow_archive, allow_download FROM user_camera_permissions").fetchall())
         aliases = rows_to_list(conn.execute("SELECT user_id, camera_id, alias FROM user_camera_aliases").fetchall())
         user_layouts = rows_to_list(
             conn.execute("SELECT user_id, grid_size, slots_json, views_json FROM user_layouts").fetchall()
@@ -2206,6 +2319,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                 cam_id_map[int(c["id"])] = cur.lastrowid
 
         role_id_map: Dict[int, int] = {}
+        old_role_allow_dl: Dict[int, bool] = {}
         for rl in body.roles:
             cur = conn.execute(
                 """
@@ -2229,17 +2343,25 @@ async def _perform_backup_import(body: BackupImportPayload):
             )
             if rl.get("id") is not None:
                 role_id_map[int(rl["id"])] = cur.lastrowid
+                old_role_allow_dl[int(rl["id"])] = bool(rl.get("allow_archive_download", 0))
 
         for rp in body.role_permissions:
-            nr = role_id_map.get(int(rp["role_id"])) if rp.get("role_id") is not None else None
+            old_rid = int(rp["role_id"]) if rp.get("role_id") is not None else None
+            nr = role_id_map.get(old_rid) if old_rid is not None else None
             nc = cam_id_map.get(int(rp["camera_id"])) if rp.get("camera_id") is not None else None
             if nr and nc:
+                arch_v = 1 if rp.get("allow_archive", 0) else 0
+                if "allow_download" in rp:
+                    dl_v = 1 if rp.get("allow_download", 0) else 0
+                else:
+                    dl_v = 1 if (arch_v and old_role_allow_dl.get(old_rid, False)) else 0
                 conn.execute(
-                    "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                    (nr, nc, 1 if rp.get("allow_archive", 0) else 0),
+                    "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                    (nr, nc, 1 if (arch_v or dl_v) else 0, dl_v),
                 )
 
         user_id_map: Dict[int, int] = {}
+        old_user_allow_dl: Dict[int, bool] = {}
         for u in body.users:
             old_rid = u.get("custom_role_id")
             new_rid = role_id_map.get(int(old_rid)) if old_rid is not None else None
@@ -2270,14 +2392,21 @@ async def _perform_backup_import(body: BackupImportPayload):
             )
             if u.get("id") is not None:
                 user_id_map[int(u["id"])] = cur.lastrowid
+                old_user_allow_dl[int(u["id"])] = bool(u.get("allow_archive_download", 0))
 
         for p in body.permissions:
-            nu = user_id_map.get(int(p["user_id"])) if p.get("user_id") is not None else None
+            old_uid = int(p["user_id"]) if p.get("user_id") is not None else None
+            nu = user_id_map.get(old_uid) if old_uid is not None else None
             nc = cam_id_map.get(int(p["camera_id"])) if p.get("camera_id") is not None else None
             if nu and nc:
+                arch_v = 1 if p.get("allow_archive", 0) else 0
+                if "allow_download" in p:
+                    dl_v = 1 if p.get("allow_download", 0) else 0
+                else:
+                    dl_v = 1 if (arch_v and old_user_allow_dl.get(old_uid, False)) else 0
                 conn.execute(
-                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive) VALUES (?, ?, ?)",
-                    (nu, nc, 1 if p.get("allow_archive", 0) else 0),
+                    "INSERT OR IGNORE INTO user_camera_permissions (user_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
+                    (nu, nc, 1 if (arch_v or dl_v) else 0, dl_v),
                 )
 
         for a in body.aliases:

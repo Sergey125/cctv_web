@@ -6,9 +6,12 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
+import tempfile
 import time
 import uuid
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -1561,6 +1564,50 @@ async def _stream_tantos_qv_mp4(
             sem.release()
 
 
+def _build_driver_generator(
+    rec: Dict[str, Any],
+    plain_pass: str,
+    channel: int,
+    start_dt: datetime,
+    dur: int,
+    quality: str = "sub",
+    download: bool = False,
+    request: Optional[Request] = None,
+    cancel_ev: Optional[asyncio.Event] = None,
+) -> AsyncGenerator[bytes, None]:
+    driver = rec.get("archive_driver") or ""
+    host = rec["host"]
+    user = rec.get("username", "")
+    rtsp_port = int(rec.get("rtsp_port", 554))
+
+    if driver == "devline":
+        return _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality, request=request, cancel_ev=cancel_ev)
+    if driver == "altcam_longse":
+        return _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download, request=request, cancel_ev=cancel_ev)
+    if driver == "tantos_qv":
+        return _stream_tantos_qv_mp4(host, user, plain_pass, channel, start_dt, dur, download=download, request=request, cancel_ev=cancel_ev)
+    if driver == "hikvision":
+        end_dt = start_dt + timedelta(seconds=dur)
+        u_enc = quote(user, safe="")
+        p_enc = quote(plain_pass, safe="")
+        st_s = start_dt.strftime("%Y%m%dT%H%M%SZ")
+        en_s = end_dt.strftime("%Y%m%dT%H%M%SZ")
+        rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/Streaming/tracks/{int(channel)}01?starttime={st_s}&endtime={en_s}"
+        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
+    if driver == "dahua":
+        end_dt = start_dt + timedelta(seconds=dur)
+        u_enc = quote(user, safe="")
+        p_enc = quote(plain_pass, safe="")
+        st_s = start_dt.strftime("%Y_%m_%d_%H_%M_%S")
+        en_s = end_dt.strftime("%Y_%m_%d_%H_%M_%S")
+        rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/cam/playback?channel={int(channel)}&starttime={st_s}&endtime={en_s}"
+        return _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
+    raise HTTPException(
+        status_code=501,
+        detail=f"Воспроизведение для драйвера «{driver}» пока поддерживается только частично",
+    )
+
+
 def build_archive_stream_response(
     rec: Dict[str, Any],
     plain_pass: str,
@@ -1580,8 +1627,6 @@ def build_archive_stream_response(
     start_dt = _parse_start_dt(start_str)
     dur = max(5, min(1800, int(duration_sec)))
     host = rec["host"]
-    user = rec.get("username", "")
-    rtsp_port = int(rec.get("rtsp_port", 554))
 
     # For interactive playback (not download), cancel any previous playback stream for this user on this NVR
     cancel_ev: Optional[asyncio.Event] = None
@@ -1593,33 +1638,17 @@ def build_archive_stream_response(
         cancel_ev = asyncio.Event()
         _ACTIVE_STREAM_CANCELS[key] = cancel_ev
 
-    if driver == "devline":
-        gen = _stream_devline_mp4(host, user, plain_pass, channel, start_dt, dur, quality, request=request, cancel_ev=cancel_ev)
-    elif driver == "altcam_longse":
-        gen = _stream_altcam_mp4(host, user, plain_pass, channel, start_dt, dur, file_type=5, download=download, request=request, cancel_ev=cancel_ev)
-    elif driver == "tantos_qv":
-        gen = _stream_tantos_qv_mp4(host, user, plain_pass, channel, start_dt, dur, download=download, request=request, cancel_ev=cancel_ev)
-    elif driver == "hikvision":
-        end_dt = start_dt + timedelta(seconds=dur)
-        u_enc = quote(user, safe="")
-        p_enc = quote(plain_pass, safe="")
-        st_s = start_dt.strftime("%Y%m%dT%H%M%SZ")
-        en_s = end_dt.strftime("%Y%m%dT%H%M%SZ")
-        rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/Streaming/tracks/{int(channel)}01?starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
-    elif driver == "dahua":
-        end_dt = start_dt + timedelta(seconds=dur)
-        u_enc = quote(user, safe="")
-        p_enc = quote(plain_pass, safe="")
-        st_s = start_dt.strftime("%Y_%m_%d_%H_%M_%S")
-        en_s = end_dt.strftime("%Y_%m_%d_%H_%M_%S")
-        rtsp_u = f"rtsp://{u_enc}:{p_enc}@{host}:{rtsp_port}/cam/playback?channel={int(channel)}&starttime={st_s}&endtime={en_s}"
-        gen = _stream_rtsp_ffmpeg_mp4(rtsp_u, dur, download=download, request=request, cancel_ev=cancel_ev)
-    else:
-        raise HTTPException(
-            status_code=501,
-            detail=f"Воспроизведение для драйвера «{driver}» пока поддерживается только частично",
-        )
+    gen = _build_driver_generator(
+        rec,
+        plain_pass,
+        channel,
+        start_dt,
+        dur,
+        quality=quality,
+        download=download,
+        request=request,
+        cancel_ev=cancel_ev,
+    )
 
     headers: Dict[str, str] = {"Cache-Control": "no-store"}
     if download:
@@ -1631,3 +1660,402 @@ def build_archive_stream_response(
         headers["Content-Disposition"] = f"attachment; filename=\"{ascii_fname}\"; filename*=UTF-8''{quote(fname)}"
 
     return StreamingResponse(gen, media_type="video/mp4", headers=headers)
+
+
+# ---------- Multi-Camera Date-Range Archive Export Jobs (ZIP / MP4) ----------
+
+_EXPORT_ROOT = os.path.join(tempfile.gettempdir(), "cctv_exports")
+_EXPORT_TTL_SEC = 3600.0  # auto-delete completed exports after 1 hour
+_EXPORT_MAX_BYTES = max(64, int(os.environ.get("MAX_ARCHIVE_EXPORT_MB", "4096"))) * 1024 * 1024
+_EXPORT_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _safe_fs_name(name: str, fallback: str = "camera") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ _-]+", "_", str(name or "")).strip(" ._-")
+    return (cleaned[:64].strip(" ._-") or fallback)
+
+
+def _fmt_sec_hms(sec: int, sep: str = "-") -> str:
+    sec = max(0, min(86399, int(sec)))
+    return f"{sec // 3600:02d}{sep}{(sec % 3600) // 60:02d}{sep}{sec % 60:02d}"
+
+
+def _split_recorded_chunks(
+    segments: List[Dict[str, Any]],
+    day_start_sec: int,
+    day_end_sec: int,
+    chunk_sec: int,
+) -> List[Tuple[int, int]]:
+    """Intersect timeline segments with [day_start_sec, day_end_sec] and split into <= chunk_sec pieces."""
+    clipped: List[Tuple[int, int]] = []
+    for s in segments or []:
+        st = max(day_start_sec, int(s.get("start", 0)))
+        en = min(day_end_sec, int(s.get("end", 0)))
+        if en - st >= 2:
+            clipped.append((st, en))
+    if not clipped:
+        return []
+    clipped.sort()
+    merged: List[List[int]] = []
+    for st, en in clipped:
+        if merged and st <= merged[-1][1] + 5:
+            merged[-1][1] = max(merged[-1][1], en)
+        else:
+            merged.append([st, en])
+
+    out: List[Tuple[int, int]] = []
+    step = max(60, min(1800, int(chunk_sec)))
+    for st, en in merged:
+        cur = st
+        while cur < en:
+            dur = min(step, en - cur)
+            if dur >= 3:
+                out.append((cur, dur))
+            cur += dur
+    return out
+
+
+def cleanup_expired_export_jobs(force_all: bool = False) -> None:
+    now = time.time()
+    for jid in list(_EXPORT_JOBS.keys()):
+        job = _EXPORT_JOBS.get(jid)
+        if not job:
+            continue
+        done = job["status"] in ("ready", "empty", "failed", "cancelled")
+        expired = done and (now - (job.get("finished_at") or job["created_at"]) > _EXPORT_TTL_SEC)
+        if force_all or expired:
+            if not done and job.get("cancel_ev"):
+                job["cancel_ev"].set()
+            if job.get("job_dir"):
+                shutil.rmtree(job["job_dir"], ignore_errors=True)
+            _EXPORT_JOBS.pop(jid, None)
+    if force_all and os.path.isdir(_EXPORT_ROOT):
+        shutil.rmtree(_EXPORT_ROOT, ignore_errors=True)
+
+
+def _serialize_export_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "job_id": job["id"],
+        "status": job["status"],
+        "phase": job["phase"],
+        "current_camera": job["current_camera"],
+        "current_date": job["current_date"],
+        "current_time": job["current_time"],
+        "done_chunks": job["done_chunks"],
+        "total_chunks": job["total_chunks"],
+        "files_count": job["files_count"],
+        "skipped_chunks": job["skipped_chunks"],
+        "bytes_written": job["bytes_written"],
+        "truncated": job["truncated"],
+        "filename": job["filename"],
+        "error": job["error"],
+    }
+
+
+async def _run_export_job(job: Dict[str, Any]) -> None:
+    cancel_ev: asyncio.Event = job["cancel_ev"]
+    job_dir: str = job["job_dir"]
+    cameras_data: List[Dict[str, Any]] = job["cameras_data"]
+    start_dt: datetime = job["start_dt"]
+    end_dt: datetime = job["end_dt"]
+    quality: str = job["quality"]
+    chunk_sec: int = job["chunk_minutes"] * 60
+
+    os.makedirs(job_dir, exist_ok=True)
+    zf: Optional[zipfile.ZipFile] = None
+
+    try:
+        # Build unique safe folder names per camera
+        name_counts: Dict[str, int] = {}
+        for item in cameras_data:
+            base = _safe_fs_name(item["cam"]["name"], f"cam_{item['cam']['id']}")
+            name_counts[base] = name_counts.get(base, 0) + 1
+        used_folders: Dict[str, int] = {}
+        for item in cameras_data:
+            base = _safe_fs_name(item["cam"]["name"], f"cam_{item['cam']['id']}")
+            if name_counts[base] > 1:
+                rec_part = _safe_fs_name(item["rec"].get("name", ""), "rec")
+                folder = _safe_fs_name(f"{rec_part}_{base}", f"cam_{item['cam']['id']}")
+            else:
+                folder = base
+            cnt = used_folders.get(folder, 0)
+            used_folders[folder] = cnt + 1
+            item["folder"] = f"{folder}_{cnt + 1}" if cnt > 0 else folder
+
+        # Phase 1: Scan timelines for each camera and date in range
+        job["phase"] = "scanning"
+        all_days: List[date] = []
+        cur_d = start_dt.date()
+        end_d = end_dt.date()
+        while cur_d <= end_d:
+            all_days.append(cur_d)
+            cur_d += timedelta(days=1)
+
+        tasks: List[Tuple[Dict[str, Any], date, int, int]] = []
+        for item in cameras_data:
+            if cancel_ev.is_set():
+                break
+            cam = item["cam"]
+            rec = item["rec"]
+            plain_pass = item["plain_pass"]
+            job["current_camera"] = cam["name"]
+
+            for d in all_days:
+                if cancel_ev.is_set():
+                    break
+                job["current_date"] = d.isoformat()
+                day_start_sec = (
+                    start_dt.hour * 3600 + start_dt.minute * 60 + start_dt.second
+                    if d == start_dt.date()
+                    else 0
+                )
+                day_end_sec = (
+                    end_dt.hour * 3600 + end_dt.minute * 60 + end_dt.second
+                    if d == end_dt.date()
+                    else 86400
+                )
+                if day_end_sec == 86399:
+                    day_end_sec = 86400
+                if day_end_sec <= day_start_sec:
+                    continue
+                try:
+                    tl = await get_archive_timeline(rec, plain_pass, int(cam["channel"]), d.isoformat())
+                    segs = tl.get("segments") or []
+                except Exception as exc:
+                    logger.debug("Export timeline scan error cam=%s date=%s: %s", cam["id"], d, exc)
+                    continue
+                chunks = _split_recorded_chunks(segs, day_start_sec, day_end_sec, chunk_sec)
+                for s_sec, dur_sec in chunks:
+                    tasks.append((item, d, s_sec, dur_sec))
+                job["total_chunks"] = len(tasks)
+
+        if cancel_ev.is_set():
+            job["status"] = "cancelled"
+            return
+
+        if not tasks:
+            job["status"] = "empty"
+            job["error"] = "За выбранный период записей на указанных камерах не найдено"
+            return
+
+        # Phase 2: Stream each recorded chunk to disk and package into MP4 (if 1 chunk) or ZIP
+        job["phase"] = "downloading"
+        single_mode = len(tasks) == 1
+        zip_path = os.path.join(job_dir, "archive_export.zip")
+        single_mp4_path = os.path.join(job_dir, "single_clip.mp4")
+
+        if not single_mode:
+            zf = zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True)
+
+        tmp_chunk_path = os.path.join(job_dir, "chunk.tmp.mp4")
+
+        for item, d, s_sec, dur_sec in tasks:
+            if cancel_ev.is_set():
+                break
+            if job["bytes_written"] >= _EXPORT_MAX_BYTES:
+                job["truncated"] = True
+                break
+
+            cam = item["cam"]
+            rec = item["rec"]
+            plain_pass = item["plain_pass"]
+            chunk_start_dt = datetime(d.year, d.month, d.day) + timedelta(seconds=s_sec)
+            job["current_camera"] = cam["name"]
+            job["current_date"] = d.isoformat()
+            job["current_time"] = _fmt_sec_hms(s_sec, ":")
+
+            target_path = single_mp4_path if single_mode else tmp_chunk_path
+            chunk_bytes = 0
+            try:
+                gen = _build_driver_generator(
+                    rec,
+                    plain_pass,
+                    int(cam["channel"]),
+                    chunk_start_dt,
+                    dur_sec,
+                    quality=quality,
+                    download=True,
+                    request=None,
+                    cancel_ev=cancel_ev,
+                )
+
+                async def _write_chunk() -> None:
+                    nonlocal chunk_bytes
+                    with open(target_path, "wb") as fp:
+                        async for data in gen:
+                            if cancel_ev.is_set():
+                                break
+                            if data:
+                                fp.write(data)
+                                chunk_bytes += len(data)
+                                if job["bytes_written"] + chunk_bytes >= _EXPORT_MAX_BYTES:
+                                    job["truncated"] = True
+                                    break
+
+                per_chunk_timeout = max(120.0, float(dur_sec) * 2.0)
+                await asyncio.wait_for(_write_chunk(), timeout=per_chunk_timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Export chunk failed cam=%s %s: %s", cam["id"], chunk_start_dt, exc)
+            finally:
+                if not single_mode and (chunk_bytes <= 1024 or cancel_ev.is_set()):
+                    try:
+                        if os.path.exists(tmp_chunk_path):
+                            os.remove(tmp_chunk_path)
+                    except OSError:
+                        pass
+
+            if cancel_ev.is_set():
+                break
+
+            if chunk_bytes > 1024 and os.path.exists(target_path):
+                if single_mode:
+                    job["files_count"] = 1
+                    job["bytes_written"] = chunk_bytes
+                    job["file_path"] = single_mp4_path
+                    job["media_type"] = "video/mp4"
+                    job["filename"] = f"{item['folder']}_{d.isoformat()}_{_fmt_sec_hms(s_sec)}.mp4"
+                else:
+                    assert zf is not None
+                    end_sec_label = min(86399, s_sec + dur_sec)
+                    arcname = f"{item['folder']}/{d.isoformat()}/{_fmt_sec_hms(s_sec)}_{_fmt_sec_hms(end_sec_label)}.mp4"
+                    await asyncio.to_thread(zf.write, tmp_chunk_path, arcname)
+                    try:
+                        os.remove(tmp_chunk_path)
+                    except OSError:
+                        pass
+                    job["files_count"] += 1
+                    job["bytes_written"] += chunk_bytes
+            else:
+                job["skipped_chunks"] += 1
+
+            job["done_chunks"] += 1
+
+        if zf is not None:
+            zf.close()
+            zf = None
+
+        if cancel_ev.is_set():
+            job["status"] = "cancelled"
+            return
+
+        if job["files_count"] == 0:
+            job["status"] = "empty"
+            job["error"] = "Не удалось скачать ни одного видеофрагмента за выбранный период"
+            return
+
+        if not single_mode:
+            d1 = start_dt.strftime("%Y-%m-%d")
+            d2 = end_dt.strftime("%Y-%m-%d")
+            date_part = d1 if d1 == d2 else f"{d1}_to_{d2}"
+            cam_part = cameras_data[0]["folder"] if len(cameras_data) == 1 else f"{len(cameras_data)}_cameras"
+            job["file_path"] = zip_path
+            job["media_type"] = "application/zip"
+            job["filename"] = f"archive_{cam_part}_{date_part}.zip"
+
+        job["status"] = "ready"
+        job["phase"] = "done"
+    except asyncio.CancelledError:
+        job["status"] = "cancelled"
+    except Exception as exc:
+        logger.warning("Archive export job %s failed: %s", job["id"], exc)
+        job["status"] = "failed"
+        job["error"] = str(exc)
+    finally:
+        if zf is not None:
+            try:
+                zf.close()
+            except Exception:
+                pass
+        job["finished_at"] = time.time()
+        if job["status"] != "ready":
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def start_export_job(
+    user_id: int,
+    cameras_data: List[Dict[str, Any]],
+    start_dt: datetime,
+    end_dt: datetime,
+    quality: str = "main",
+    chunk_minutes: int = 15,
+) -> Dict[str, Any]:
+    cleanup_expired_export_jobs(force_all=False)
+    active_for_user = sum(
+        1 for j in _EXPORT_JOBS.values() if j["user_id"] == user_id and j["status"] == "running"
+    )
+    if active_for_user >= 2:
+        raise HTTPException(
+            status_code=429,
+            detail="У вас уже запущено 2 выгрузки архива. Дождитесь завершения или отмените текущую.",
+        )
+
+    job_id = uuid.uuid4().hex[:16]
+    job_dir = os.path.join(_EXPORT_ROOT, job_id)
+    job: Dict[str, Any] = {
+        "id": job_id,
+        "user_id": user_id,
+        "status": "running",
+        "phase": "scanning",
+        "current_camera": "",
+        "current_date": "",
+        "current_time": "",
+        "done_chunks": 0,
+        "total_chunks": 0,
+        "files_count": 0,
+        "skipped_chunks": 0,
+        "bytes_written": 0,
+        "truncated": False,
+        "filename": "",
+        "file_path": "",
+        "media_type": "application/zip",
+        "error": "",
+        "created_at": time.time(),
+        "finished_at": None,
+        "cancel_ev": asyncio.Event(),
+        "job_dir": job_dir,
+        "cameras_data": cameras_data,
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+        "quality": quality,
+        "chunk_minutes": chunk_minutes,
+        "task": None,
+    }
+    _EXPORT_JOBS[job_id] = job
+    job["task"] = asyncio.create_task(_run_export_job(job))
+    return _serialize_export_job(job)
+
+
+def _get_authorized_export_job(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
+    cleanup_expired_export_jobs(force_all=False)
+    job = _EXPORT_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача экспорта не найдена или истекла")
+    if user.get("role") != "admin" and job["user_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Нет доступа к этой выгрузке")
+    return job
+
+
+def get_export_job_status(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
+    return _serialize_export_job(_get_authorized_export_job(job_id, user))
+
+
+def get_export_job_file(job_id: str, user: Dict[str, Any]) -> Tuple[str, str, str]:
+    job = _get_authorized_export_job(job_id, user)
+    if job["status"] != "ready" or not job["file_path"] or not os.path.exists(job["file_path"]):
+        raise HTTPException(status_code=400, detail="Файл экспорта ещё не готов")
+    return job["file_path"], job["filename"], job["media_type"]
+
+
+def cancel_export_job(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
+    job = _get_authorized_export_job(job_id, user)
+    job["cancel_ev"].set()
+    task = job.get("task")
+    if task and not task.done():
+        task.cancel()
+    if job["status"] == "running":
+        job["status"] = "cancelled"
+        job["finished_at"] = time.time()
+    shutil.rmtree(job["job_dir"], ignore_errors=True)
+    return _serialize_export_job(job)

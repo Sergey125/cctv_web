@@ -68,6 +68,8 @@
     panning: false,
     panStartX: 0,
     panStartY: 0,
+    activeExportJobId: null,
+    autoDownloadedJobs: new Set(),
     helpers: null,
     initialized: false,
   };
@@ -91,8 +93,33 @@
     return Boolean(arch.user && (arch.user.role === "admin" || arch.user.allow_hd));
   }
 
-  function canDownload() {
-    return Boolean(arch.user && (arch.user.role === "admin" || arch.user.allow_archive_download));
+  function isArchiveCapable(cam) {
+    return Boolean(cam && (cam.archive_support === "full" || cam.archive_support === "partial"));
+  }
+
+  function canDownloadCamera(cam) {
+    if (!arch.user || !isArchiveCapable(cam)) return false;
+    if (arch.user.role === "admin") return true;
+    return Boolean(arch.user.allow_archive_download && cam.can_archive_download);
+  }
+
+  function getDownloadableCameras() {
+    return (arch.cameras || []).filter((c) => canDownloadCamera(c));
+  }
+
+  function canDownloadAny() {
+    return getDownloadableCameras().length > 0;
+  }
+
+  function syncExportButtons() {
+    const anyDl = canDownloadAny();
+    const batchBtn = $("#arch-btn-batch-export");
+    if (batchBtn) batchBtn.classList.toggle("hidden", !anyDl);
+    const dlBtn = $("#arch-btn-download");
+    if (dlBtn) {
+      const cam = getSelectedCam();
+      dlBtn.classList.toggle("hidden", !(canDownloadCamera(cam) || anyDl));
+    }
   }
 
   function getSelectedCam() {
@@ -155,6 +182,7 @@
 
   // ---------- Sidebar Camera List ----------
   function renderArchiveSidebar() {
+    syncExportButtons();
     const listEl = $("#archive-cam-list");
     if (!listEl) return;
     listEl.innerHTML = "";
@@ -428,8 +456,8 @@
       b.classList.toggle("active", b.dataset.quality === arch.quality)
     );
 
-    // Download button strictly gated by allow_archive_download
-    $("#arch-btn-download").classList.toggle("hidden", !canDownload());
+    // Download button gated by per-camera download permission (or any downloadable camera for batch export)
+    syncExportButtons();
 
     setOverlay(window.CctvI18n.t("Загрузка архива...", "Loading archive..."));
     const initDate = arch.selectedDate;
@@ -837,20 +865,84 @@
     playFromSecond(targetSec, false);
   }
 
-  // ---------- Download Modal (Only when allow_archive_download) ----------
-  function openDownloadModal() {
-    if (!canDownload()) return;
+  // ---------- Download & Multi-Camera Date-Range Export Modal ----------
+  function fmtBytesHuman(bytes) {
+    const b = Number(bytes) || 0;
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} ${window.CctvI18n.t("ГБ", "GB")}`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} ${window.CctvI18n.t("МБ", "MB")}`;
+    if (b >= 1024) return `${Math.round(b / 1024)} ${window.CctvI18n.t("КБ", "KB")}`;
+    return `${b} ${window.CctvI18n.t("Б", "B")}`;
+  }
+
+  function shiftDateIso(baseIso, deltaDays) {
+    const [y, m, d] = String(baseIso || fmtDateISO(new Date())).split("-").map(Number);
+    const dt = new Date(y, (m || 1) - 1, (d || 1) + deltaDays);
+    return fmtDateISO(dt);
+  }
+
+  function triggerBrowserDownload(url) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function buildBatchCameraListHtml(dlCams, preselectedIds) {
+    const preSet = new Set(preselectedIds || []);
+    const groups = new Map();
+    for (const c of dlCams) {
+      const key = c.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(c);
+    }
+    let html = "";
+    for (const [grpName, cams] of groups.entries()) {
+      html += `<div class="export-cam-group-title">${esc(grpName)}</div><div class="export-cam-grid">`;
+      for (const c of cams) {
+        html += `
+          <label class="export-cam-opt" title="${esc(grpName)} — ${esc(c.name)}">
+            <input type="checkbox" class="batch-cam-cb" value="${c.id}" ${preSet.has(c.id) ? "checked" : ""} />
+            <span>${esc(c.name)}</span>
+          </label>
+        `;
+      }
+      html += `</div>`;
+    }
+    return html;
+  }
+
+  function openDownloadModal(initialTab = "clip") {
+    const dlCams = getDownloadableCameras();
+    if (dlCams.length === 0) return;
     const cam = getSelectedCam();
-    if (!cam) return;
+    const canClip = canDownloadCamera(cam);
+    const startTab = initialTab === "clip" && canClip ? "clip" : "batch";
     const startHms = secToHMS(arch.currentSec !== null ? arch.currentSec : 0);
     const openModal = arch.helpers && arch.helpers.openModal;
     const closeModal = arch.helpers && arch.helpers.closeModal;
     if (!openModal) return;
 
-    openModal(
-      `${window.CctvI18n.t("Скачать фрагмент архива —", "Download archive clip —")} ${cam.name}`,
-      `
+    const preselected = canClip ? [cam.id] : [dlCams[0].id];
+    const camChecklistHtml = buildBatchCameraListHtml(dlCams, preselected);
+
+    let pollTimer = null;
+    let modalAlive = true;
+    const stopPolling = () => {
+      modalAlive = false;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const clipPanelHtml = canClip
+      ? `
       <form id="arch-dl-form">
+        <div class="small-text muted" style="margin-bottom:10px">
+          ${window.CctvI18n.t("Камера:", "Camera:")} <strong style="color:var(--text)">${esc(cam.recorder_name)} — ${esc(cam.name)}</strong>
+        </div>
         <div class="form-row">
           <label>${window.CctvI18n.t("Дата", "Date")}
             <input type="date" name="date" value="${esc(arch.selectedDate)}" required />
@@ -888,33 +980,412 @@
           ${window.CctvI18n.t("Видео скачивается напрямую с регистратора на ваш компьютер. Записи на регистраторе не изменяются и не удаляются.", "Video downloads directly from the recorder to your computer. Recordings on the recorder are not changed or deleted.")}
         </p>
         <div class="modal-actions">
-          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="button" class="btn cancel-dl-btn">${window.CctvI18n.t("Отмена", "Cancel")}</button>
           <button type="submit" class="btn primary">${window.CctvI18n.t("⬇ Скачать MP4", "⬇ Download MP4")}</button>
         </div>
+      </form>`
+      : `<p class="muted small-text">${window.CctvI18n.t("Для текущей камеры скачивание не назначено. Выберите доступные камеры на вкладке «По камерам и датам».", "Download is not assigned for the current camera. Choose available cameras in the “By cameras & dates” tab.")}</p>`;
+
+    const batchPanelHtml = `
+      <form id="arch-batch-form">
+        <div class="export-cam-toolbar">
+          <span class="small-text" style="font-weight:600">
+            ${window.CctvI18n.t("Камеры для выгрузки", "Cameras to export")} (<span id="batch-cam-cnt">${preselected.length}</span> / ${dlCams.length})
+          </span>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">
+            <button type="button" class="btn small" id="batch-cams-all">${window.CctvI18n.t("Выбрать все", "Select all")}</button>
+            ${canClip ? `<button type="button" class="btn small" id="batch-cams-cur">${window.CctvI18n.t("Только текущая", "Current only")}</button>` : ""}
+            <button type="button" class="btn small" id="batch-cams-none">${window.CctvI18n.t("Снять все", "Clear")}</button>
+          </div>
+        </div>
+        <div class="export-cam-list" id="batch-cam-list">${camChecklistHtml}</div>
+
+        <div class="export-presets">
+          <button type="button" class="btn small batch-preset-btn" data-preset="selected">${window.CctvI18n.t("Выбранный день", "Selected day")}</button>
+          <button type="button" class="btn small batch-preset-btn" data-preset="today">${window.CctvI18n.t("Сегодня", "Today")}</button>
+          <button type="button" class="btn small batch-preset-btn" data-preset="yesterday">${window.CctvI18n.t("Вчера", "Yesterday")}</button>
+          <button type="button" class="btn small batch-preset-btn" data-preset="3d">${window.CctvI18n.t("3 дня", "3 days")}</button>
+          <button type="button" class="btn small batch-preset-btn" data-preset="7d">${window.CctvI18n.t("7 дней", "7 days")}</button>
+        </div>
+
+        <div class="form-row">
+          <label>${window.CctvI18n.t("Дата начала", "Start date")}
+            <input type="date" name="date_from" id="batch-date-from" value="${esc(arch.selectedDate)}" required />
+          </label>
+          <label>${window.CctvI18n.t("Время с", "From time")}
+            <input type="time" name="time_from" id="batch-time-from" step="1" value="00:00:00" required />
+          </label>
+        </div>
+        <div class="form-row">
+          <label>${window.CctvI18n.t("Дата окончания", "End date")}
+            <input type="date" name="date_to" id="batch-date-to" value="${esc(arch.selectedDate)}" required />
+          </label>
+          <label>${window.CctvI18n.t("Время по", "To time")}
+            <input type="time" name="time_to" id="batch-time-to" step="1" value="23:59:59" required />
+          </label>
+        </div>
+        <div class="form-row">
+          <label>${window.CctvI18n.t("Длина каждого файла", "Clip chunk length")}
+            <select name="chunk_minutes">
+              <option value="5">${window.CctvI18n.t("5 минут", "5 minutes")}</option>
+              <option value="10">${window.CctvI18n.t("10 минут", "10 minutes")}</option>
+              <option value="15" selected>${window.CctvI18n.t("15 минут (рекомендуется)", "15 minutes (recommended)")}</option>
+              <option value="30">${window.CctvI18n.t("30 минут", "30 minutes")}</option>
+            </select>
+          </label>
+          ${
+            canHd()
+              ? `<label>${window.CctvI18n.t("Качество (где доступно)", "Quality (where supported)")}
+                   <select name="quality">
+                     <option value="main" selected>${window.CctvI18n.t("HD (основной поток)", "HD (main stream)")}</option>
+                     <option value="sub">${window.CctvI18n.t("SD (меньше размер)", "SD (smaller size)")}</option>
+                   </select>
+                 </label>`
+              : `<label>${window.CctvI18n.t("Качество", "Quality")}
+                   <input type="text" value="${window.CctvI18n.t("SD (по правам доступа)", "SD (per permissions)")}" disabled />
+                 </label>`
+          }
+        </div>
+        <p class="muted small-text" style="margin-top:4px">
+          ${window.CctvI18n.t("Файлы раскладываются по папкам Камера/ГГГГ-ММ-ДД/ЧЧ-ММ-СС_ЧЧ-ММ-СС.mp4 (пустые интервалы пропускаются автоматически; если клип один — скачается сразу MP4). Записи на регистраторе не изменяются.", "Files are organized as Camera/YYYY-MM-DD/HH-MM-SS_HH-MM-SS.mp4 (empty gaps are skipped automatically; a single clip downloads directly as MP4). Recordings on the recorder are never altered.")}
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="btn cancel-dl-btn">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary" id="batch-submit-btn">${window.CctvI18n.t("⬇ Сформировать архив", "⬇ Build archive")}</button>
+        </div>
       </form>
+
+      <div id="arch-batch-progress" class="hidden">
+        <div class="export-progress-box">
+          <div class="export-progress-head">
+            <span id="exp-status-title">${window.CctvI18n.t("Подготовка выгрузки...", "Preparing export...")}</span>
+            <span id="exp-pct" class="badge blue">0%</span>
+          </div>
+          <div class="export-progress-track">
+            <div class="export-progress-fill" id="exp-bar"></div>
+          </div>
+          <div class="small-text" id="exp-detail" style="color:var(--text)"></div>
+          <div class="export-progress-meta" id="exp-meta"></div>
+          <div class="export-notice hidden" id="exp-notice"></div>
+        </div>
+        <div class="modal-actions" id="exp-actions"></div>
+      </div>
+    `;
+
+    openModal(
+      window.CctvI18n.t("Скачивание архива", "Archive download"),
+      `
+      <div class="export-tabs">
+        <button type="button" class="export-tab ${startTab === "clip" ? "active" : ""}" data-tab="clip" ${canClip ? "" : "disabled"}>
+          ${window.CctvI18n.t("🎬 Фрагмент (MP4)", "🎬 Single clip (MP4)")}
+        </button>
+        <button type="button" class="export-tab ${startTab === "batch" ? "active" : ""}" data-tab="batch">
+          ${window.CctvI18n.t("📦 По камерам и датам (ZIP)", "📦 By cameras & dates (ZIP)")}
+        </button>
+      </div>
+      <div id="export-panel-clip" class="${startTab === "clip" ? "" : "hidden"}">${clipPanelHtml}</div>
+      <div id="export-panel-batch" class="${startTab === "batch" ? "" : "hidden"}">${batchPanelHtml}</div>
       `,
       (body) => {
-        body.querySelector("#cancel-modal").onclick = closeModal;
-        body.querySelector("#arch-dl-form").onsubmit = (e) => {
-          e.preventDefault();
-          const fd = new FormData(e.target);
-          const dVal = fd.get("date");
-          let tVal = String(fd.get("time") || "00:00:00");
-          if (tVal.length === 5) tVal += ":00";
-          const dur = Number(fd.get("duration")) || 60;
-          const q = fd.get("quality") || (canHd() ? "main" : "sub");
-          const startParam = `${dVal}T${tVal}`;
-          const url = `/api/archive/${cam.id}/download?start=${encodeURIComponent(startParam)}&duration=${dur}&quality=${q}`;
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          closeModal();
-          toast(window.CctvI18n.t("Скачивание фрагмента MP4 началось...", "MP4 clip download started..."));
+        body.querySelectorAll(".cancel-dl-btn").forEach((b) => (b.onclick = closeModal));
+
+        const switchTab = (tab) => {
+          body.querySelectorAll(".export-tab").forEach((b) =>
+            b.classList.toggle("active", b.dataset.tab === tab)
+          );
+          body.querySelector("#export-panel-clip").classList.toggle("hidden", tab !== "clip");
+          body.querySelector("#export-panel-batch").classList.toggle("hidden", tab !== "batch");
         };
-      }
+        body.querySelectorAll(".export-tab").forEach((b) => {
+          b.onclick = () => {
+            if (!b.disabled) switchTab(b.dataset.tab);
+          };
+        });
+
+        // --- Single Clip Form ---
+        const clipForm = body.querySelector("#arch-dl-form");
+        if (clipForm && canClip) {
+          clipForm.onsubmit = (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            const dVal = fd.get("date");
+            let tVal = String(fd.get("time") || "00:00:00");
+            if (tVal.length === 5) tVal += ":00";
+            const dur = Number(fd.get("duration")) || 60;
+            const q = fd.get("quality") || (canHd() ? "main" : "sub");
+            const startParam = `${dVal}T${tVal}`;
+            const url = `/api/archive/${cam.id}/download?start=${encodeURIComponent(startParam)}&duration=${dur}&quality=${q}`;
+            triggerBrowserDownload(url);
+            closeModal();
+            toast(window.CctvI18n.t("Скачивание фрагмента MP4 началось...", "MP4 clip download started..."));
+          };
+        }
+
+        // --- Batch Export Form ---
+        const batchForm = body.querySelector("#arch-batch-form");
+        const progressWrap = body.querySelector("#arch-batch-progress");
+        const cntEl = body.querySelector("#batch-cam-cnt");
+        const dateFromEl = body.querySelector("#batch-date-from");
+        const dateToEl = body.querySelector("#batch-date-to");
+        const timeFromEl = body.querySelector("#batch-time-from");
+        const timeToEl = body.querySelector("#batch-time-to");
+
+        const updateCamCount = () => {
+          const checked = body.querySelectorAll(".batch-cam-cb:checked").length;
+          if (cntEl) cntEl.textContent = String(checked);
+        };
+        body.querySelectorAll(".batch-cam-cb").forEach((cb) => (cb.onchange = updateCamCount));
+
+        body.querySelector("#batch-cams-all").onclick = () => {
+          body.querySelectorAll(".batch-cam-cb").forEach((cb) => (cb.checked = true));
+          updateCamCount();
+        };
+        body.querySelector("#batch-cams-none").onclick = () => {
+          body.querySelectorAll(".batch-cam-cb").forEach((cb) => (cb.checked = false));
+          updateCamCount();
+        };
+        const curBtn = body.querySelector("#batch-cams-cur");
+        if (curBtn && canClip) {
+          curBtn.onclick = () => {
+            body.querySelectorAll(".batch-cam-cb").forEach((cb) => (cb.checked = Number(cb.value) === cam.id));
+            updateCamCount();
+          };
+        }
+
+        body.querySelectorAll(".batch-preset-btn").forEach((btn) => {
+          btn.onclick = () => {
+            const today = fmtDateISO(new Date());
+            const p = btn.dataset.preset;
+            if (p === "selected") {
+              dateFromEl.value = arch.selectedDate;
+              dateToEl.value = arch.selectedDate;
+            } else if (p === "today") {
+              dateFromEl.value = today;
+              dateToEl.value = today;
+            } else if (p === "yesterday") {
+              const yest = shiftDateIso(today, -1);
+              dateFromEl.value = yest;
+              dateToEl.value = yest;
+            } else if (p === "3d") {
+              dateFromEl.value = shiftDateIso(today, -2);
+              dateToEl.value = today;
+            } else if (p === "7d") {
+              dateFromEl.value = shiftDateIso(today, -6);
+              dateToEl.value = today;
+            }
+            timeFromEl.value = "00:00:00";
+            timeToEl.value = "23:59:59";
+          };
+        });
+
+        const showFormView = () => {
+          if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+          progressWrap.classList.add("hidden");
+          batchForm.classList.remove("hidden");
+        };
+
+        const renderJobState = (job) => {
+          batchForm.classList.add("hidden");
+          progressWrap.classList.remove("hidden");
+
+          const titleEl = body.querySelector("#exp-status-title");
+          const pctEl = body.querySelector("#exp-pct");
+          const barEl = body.querySelector("#exp-bar");
+          const detailEl = body.querySelector("#exp-detail");
+          const metaEl = body.querySelector("#exp-meta");
+          const noticeEl = body.querySelector("#exp-notice");
+          const actionsEl = body.querySelector("#exp-actions");
+
+          noticeEl.classList.add("hidden");
+          noticeEl.textContent = "";
+
+          const total = Number(job.total_chunks) || 0;
+          const done = Number(job.done_chunks) || 0;
+          let pct = 0;
+          if (job.status === "ready") pct = 100;
+          else if (job.phase === "downloading" && total > 0) pct = Math.min(99, Math.round((done / total) * 100));
+          else if (job.phase === "scanning") pct = 8;
+
+          barEl.style.width = `${pct}%`;
+          pctEl.className = "badge " + (
+            job.status === "ready" ? "green" :
+            job.status === "running" ? "blue" :
+            job.status === "empty" || job.status === "cancelled" ? "amber" : "red"
+          );
+          pctEl.textContent =
+            job.status === "ready"
+              ? window.CctvI18n.t("Готово", "Ready")
+              : job.status === "running"
+              ? `${pct}%`
+              : job.status === "empty"
+              ? window.CctvI18n.t("Нет записей", "No footage")
+              : job.status === "cancelled"
+              ? window.CctvI18n.t("Отменено", "Cancelled")
+              : window.CctvI18n.t("Ошибка", "Error");
+
+          if (job.status === "running") {
+            if (job.phase === "scanning") {
+              titleEl.textContent = window.CctvI18n.t("Поиск записей на регистраторах...", "Scanning recordings on recorders...");
+              detailEl.textContent = [job.current_camera, job.current_date ? fmtDisplayDate(job.current_date) : ""]
+                .filter(Boolean)
+                .join(" · ");
+            } else {
+              titleEl.textContent = window.CctvI18n.t("Выгрузка видеофрагментов...", "Exporting video clips...");
+              detailEl.textContent = [
+                job.current_camera,
+                job.current_date ? fmtDisplayDate(job.current_date) : "",
+                job.current_time || "",
+              ]
+                .filter(Boolean)
+                .join(" · ");
+            }
+          } else if (job.status === "ready") {
+            titleEl.textContent = window.CctvI18n.t("Архив готов к скачиванию", "Archive is ready to download");
+            detailEl.textContent = job.filename || "";
+            if (job.truncated) {
+              noticeEl.textContent = window.CctvI18n.t(
+                "Достигнут лимит размера одной выгрузки — архив сохранён частично. Разбейте период на меньшие интервалы.",
+                "Export size limit reached — archive was saved partially. Split the date range into smaller intervals."
+              );
+              noticeEl.classList.remove("hidden");
+            }
+          } else {
+            titleEl.textContent =
+              job.status === "cancelled"
+                ? window.CctvI18n.t("Выгрузка отменена", "Export cancelled")
+                : job.status === "empty"
+                ? window.CctvI18n.t("Записи не найдены", "No recordings found")
+                : window.CctvI18n.t("Ошибка выгрузки архива", "Archive export failed");
+            detailEl.textContent = "";
+            if (job.error) {
+              noticeEl.textContent = window.CctvI18n.error(job.error);
+              noticeEl.classList.remove("hidden");
+            }
+          }
+
+          metaEl.innerHTML = `
+            <span>${window.CctvI18n.t("Фрагменты:", "Chunks:")} ${done} / ${total}</span>
+            <span>${window.CctvI18n.t("Файлов:", "Files:")} ${job.files_count || 0}</span>
+            <span>${window.CctvI18n.t("Размер:", "Size:")} ${fmtBytesHuman(job.bytes_written)}</span>
+          `;
+
+          if (job.status === "running") {
+            actionsEl.innerHTML = `
+              <button type="button" class="btn" id="exp-btn-hide">${window.CctvI18n.t("Свернуть", "Hide")}</button>
+              <button type="button" class="btn danger" id="exp-btn-cancel">${window.CctvI18n.t("Отменить выгрузку", "Cancel export")}</button>
+            `;
+            actionsEl.querySelector("#exp-btn-hide").onclick = closeModal;
+            actionsEl.querySelector("#exp-btn-cancel").onclick = async () => {
+              try {
+                await api(`/api/archive/export/jobs/${job.job_id}`, { method: "DELETE" });
+              } catch {}
+              arch.activeExportJobId = null;
+              showFormView();
+              toast(window.CctvI18n.t("Выгрузка архива отменена", "Archive export cancelled"));
+            };
+          } else if (job.status === "ready") {
+            const dlUrl = `/api/archive/export/jobs/${encodeURIComponent(job.job_id)}/file`;
+            actionsEl.innerHTML = `
+              <button type="button" class="btn" id="exp-btn-new">${window.CctvI18n.t("Новая выгрузка", "New export")}</button>
+              <a class="btn primary" href="${dlUrl}" download style="text-decoration:none">${window.CctvI18n.t("⬇ Скачать файл", "⬇ Download file")}</a>
+            `;
+            actionsEl.querySelector("#exp-btn-new").onclick = () => {
+              arch.activeExportJobId = null;
+              showFormView();
+            };
+            if (!arch.autoDownloadedJobs.has(job.job_id)) {
+              arch.autoDownloadedJobs.add(job.job_id);
+              triggerBrowserDownload(dlUrl);
+              toast(window.CctvI18n.t("Скачивание архива началось...", "Archive download started..."));
+            }
+          } else {
+            arch.activeExportJobId = null;
+            actionsEl.innerHTML = `
+              <button type="button" class="btn" id="exp-btn-retry">${window.CctvI18n.t("Изменить параметры", "Change parameters")}</button>
+              <button type="button" class="btn primary" id="exp-btn-close">${window.CctvI18n.t("Закрыть", "Close")}</button>
+            `;
+            actionsEl.querySelector("#exp-btn-retry").onclick = showFormView;
+            actionsEl.querySelector("#exp-btn-close").onclick = closeModal;
+          }
+        };
+
+        const pollJob = async (jobId) => {
+          if (!modalAlive) return;
+          try {
+            const status = await api(`/api/archive/export/jobs/${encodeURIComponent(jobId)}`);
+            if (!modalAlive) return;
+            renderJobState(status);
+            if (status.status === "running") {
+              pollTimer = setTimeout(() => pollJob(jobId), 1000);
+            }
+          } catch (err) {
+            if (!modalAlive) return;
+            arch.activeExportJobId = null;
+            showFormView();
+            toast(window.CctvI18n.error(err.message));
+          }
+        };
+
+        batchForm.onsubmit = async (e) => {
+          e.preventDefault();
+          const selectedIds = Array.from(body.querySelectorAll(".batch-cam-cb:checked")).map((cb) => Number(cb.value));
+          if (selectedIds.length === 0) {
+            alert(window.CctvI18n.t("Выберите хотя бы одну камеру", "Select at least one camera"));
+            return;
+          }
+          const fd = new FormData(e.target);
+          const submitBtn = body.querySelector("#batch-submit-btn");
+          submitBtn.disabled = true;
+          try {
+            const job = await api("/api/archive/export/jobs", {
+              method: "POST",
+              body: JSON.stringify({
+                camera_ids: selectedIds,
+                date_from: String(fd.get("date_from") || ""),
+                time_from: String(fd.get("time_from") || "00:00:00"),
+                date_to: String(fd.get("date_to") || ""),
+                time_to: String(fd.get("time_to") || "23:59:59"),
+                quality: canHd() ? String(fd.get("quality") || "main") : "sub",
+                chunk_minutes: Number(fd.get("chunk_minutes")) || 15,
+              }),
+            });
+            arch.activeExportJobId = job.job_id;
+            renderJobState(job);
+            if (job.status === "running") {
+              pollTimer = setTimeout(() => pollJob(job.job_id), 900);
+            }
+          } catch (err) {
+            alert(window.CctvI18n.error(err.message));
+          } finally {
+            submitBtn.disabled = false;
+          }
+        };
+
+        // If a previous export job is still active or ready, resume displaying it in the batch tab
+        if (arch.activeExportJobId) {
+          const resumeId = arch.activeExportJobId;
+          api(`/api/archive/export/jobs/${encodeURIComponent(resumeId)}`)
+            .then((st) => {
+              if (!modalAlive) return;
+              if (st.status === "running" || st.status === "ready") {
+                if (startTab === "batch") switchTab("batch");
+                renderJobState(st);
+                if (st.status === "running") {
+                  pollTimer = setTimeout(() => pollJob(resumeId), 1000);
+                }
+              } else {
+                arch.activeExportJobId = null;
+              }
+            })
+            .catch(() => {
+              arch.activeExportJobId = null;
+            });
+        }
+      },
+      { wide: true, onClose: stopPolling }
     );
   }
 
@@ -1068,8 +1539,13 @@
       );
     };
 
-    // Download MP4
-    $("#arch-btn-download").onclick = openDownloadModal;
+    // Download MP4 / Batch Export by cameras & dates
+    $("#arch-btn-download").onclick = () =>
+      openDownloadModal(canDownloadCamera(getSelectedCam()) ? "clip" : "batch");
+    const batchExportBtn = $("#arch-btn-batch-export");
+    if (batchExportBtn) {
+      batchExportBtn.onclick = () => openDownloadModal("batch");
+    }
 
     // Fullscreen + wheel zoom (1x-6x) & pan
     const applyZoom = () => {
