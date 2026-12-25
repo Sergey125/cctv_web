@@ -1,7 +1,10 @@
 import asyncio
+import ipaddress
 import logging
 import os
+import re
 from typing import Dict
+from urllib.parse import urlparse
 
 import httpx
 
@@ -11,6 +14,57 @@ logger = logging.getLogger("cctv.go2rtc")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 GO2RTC_URL = os.environ.get("GO2RTC_URL", "http://go2rtc:1984").rstrip("/")
+
+_FORBIDDEN_GO2RTC_RE = re.compile(r"[\r\n\x00`|;$]|(^|[,\s])(exec|echo|expr|file|bubble):", re.I)
+_BLOCKED_INTERNAL_HOSTS = frozenset({
+    "localhost",
+    "go2rtc",
+    "cctv-go2rtc",
+    "cctv-web",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+})
+
+
+def _is_blocked_ssrf_hostname(hostname: str) -> bool:
+    h = (hostname or "").strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return True
+    if h in _BLOCKED_INTERNAL_HOSTS or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped  # type: ignore[assignment]
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def is_safe_go2rtc_source(url: str) -> bool:
+    """Defense-in-depth validator ensuring no command injection or internal SSRF source reaches go2rtc."""
+    cleaned = (url or "").strip()
+    if not cleaned or len(cleaned) > 2048 or _FORBIDDEN_GO2RTC_RE.search(cleaned):
+        return False
+    is_ffmpeg = cleaned.lower().startswith("ffmpeg:")
+    check = cleaned[len("ffmpeg:"):] if is_ffmpeg else cleaned
+    if not check.lower().startswith(("rtsp://", "rtsps://", "rtmp://", "http://", "https://")):
+        return False
+    if is_ffmpeg and "#" in cleaned:
+        frag = cleaned.split("#", 1)[1]
+        if any(bad in frag for bad in ("input=", "raw=", "`", "$(", ";", "|", "\n", "\r")):
+            return False
+    base_url = check.split("#", 1)[0] if is_ffmpeg else check
+    try:
+        parsed = urlparse(base_url)
+    except Exception:
+        return False
+    if not parsed.hostname or _is_blocked_ssrf_hostname(parsed.hostname):
+        return False
+    return True
 
 
 def go2rtc_ws_url(stream_name: str) -> str:
@@ -50,9 +104,15 @@ async def sync_all_streams(retries: int = 1, force: bool = False) -> None:
         main_url = decrypt_secret(row["rtsp_url"])
         sub_url = decrypt_secret(row["rtsp_sub_url"])
         if main_url:
-            desired[stream_name_for(cid, "main")] = main_url
+            if is_safe_go2rtc_source(main_url):
+                desired[stream_name_for(cid, "main")] = main_url
+            else:
+                logger.warning("Skipping unsafe main stream URL for camera id=%s", cid)
         if sub_url:
-            desired[stream_name_for(cid, "sub")] = sub_url
+            if is_safe_go2rtc_source(sub_url):
+                desired[stream_name_for(cid, "sub")] = sub_url
+            else:
+                logger.warning("Skipping unsafe sub stream URL for camera id=%s", cid)
 
     for attempt in range(retries):
         try:

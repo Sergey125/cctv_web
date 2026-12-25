@@ -65,8 +65,13 @@ def decrypt_secret(value: Optional[str]) -> str:
 def mask_rtsp_url(url: str) -> str:
     if not url:
         return ""
-    masked = re.sub(r"(rtsp://[^:/@\s]+:)([^@\s]*)(@)", r"\1***\3", url)
-    masked = re.sub(r"(password=)([^&\s]+)", r"\1***", masked)
+    masked = re.sub(
+        r"((?:rtsps?|rtmp|https?)://[^:/@\s]+:)([^@\s]*)(@)",
+        r"\1***\3",
+        url,
+        flags=re.I,
+    )
+    masked = re.sub(r"(?i)((?:password|pass|pwd)=)([^&\s]+)", r"\1***", masked)
     return masked
 
 VENDOR_PRESETS: Dict[str, Dict[str, str]] = {

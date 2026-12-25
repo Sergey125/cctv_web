@@ -21,6 +21,8 @@ import websockets
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from db import mask_rtsp_url
+
 logger = logging.getLogger("cctv.archive")
 
 # Track active playback cancel events per (host, user_id) so rapid timeline scrubbing
@@ -2504,9 +2506,10 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
     except asyncio.CancelledError:
         job["status"] = "cancelled"
     except Exception as exc:
-        logger.warning("Archive export job %s failed: %s", job["id"], exc)
+        safe_err = mask_rtsp_url(str(exc))
+        logger.warning("Archive export job %s failed: %s", job["id"], safe_err)
         job["status"] = "failed"
-        job["error"] = str(exc)
+        job["error"] = safe_err
     finally:
         if zf is not None:
             try:

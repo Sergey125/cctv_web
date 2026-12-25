@@ -225,10 +225,12 @@ async def _run_dual_protocol_port(
     listen_sock.listen(128)
     listen_sock.setblocking(False)
 
+    max_pending_peek = 128
+
     async def _handle_conn(conn: socket.socket) -> None:
         conn.setblocking(False)
         try:
-            if not await _wait_readable(loop, conn, timeout=5.0):
+            if not await _wait_readable(loop, conn, timeout=3.0):
                 conn.close()
                 return
             try:
@@ -269,6 +271,12 @@ async def _run_dual_protocol_port(
             try:
                 conn, _addr = accept_fut.result()
             except OSError:
+                continue
+            if len(accept_tasks) >= max_pending_peek:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
                 continue
             t = asyncio.create_task(_handle_conn(conn))
             accept_tasks.add(t)

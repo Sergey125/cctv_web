@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import time
 from contextlib import asynccontextmanager
@@ -166,11 +167,26 @@ async def lifespan(app: FastAPI):
 
 
 _ENABLE_API_DOCS = os.environ.get("ENABLE_API_DOCS", "").strip().lower() in ("1", "true", "yes")
-_TRUST_PROXY_MODE = os.environ.get("TRUST_PROXY_HEADERS", "auto").strip().lower()
+_TRUST_PROXY_MODE = os.environ.get("TRUST_PROXY_HEADERS", "loopback").strip().lower()
+_TRUSTED_PROXY_NETWORKS: List[Any] = []
+for _tp_tok in re.split(r"[,;\s]+", (os.environ.get("TRUSTED_PROXIES") or "").strip()):
+    if not _tp_tok:
+        continue
+    try:
+        _TRUSTED_PROXY_NETWORKS.append(ipaddress.ip_network(_tp_tok, strict=False))
+    except ValueError:
+        logger.warning("Ignoring invalid TRUSTED_PROXIES entry: %s", _tp_tok)
+_ALLOWED_HOSTS = frozenset(
+    h.strip().lower()
+    for h in re.split(r"[,;\s]+", (os.environ.get("ALLOWED_HOSTS") or "").strip())
+    if h.strip()
+)
+_MAX_JSON_BODY_BYTES = max(256 * 1024, int(os.environ.get("MAX_API_BODY_BYTES", str(5 * 1024 * 1024))))
 _FORCE_SECURE_COOKIE = os.environ.get("COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
 _HTTPS_ENABLED = os.environ.get("HTTPS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 _ALLOW_INSECURE_HTTP = os.environ.get("ALLOW_INSECURE_HTTP", "0").strip().lower() in ("1", "true", "yes", "on")
 _HTTPS_PUBLIC_PORT = (os.environ.get("HTTPS_PUBLIC_PORT") or "").strip()
+_DUMMY_PASSWORD_HASH = hash_password(secrets.token_hex(16))
 
 _CSP_POLICY = (
     "default-src 'self'; "
@@ -202,7 +218,11 @@ def _is_trusted_proxy_ip(ip_str: str) -> bool:
         return True
     try:
         addr = ipaddress.ip_address(ip_str)
-        return addr.is_private or addr.is_loopback
+        if getattr(addr, "ipv4_mapped", None) is not None:
+            addr = addr.ipv4_mapped  # type: ignore[assignment]
+        if addr.is_loopback:
+            return True
+        return any(addr in net for net in _TRUSTED_PROXY_NETWORKS)
     except ValueError:
         return False
 
@@ -265,6 +285,11 @@ def _is_https_ws(websocket: WebSocket) -> bool:
     return False
 
 
+_VALID_HTTP_HOST_RE = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$"
+)
+
+
 def _host_without_port(raw_host: str) -> str:
     h = (raw_host or "").strip()
     if not h:
@@ -275,16 +300,43 @@ def _host_without_port(raw_host: str) -> str:
     return h.split(":", 1)[0]
 
 
-def _build_https_redirect_url(request: Request) -> str:
-    raw_host = (request.headers.get("host") or request.url.hostname or "localhost").strip()
-    path = request.url.path or "/"
+def _sanitize_http_host(raw_host: str) -> Optional[str]:
+    h = (raw_host or "").strip()
+    if not h or len(h) > 255 or ".." in h:
+        return None
+    m = _VALID_HTTP_HOST_RE.match(h)
+    if not m:
+        return None
+    port_s = m.group(1)
+    if port_s is not None:
+        try:
+            port_n = int(port_s)
+            if port_n < 1 or port_n > 65535:
+                return None
+        except ValueError:
+            return None
+    if _ALLOWED_HOSTS:
+        hl = h.lower()
+        h_no_port = _host_without_port(hl)
+        if hl not in _ALLOWED_HOSTS and h_no_port not in _ALLOWED_HOSTS:
+            return None
+    return h
+
+
+def _build_https_redirect_url(request: Request) -> Optional[str]:
+    raw_host = request.headers.get("host") or request.url.hostname or ""
+    safe_host = _sanitize_http_host(raw_host)
+    if not safe_host:
+        return None
+    raw_path = request.url.path or "/"
+    safe_path = "/" + raw_path.lstrip("/")
     qs = f"?{request.url.query}" if request.url.query else ""
     if _HTTPS_PUBLIC_PORT:
-        hostname = _host_without_port(raw_host)
+        hostname = _host_without_port(safe_host)
         port_part = "" if _HTTPS_PUBLIC_PORT == "443" else f":{_HTTPS_PUBLIC_PORT}"
-        return f"https://{hostname}{port_part}{path}{qs}"
-    # Keep the exact Host:port the client used (works seamlessly on single-port 8080:8080 setups!)
-    return f"https://{raw_host}{path}{qs}"
+        return f"https://{hostname}{port_part}{safe_path}{qs}"
+    # Keep the exact validated Host:port the client used (works seamlessly on single-port 8080:8080 setups!)
+    return f"https://{safe_host}{safe_path}{qs}"
 
 
 @app.middleware("http")
@@ -292,16 +344,45 @@ async def security_middleware(request: Request, call_next):
     peer = request.client.host if (request.client and request.client.host) else ""
     is_https = _is_https_request(request)
 
+    if _ALLOWED_HOSTS:
+        if not _sanitize_http_host(request.headers.get("host") or ""):
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "Недопустимый заголовок Host"},
+            )
+
     # Zero-plaintext transport enforcement: never serve app, credentials, cookies, or video over HTTP
     if _HTTPS_ENABLED and not _ALLOW_INSECURE_HTTP and not is_https:
         if request.method in ("GET", "HEAD"):
-            resp = RedirectResponse(url=_build_https_redirect_url(request), status_code=307)
+            redir_url = _build_https_redirect_url(request)
+            if not redir_url:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Недопустимый заголовок Host"},
+                )
+            resp = RedirectResponse(url=redir_url, status_code=307)
             resp.headers["Cache-Control"] = "no-store"
             return resp
         return JSONResponse(
             status_code=status.HTTP_426_UPGRADE_REQUIRED,
             content={"detail": "Требуется защищённое HTTPS-соединение. Передача данных в открытом виде запрещена."},
         )
+
+    # Bound request payload size on write methods against memory/SQLite DoS
+    if request.method in ("POST", "PUT", "PATCH"):
+        cl_raw = request.headers.get("content-length")
+        if cl_raw:
+            try:
+                if int(cl_raw) > _MAX_JSON_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": "Слишком большой размер запроса"},
+                    )
+            except ValueError:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Некорректный заголовок Content-Length"},
+                )
 
     # CSRF / Cross-Site guard on all state-changing API requests
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -329,6 +410,32 @@ async def security_middleware(request: Request, call_next):
 
 _HOST_VALID_RE = re.compile(r"^[a-zA-Z0-9.\-:]+$")
 _FORBIDDEN_STREAM_RE = re.compile(r"[\r\n\x00`|;$]|(^|[,\s])(exec|echo|expr|file|bubble):", re.I)
+_BLOCKED_SSRF_HOSTS = frozenset({
+    "localhost",
+    "go2rtc",
+    "cctv-go2rtc",
+    "cctv-web",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+})
+
+
+def _is_blocked_ssrf_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return True
+    if h in _BLOCKED_SSRF_HOSTS or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped  # type: ignore[assignment]
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return True
+    except ValueError:
+        pass
+    return False
 
 
 def _validate_recorder_host(host: str) -> str:
@@ -337,6 +444,11 @@ def _validate_recorder_host(host: str) -> str:
         raise HTTPException(status_code=400, detail="Некорректный IP-адрес или имя хоста регистратора")
     if cleaned.startswith("-") or cleaned.endswith("-"):
         raise HTTPException(status_code=400, detail="Некорректный IP-адрес или имя хоста регистратора")
+    if _is_blocked_ssrf_host(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="Запрещено указывать локальный или служебный адрес (localhost / loopback / link-local / go2rtc)",
+        )
     return cleaned
 
 
@@ -348,17 +460,50 @@ def _validate_camera_stream_url(url: str, *, allow_empty: bool = False) -> str:
         raise HTTPException(status_code=400, detail="Укажите корректную RTSP/HTTP ссылку на поток")
     if len(cleaned) > 2048 or _FORBIDDEN_STREAM_RE.search(cleaned):
         raise HTTPException(status_code=400, detail="Недопустимый формат ссылки на поток")
-    check = cleaned[len("ffmpeg:"):] if cleaned.lower().startswith("ffmpeg:") else cleaned
+    is_ffmpeg = cleaned.lower().startswith("ffmpeg:")
+    check = cleaned[len("ffmpeg:"):] if is_ffmpeg else cleaned
     low = check.lower()
     if not low.startswith(("rtsp://", "rtsps://", "rtmp://", "http://", "https://")):
         raise HTTPException(
             status_code=400,
             detail="Разрешены только потоки rtsp://, rtsps://, rtmp://, http://, https:// (или ffmpeg:rtsp://)",
         )
-    if cleaned.lower().startswith("ffmpeg:") and "#" in cleaned:
+    if is_ffmpeg and "#" in cleaned:
         frag = cleaned.split("#", 1)[1]
         if any(bad in frag for bad in ("input=", "raw=", "`", "$(", ";", "|", "\n", "\r")):
             raise HTTPException(status_code=400, detail="Недопустимые параметры в ffmpeg-ссылке")
+    base_url = check.split("#", 1)[0] if is_ffmpeg else check
+    try:
+        parsed = urlparse(base_url)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Некорректный формат ссылки на поток")
+    if not parsed.hostname or _is_blocked_ssrf_host(parsed.hostname):
+        raise HTTPException(
+            status_code=400,
+            detail="Запрещено указывать локальный или служебный адрес в ссылке на поток",
+        )
+    return cleaned
+
+
+def _validate_recorder_template(tpl: str, *, allow_empty: bool = True) -> str:
+    cleaned = (tpl or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise HTTPException(status_code=400, detail="Укажите корректный RTSP-шаблон потока")
+    if len(cleaned) > 1024 or _FORBIDDEN_STREAM_RE.search(cleaned):
+        raise HTTPException(status_code=400, detail="Недопустимый шаблон RTSP-потока")
+    sample = (
+        cleaned.replace("{host}", "192.0.2.1")
+        .replace("{port}", "554")
+        .replace("{user}", "user")
+        .replace("{pass}", "pass")
+        .replace("{ch2}", "01")
+        .replace("{ch0}", "0")
+        .replace("{altcam_sub}", "1")
+        .replace("{ch}", "1")
+    )
+    _validate_camera_stream_url(sample, allow_empty=False)
     return cleaned
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -651,12 +796,21 @@ def initial_setup(body: InitialSetupRequest, request: Request, response: Respons
 
 @app.post("/api/auth/setup-import")
 async def initial_setup_import(body: BackupImportPayload, request: Request):
+    client_ip = _client_ip_for_rate_limit(request)
+    _check_login_rate_limit(client_ip, "backup_import")
     with get_db() as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if cnt > 0:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Первичная настройка уже выполнена")
-    res = await _perform_backup_import(body)
-    record_audit_event("setup_import", ip=_client_ip_for_rate_limit(request), detail=f"recorders={res.get('recorders')} users={res.get('users')}")
+    try:
+        res = await _perform_backup_import(body)
+    except HTTPException as exc:
+        if exc.status_code == 400 and "пароль" in str(exc.detail).lower():
+            _record_login_failure(client_ip, "backup_import")
+            record_audit_event("setup_import", ip=client_ip, status="fail", detail="Invalid backup password")
+        raise
+    _clear_login_failures(client_ip, "backup_import")
+    record_audit_event("setup_import", ip=client_ip, detail=f"recorders={res.get('recorders')} users={res.get('users')}")
     return res
 
 
@@ -747,7 +901,13 @@ def login(body: LoginRequest, request: Request, response: Response):
             "SELECT id, username, password_hash, role, is_active, allow_hd, rename_mode, COALESCE(token_version, 1) AS token_version FROM users WHERE username = ?",
             (uname,),
         ).fetchone()
-    if not row or not verify_password(body.password, row["password_hash"]):
+    if not row:
+        # Constant-time dummy PBKDF2 verification prevents timing-based username enumeration
+        verify_password(body.password, _DUMMY_PASSWORD_HASH)
+        _record_login_failure(client_ip, uname)
+        record_audit_event("login_fail", username=uname, ip=client_ip, status="fail", detail="Invalid credentials")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
+    if not verify_password(body.password, row["password_hash"]):
         _record_login_failure(client_ip, uname)
         record_audit_event("login_fail", username=uname, ip=client_ip, status="fail", detail="Invalid credentials")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
@@ -808,6 +968,8 @@ def me(user=Depends(get_current_user)):
 @app.post("/api/auth/change-password")
 def change_password(body: ChangePasswordRequest, request: Request, response: Response, user=Depends(get_current_user)):
     client_ip = _client_ip_for_rate_limit(request)
+    rl_key = f"chpwd:{user['username']}"
+    _check_login_rate_limit(client_ip, rl_key)
     new_hash = hash_password(body.new_password)
     with get_db() as conn:
         row = conn.execute(
@@ -815,6 +977,7 @@ def change_password(body: ChangePasswordRequest, request: Request, response: Res
             (user["id"],),
         ).fetchone()
         if not row or not verify_password(body.current_password, row["password_hash"]):
+            _record_login_failure(client_ip, rl_key)
             record_audit_event("password_change", user_id=user["id"], username=user["username"], ip=client_ip, status="fail", detail="Wrong current password")
             raise HTTPException(status_code=400, detail="Текущий пароль указан неверно")
         next_tv = int(row["token_version"]) + 1
@@ -822,6 +985,7 @@ def change_password(body: ChangePasswordRequest, request: Request, response: Res
             "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
             (new_hash, next_tv, user["id"]),
         )
+    _clear_login_failures(client_ip, rl_key)
     record_audit_event("password_change", user_id=user["id"], username=user["username"], ip=client_ip)
     # Re-issue session cookie for current browser while invalidating all other sessions
     ttl_sec = resolve_user_ttl_seconds(user["id"])
@@ -884,6 +1048,8 @@ def save_my_layout(body: UserLayoutPayload, user=Depends(get_current_user)):
         return {"ok": True, "local_only": True}
     slots_str = json.dumps(body.slots, ensure_ascii=False, separators=(",", ":"))
     views_str = json.dumps(body.views, ensure_ascii=False, separators=(",", ":"))
+    if len(slots_str) + len(views_str) > 512 * 1024:
+        raise HTTPException(status_code=413, detail="Слишком большой размер конфигурации сетки")
     with get_db() as conn:
         conn.execute(
             """
@@ -1068,6 +1234,7 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     uid = int(user["id"])
     touch_user_seen(uid)
     last_ws_touch = time.monotonic()
+    revoked_close = False
 
     try:
         async with websockets.connect(
@@ -1105,9 +1272,27 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                 except Exception:
                     pass
 
+            async def session_watchdog():
+                nonlocal revoked_close
+                try:
+                    while True:
+                        await asyncio.sleep(15.0)
+                        refreshed = load_user_by_token(token)
+                        if not refreshed or not user_can_view_camera(refreshed, camera_id):
+                            revoked_close = True
+                            return
+                        if use_quality == "main" and cam["rtsp_sub_url"]:
+                            still_hd = refreshed["role"] == "admin" or bool(refreshed.get("allow_hd", 1))
+                            if not still_hd:
+                                revoked_close = True
+                                return
+                except asyncio.CancelledError:
+                    pass
+
             t1 = asyncio.create_task(client_to_upstream())
             t2 = asyncio.create_task(upstream_to_client())
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            t3 = asyncio.create_task(session_watchdog())
+            done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
             for p in pending:
                 p.cancel()
             if pending:
@@ -1116,7 +1301,10 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
         try:
-            await websocket.close()
+            if revoked_close:
+                await websocket.close(code=4401, reason="Session revoked")
+            else:
+                await websocket.close()
         except Exception:
             pass
 
@@ -1413,6 +1601,10 @@ def archive_event_thumb(
     user=Depends(get_current_user),
 ):
     _load_archive_camera_and_recorder(user, camera_id)
+    try:
+        date_type.fromisoformat(date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некорректная дата (формат YYYY-MM-DD)")
     with get_db() as conn:
         row = conn.execute(
             "SELECT thumb_path FROM archive_event_cache WHERE camera_id = ? AND event_date = ? AND start_sec = ? AND end_sec = ?",
@@ -1601,6 +1793,14 @@ class DiscoverRequest(BaseModel):
 def _expand_targets(subnets_str: str, max_hosts: int = 1024) -> List[str]:
     ips: List[str] = []
     seen = set()
+
+    def _add_if_allowed(ip_str: str) -> bool:
+        if ip_str in seen or _is_blocked_ssrf_host(ip_str):
+            return False
+        seen.add(ip_str)
+        ips.append(ip_str)
+        return len(ips) >= max_hosts
+
     parts = [p.strip() for p in re.split(r"[,;\s]+", subnets_str) if p.strip()]
     for part in parts:
         try:
@@ -1611,37 +1811,24 @@ def _expand_targets(subnets_str: str, max_hosts: int = 1024) -> List[str]:
                     start_ip = ipaddress.IPv4Address(base.strip())
                     end_ip = ipaddress.IPv4Address(end_s.strip())
                     for ip_int in range(int(start_ip), int(end_ip) + 1):
-                        s = str(ipaddress.IPv4Address(ip_int))
-                        if s not in seen:
-                            seen.add(s)
-                            ips.append(s)
-                        if len(ips) >= max_hosts:
+                        if _add_if_allowed(str(ipaddress.IPv4Address(ip_int))):
                             return ips
                 else:
                     prefix, start_last = base.strip().rsplit(".", 1)
                     for last in range(int(start_last), int(end_s.strip()) + 1):
                         if 0 <= last <= 255:
-                            s = f"{prefix}.{last}"
-                            if s not in seen:
-                                seen.add(s)
-                                ips.append(s)
-                            if len(ips) >= max_hosts:
+                            s = str(ipaddress.IPv4Address(f"{prefix}.{last}"))
+                            if _add_if_allowed(s):
                                 return ips
             elif "/" in part:
                 net = ipaddress.ip_network(part, strict=False)
                 for host in net.hosts():
-                    s = str(host)
-                    if s not in seen:
-                        seen.add(s)
-                        ips.append(s)
-                    if len(ips) >= max_hosts:
+                    if _add_if_allowed(str(host)):
                         return ips
             else:
                 ip = ipaddress.IPv4Address(part)
-                s = str(ip)
-                if s not in seen:
-                    seen.add(s)
-                    ips.append(s)
+                if _add_if_allowed(str(ip)):
+                    return ips
         except Exception:
             continue
     return ips
@@ -1662,6 +1849,8 @@ async def _tcp_open(host: str, port: int, timeout: float = 0.65) -> bool:
 
 
 async def _rtsp_server_banner(host: str, port: int, timeout: float = 1.2) -> str:
+    if any(ch in host for ch in ("\r", "\n", "\x00", " ")):
+        return ""
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
         req = f"OPTIONS rtsp://{host}:{port}/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: CCTVWeb\r\n\r\n"
@@ -1681,12 +1870,12 @@ async def _rtsp_server_banner(host: str, port: int, timeout: float = 1.2) -> str
 
 
 @app.post("/api/admin/discover")
-async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)):
+async def admin_discover_devices(body: DiscoverRequest, request: Request, current_admin=Depends(require_admin)):
     targets = _expand_targets(body.subnets, max_hosts=1024)
     if not targets:
         raise HTTPException(
             status_code=400,
-            detail="Неверный формат подсети. Пример: 192.168.1.0/24 или 192.168.1.1-254",
+            detail="Неверный формат подсети или указаны запрещённые локальные адреса (127.0.0.0/8, 169.254.0.0/16). Пример: 192.168.1.0/24",
         )
 
     with get_db() as conn:
@@ -1759,6 +1948,14 @@ async def admin_discover_devices(body: DiscoverRequest, _=Depends(require_admin)
 
     await asyncio.gather(*(probe_host(ip) for ip in targets))
     found.sort(key=lambda x: tuple(int(p) for p in x["host"].split(".")))
+    record_audit_event(
+        "network_discover",
+        user_id=current_admin["id"],
+        username=current_admin["username"],
+        ip=_client_ip_for_rate_limit(request),
+        target=body.subnets.strip()[:120],
+        detail=f"scanned={len(targets)} found={len(found)}",
+    )
     return {"scanned": len(targets), "devices": found}
 
 
@@ -1782,6 +1979,12 @@ def list_recorders(_=Depends(require_admin)):
 @app.post("/api/admin/recorders")
 async def create_recorder(body: RecorderIn, request: Request, current_admin=Depends(require_admin)):
     clean_host = _validate_recorder_host(body.host)
+    if body.vendor_preset not in VENDOR_PRESETS:
+        raise HTTPException(status_code=400, detail="Неизвестный шаблон регистратора")
+    clean_main_tpl = _validate_recorder_template(
+        body.custom_main_tpl, allow_empty=(body.vendor_preset != "custom")
+    )
+    clean_sub_tpl = _validate_recorder_template(body.custom_sub_tpl, allow_empty=True)
     probe = await probe_recorder_archive(
         clean_host,
         body.rtsp_port,
@@ -1805,8 +2008,8 @@ async def create_recorder(body: RecorderIn, request: Request, current_admin=Depe
                 body.username,
                 encrypt_secret(body.password),
                 body.vendor_preset,
-                body.custom_main_tpl,
-                body.custom_sub_tpl,
+                clean_main_tpl,
+                clean_sub_tpl,
                 probe["archive_support"],
                 probe["archive_driver"],
                 probe["archive_note"],
@@ -1849,6 +2052,12 @@ async def update_recorder(
     current_admin=Depends(require_admin),
 ):
     clean_host = _validate_recorder_host(body.host)
+    if body.vendor_preset not in VENDOR_PRESETS:
+        raise HTTPException(status_code=400, detail="Неизвестный шаблон регистратора")
+    clean_main_tpl = _validate_recorder_template(
+        body.custom_main_tpl, allow_empty=(body.vendor_preset != "custom")
+    )
+    clean_sub_tpl = _validate_recorder_template(body.custom_sub_tpl, allow_empty=True)
     with get_db() as conn:
         existing = conn.execute("SELECT id, password FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
         if not existing:
@@ -1887,8 +2096,8 @@ async def update_recorder(
                 body.username,
                 enc_pass,
                 body.vendor_preset,
-                body.custom_main_tpl,
-                body.custom_sub_tpl,
+                clean_main_tpl,
+                clean_sub_tpl,
                 probe["archive_support"],
                 probe["archive_driver"],
                 probe["archive_note"],
@@ -1901,27 +2110,33 @@ async def update_recorder(
                 "SELECT id, channel FROM cameras WHERE recorder_id = ?", (recorder_id,)
             ).fetchall()
             for cam in cams:
-                main_u = build_rtsp_url(
-                    body.vendor_preset,
-                    clean_host,
-                    body.rtsp_port,
-                    body.username,
-                    plain_pass,
-                    cam["channel"],
-                    "main",
-                    body.custom_main_tpl,
-                    body.custom_sub_tpl,
+                main_u = _validate_camera_stream_url(
+                    build_rtsp_url(
+                        body.vendor_preset,
+                        clean_host,
+                        body.rtsp_port,
+                        body.username,
+                        plain_pass,
+                        cam["channel"],
+                        "main",
+                        clean_main_tpl,
+                        clean_sub_tpl,
+                    ),
+                    allow_empty=False,
                 )
-                sub_u = build_rtsp_url(
-                    body.vendor_preset,
-                    clean_host,
-                    body.rtsp_port,
-                    body.username,
-                    plain_pass,
-                    cam["channel"],
-                    "sub",
-                    body.custom_main_tpl,
-                    body.custom_sub_tpl,
+                sub_u = _validate_camera_stream_url(
+                    build_rtsp_url(
+                        body.vendor_preset,
+                        clean_host,
+                        body.rtsp_port,
+                        body.username,
+                        plain_pass,
+                        cam["channel"],
+                        "sub",
+                        clean_main_tpl,
+                        clean_sub_tpl,
+                    ),
+                    allow_empty=True,
                 )
                 conn.execute(
                     "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
@@ -1972,27 +2187,33 @@ async def generate_channels(recorder_id: int, body: GenerateChannelsRequest, _=D
         created = 0
         updated = 0
         for ch in range(body.start_channel, body.start_channel + body.count):
-            main_u = build_rtsp_url(
-                rec["vendor_preset"],
-                rec["host"],
-                rec["rtsp_port"],
-                rec["username"],
-                rec_pass,
-                ch,
-                "main",
-                rec["custom_main_tpl"],
-                rec["custom_sub_tpl"],
+            main_u = _validate_camera_stream_url(
+                build_rtsp_url(
+                    rec["vendor_preset"],
+                    rec["host"],
+                    rec["rtsp_port"],
+                    rec["username"],
+                    rec_pass,
+                    ch,
+                    "main",
+                    rec["custom_main_tpl"],
+                    rec["custom_sub_tpl"],
+                ),
+                allow_empty=False,
             )
-            sub_u = build_rtsp_url(
-                rec["vendor_preset"],
-                rec["host"],
-                rec["rtsp_port"],
-                rec["username"],
-                rec_pass,
-                ch,
-                "sub",
-                rec["custom_main_tpl"],
-                rec["custom_sub_tpl"],
+            sub_u = _validate_camera_stream_url(
+                build_rtsp_url(
+                    rec["vendor_preset"],
+                    rec["host"],
+                    rec["rtsp_port"],
+                    rec["username"],
+                    rec_pass,
+                    ch,
+                    "sub",
+                    rec["custom_main_tpl"],
+                    rec["custom_sub_tpl"],
+                ),
+                allow_empty=True,
             )
             if ch in existing_map:
                 # Never overwrite custom camera names — only refresh RTSP URLs
@@ -2026,12 +2247,14 @@ def _probe_rtsp_describe(rtsp_url: str, username: str, password: str, timeout: f
     parsed = urlparse(raw)
     host = parsed.hostname
     port = parsed.port or 554
-    if not host:
+    if not host or _is_blocked_ssrf_host(host):
         return 0, ""
     path = parsed.path or "/"
     if parsed.query:
         path += f"?{parsed.query}"
-    clean_url = f"rtsp://{host}:{port}{path}"
+    clean_url = f"rtsp://{host}:{port}{path}".replace("\r", "").replace("\n", "").replace("\x00", "")
+    safe_user = (username or "").replace("\r", "").replace("\n", "").replace("\x00", "")
+    safe_pass = (password or "").replace("\r", "").replace("\n", "").replace("\x00", "")
 
     try:
         s = socket.create_connection((host, port), timeout=timeout)
@@ -2048,19 +2271,21 @@ def _probe_rtsp_describe(rtsp_url: str, username: str, password: str, timeout: f
             if code == 401:
                 auth_header = ""
                 if "Digest" in data:
-                    realm_m = re.search(r'realm="([^"]+)"', data)
-                    nonce_m = re.search(r'nonce="([^"]+)"', data)
+                    realm_m = re.search(r'realm="([^"\r\n]+)"', data)
+                    nonce_m = re.search(r'nonce="([^"\r\n]+)"', data)
                     if realm_m and nonce_m:
-                        realm, nonce = realm_m.group(1), nonce_m.group(1)
-                        ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+                        realm = realm_m.group(1).replace("\r", "").replace("\n", "")
+                        nonce = nonce_m.group(1).replace("\r", "").replace("\n", "")
+                        ha1 = hashlib.md5(f"{safe_user}:{realm}:{safe_pass}".encode()).hexdigest()
                         ha2 = hashlib.md5(f"DESCRIBE:{clean_url}".encode()).hexdigest()
                         resp_h = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+                        quoted_u = safe_user.replace("\\", "\\\\").replace('"', '\\"')
                         auth_header = (
-                            f'Digest username="{username}", realm="{realm}", '
+                            f'Digest username="{quoted_u}", realm="{realm}", '
                             f'nonce="{nonce}", uri="{clean_url}", response="{resp_h}"'
                         )
                 elif "Basic" in data:
-                    b64 = base64.b64encode(f"{username}:{password}".encode()).decode()
+                    b64 = base64.b64encode(f"{safe_user}:{safe_pass}".encode()).decode()
                     auth_header = f"Basic {b64}"
 
                 if auth_header:
@@ -2212,27 +2437,33 @@ async def auto_detect_channels(
             for r in conn.execute("SELECT id, channel, name FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
         }
         for ch in detected:
-            main_u = build_rtsp_url(
-                rec_dict["vendor_preset"],
-                rec_dict["host"],
-                rec_dict["rtsp_port"],
-                rec_dict["username"],
-                rec_pass,
-                ch,
-                "main",
-                rec_dict["custom_main_tpl"],
-                rec_dict["custom_sub_tpl"],
+            main_u = _validate_camera_stream_url(
+                build_rtsp_url(
+                    rec_dict["vendor_preset"],
+                    rec_dict["host"],
+                    rec_dict["rtsp_port"],
+                    rec_dict["username"],
+                    rec_pass,
+                    ch,
+                    "main",
+                    rec_dict["custom_main_tpl"],
+                    rec_dict["custom_sub_tpl"],
+                ),
+                allow_empty=False,
             )
-            sub_u = build_rtsp_url(
-                rec_dict["vendor_preset"],
-                rec_dict["host"],
-                rec_dict["rtsp_port"],
-                rec_dict["username"],
-                rec_pass,
-                ch,
-                "sub",
-                rec_dict["custom_main_tpl"],
-                rec_dict["custom_sub_tpl"],
+            sub_u = _validate_camera_stream_url(
+                build_rtsp_url(
+                    rec_dict["vendor_preset"],
+                    rec_dict["host"],
+                    rec_dict["rtsp_port"],
+                    rec_dict["username"],
+                    rec_pass,
+                    ch,
+                    "sub",
+                    rec_dict["custom_main_tpl"],
+                    rec_dict["custom_sub_tpl"],
+                ),
+                allow_empty=True,
             )
             if ch in existing_map:
                 cam_id, cur_name = existing_map[ch]
@@ -2411,18 +2642,22 @@ def admin_rename_camera(camera_id: int, body: CameraRename, _=Depends(require_ad
 
 
 @app.delete("/api/admin/cameras/{camera_id}")
-async def admin_delete_camera(camera_id: int, _=Depends(require_admin)):
+async def admin_delete_camera(camera_id: int, request: Request, current_admin=Depends(require_admin)):
     with get_db() as conn:
+        row = conn.execute("SELECT name FROM cameras WHERE id = ?", (camera_id,)).fetchone()
         cur = conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Камера не найдена")
+        cname = row["name"] if row else f"cam#{camera_id}"
     await sync_all_streams()
+    record_audit_event("camera_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"cam#{camera_id} ({cname})")
     return {"ok": True}
 
 
 @app.post("/api/admin/sync")
-async def admin_sync_streams(_=Depends(require_admin)):
+async def admin_sync_streams(request: Request, current_admin=Depends(require_admin)):
     await sync_all_streams(force=True)
+    record_audit_event("streams_sync", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request))
     return {"ok": True}
 
 
@@ -2460,7 +2695,7 @@ def admin_list_roles(_=Depends(require_admin)):
 
 
 @app.post("/api/admin/roles")
-def admin_create_role(body: RoleIn, _=Depends(require_admin)):
+def admin_create_role(body: RoleIn, request: Request, current_admin=Depends(require_admin)):
     dl_set = set(body.download_camera_ids)
     arch_set = set(body.archive_camera_ids) | dl_set
     cam_set = set(body.camera_ids) | arch_set
@@ -2499,11 +2734,12 @@ def admin_create_role(body: RoleIn, _=Depends(require_admin)):
                 "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
                 (rid, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
+    record_audit_event("role_create", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=body.name.strip())
     return {"id": rid, "name": body.name.strip()}
 
 
 @app.put("/api/admin/roles/{role_id}")
-def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
+def admin_update_role(role_id: int, body: RoleIn, request: Request, current_admin=Depends(require_admin)):
     dl_set = set(body.download_camera_ids)
     arch_set = set(body.archive_camera_ids) | dl_set
     cam_set = set(body.camera_ids) | arch_set
@@ -2547,15 +2783,19 @@ def admin_update_role(role_id: int, body: RoleIn, _=Depends(require_admin)):
                 "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
                 (role_id, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
+    record_audit_event("role_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"role#{role_id} ({body.name.strip()})")
     return {"ok": True}
 
 
 @app.delete("/api/admin/roles/{role_id}")
-def admin_delete_role(role_id: int, _=Depends(require_admin)):
+def admin_delete_role(role_id: int, request: Request, current_admin=Depends(require_admin)):
     with get_db() as conn:
+        row = conn.execute("SELECT name FROM roles WHERE id = ?", (role_id,)).fetchone()
         cur = conn.execute("DELETE FROM roles WHERE id = ?", (role_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Роль не найдена")
+        rname = row["name"] if row else f"role#{role_id}"
+    record_audit_event("role_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"role#{role_id} ({rname})")
     return {"ok": True}
 
 
@@ -2676,7 +2916,12 @@ def admin_update_user(user_id: int, body: UserUpdate, request: Request, current_
         if body.role is not None:
             if body.role != user["role"]:
                 should_revoke = True
-            conn.execute("UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
+                conn.execute(
+                    "UPDATE users SET role = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
+                    (body.role, user_id),
+                )
+            else:
+                conn.execute("UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
             if body.role == "admin":
                 conn.execute("UPDATE users SET custom_role_id = NULL, archive_override = NULL, session_ttl_override = NULL WHERE id = ?", (user_id,))
         if body.clear_custom_role:
@@ -2941,18 +3186,42 @@ def admin_export_settings_post(body: BackupExportRequest, request: Request, curr
 
 @app.post("/api/admin/import")
 async def admin_import_settings(body: BackupImportPayload, request: Request, current_admin=Depends(require_admin)):
-    res = await _perform_backup_import(body)
+    client_ip = _client_ip_for_rate_limit(request)
+    _check_login_rate_limit(client_ip, "backup_import")
+    try:
+        res = await _perform_backup_import(body)
+    except HTTPException as exc:
+        if exc.status_code == 400 and "пароль" in str(exc.detail).lower():
+            _record_login_failure(client_ip, "backup_import")
+            record_audit_event("backup_import", user_id=current_admin["id"], username=current_admin["username"], ip=client_ip, status="fail", detail="Invalid backup password")
+        raise
+    _clear_login_failures(client_ip, "backup_import")
     record_audit_event(
         "backup_import",
         user_id=current_admin["id"],
         username=current_admin["username"],
-        ip=_client_ip_for_rate_limit(request),
+        ip=client_ip,
         detail=f"recorders={res.get('recorders')} cameras={res.get('cameras')} users={res.get('users')}",
     )
     return res
 
 
+_VALID_PWD_HASH_RE = re.compile(r"^[0-9a-f]{16,128}\$[0-9a-f]{32,128}$")
+
+
 async def _perform_backup_import(body: BackupImportPayload):
+    if (
+        len(body.recorders) > 200
+        or len(body.cameras) > 2000
+        or len(body.roles) > 200
+        or len(body.users) > 500
+        or len(body.permissions) > 20000
+        or len(body.role_permissions) > 20000
+        or len(body.aliases) > 20000
+        or len(body.user_layouts) > 500
+    ):
+        raise HTTPException(status_code=400, detail="Слишком большой файл бэкапа (превышены лимиты записей)")
+
     active_admins = [u for u in body.users if u.get("role") == "admin" and u.get("is_active", 1)]
     if not active_admins:
         raise HTTPException(
@@ -2992,6 +3261,16 @@ async def _perform_backup_import(body: BackupImportPayload):
         for r in body.recorders:
             plain_pwd = _backup_decrypt(bf, r.get("password", ""))
             safe_host = _validate_recorder_host(r.get("host", ""))
+            rec_port = int(r.get("rtsp_port", 554))
+            if rec_port < 1 or rec_port > 65535:
+                raise HTTPException(status_code=400, detail="Некорректный порт регистратора в бэкапе")
+            v_preset = str(r.get("vendor_preset", "xm") or "xm")
+            if v_preset not in VENDOR_PRESETS:
+                v_preset = "xm"
+            safe_main_tpl = _validate_recorder_template(
+                str(r.get("custom_main_tpl", "") or ""), allow_empty=(v_preset != "custom")
+            )
+            safe_sub_tpl = _validate_recorder_template(str(r.get("custom_sub_tpl", "") or ""), allow_empty=True)
             cur = conn.execute(
                 """
                 INSERT INTO recorders (
@@ -3001,17 +3280,17 @@ async def _perform_backup_import(body: BackupImportPayload):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    r.get("name", "Регистратор"),
+                    str(r.get("name", "Регистратор"))[:128],
                     safe_host,
-                    int(r.get("rtsp_port", 554)),
-                    r.get("username", "admin"),
+                    rec_port,
+                    str(r.get("username", "admin"))[:128],
                     encrypt_secret(plain_pwd),
-                    r.get("vendor_preset", "xm"),
-                    r.get("custom_main_tpl", ""),
-                    r.get("custom_sub_tpl", ""),
-                    r.get("archive_support", "unknown"),
-                    r.get("archive_driver", ""),
-                    r.get("archive_note", ""),
+                    v_preset,
+                    safe_main_tpl,
+                    safe_sub_tpl,
+                    str(r.get("archive_support", "unknown"))[:32],
+                    str(r.get("archive_driver", ""))[:32],
+                    str(r.get("archive_note", ""))[:256],
                 ),
             )
             if r.get("id") is not None:
@@ -3030,9 +3309,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 """,
                 (
                     new_rec_id,
-                    str(c.get("group_name") or "").strip(),
-                    c.get("name", "Камера"),
-                    int(c.get("channel", 1)),
+                    str(c.get("group_name") or "").strip()[:128],
+                    str(c.get("name", "Камера"))[:128],
+                    max(1, min(128, int(c.get("channel", 1)))),
                     encrypt_secret(plain_main),
                     encrypt_secret(plain_sub),
                     1 if c.get("enabled", 1) else 0,
@@ -3045,6 +3324,9 @@ async def _perform_backup_import(body: BackupImportPayload):
         role_id_map: Dict[int, int] = {}
         old_role_allow_dl: Dict[int, bool] = {}
         for rl in body.roles:
+            r_mode = str(rl.get("rename_mode", "none") or "none")
+            if r_mode not in ("none", "personal", "global"):
+                r_mode = "none"
             cur = conn.execute(
                 """
                 INSERT INTO roles (
@@ -3054,16 +3336,16 @@ async def _perform_backup_import(body: BackupImportPayload):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    rl["name"],
-                    rl.get("description", ""),
+                    str(rl["name"])[:64],
+                    str(rl.get("description", ""))[:256],
                     1 if rl.get("allow_hd", 1) else 0,
-                    rl.get("rename_mode", "none"),
+                    r_mode,
                     1 if rl.get("allow_reorder", 1) else 0,
                     1 if rl.get("allow_fullscreen", 1) else 0,
                     1 if rl.get("allow_archive", 0) else 0,
                     1 if rl.get("allow_archive_download", 0) else 0,
                     1 if rl.get("allow_audit_log", 0) else 0,
-                    int(rl.get("session_ttl_minutes", 10080)),
+                    max(0, min(525600, int(rl.get("session_ttl_minutes", 10080)))),
                 ),
             )
             if rl.get("id") is not None:
@@ -3090,6 +3372,15 @@ async def _perform_backup_import(body: BackupImportPayload):
         for u in body.users:
             old_rid = u.get("custom_role_id")
             new_rid = role_id_map.get(int(old_rid)) if old_rid is not None else None
+            u_role = str(u.get("role", "user") or "user")
+            if u_role not in ("admin", "user"):
+                raise HTTPException(status_code=400, detail="Некорректная роль пользователя в бэкапе")
+            u_ren = str(u.get("rename_mode", "none") or "none")
+            if u_ren not in ("none", "personal", "global"):
+                u_ren = "none"
+            pwd_h = str(u.get("password_hash") or "")
+            if not _VALID_PWD_HASH_RE.match(pwd_h):
+                raise HTTPException(status_code=400, detail="Некорректный формат хэша пароля в бэкапе")
             cur = conn.execute(
                 """
                 INSERT INTO users (
@@ -3100,20 +3391,20 @@ async def _perform_backup_import(body: BackupImportPayload):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    u["username"],
-                    u.get("first_name", ""),
-                    u.get("last_name", ""),
-                    u["password_hash"],
-                    u.get("role", "user"),
+                    str(u["username"])[:64],
+                    str(u.get("first_name", ""))[:64],
+                    str(u.get("last_name", ""))[:64],
+                    pwd_h,
+                    u_role,
                     new_rid,
                     1 if u.get("is_active", 1) else 0,
                     1 if u.get("allow_hd", 1) else 0,
-                    u.get("rename_mode", "none"),
+                    u_ren,
                     1 if u.get("allow_archive", 0) else 0,
                     1 if u.get("allow_archive_download", 0) else 0,
                     1 if u.get("allow_audit_log", 0) else 0,
                     u.get("archive_override"),
-                    int(u.get("session_ttl_minutes", 10080)),
+                    max(0, min(525600, int(u.get("session_ttl_minutes", 10080)))),
                     u.get("session_ttl_override"),
                     u.get("last_login_at"),
                     u.get("last_seen_at"),

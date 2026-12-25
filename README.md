@@ -4,7 +4,7 @@
   <p><strong>Лёгкий и защищённый веб-сервер видеонаблюдения (VMS) для объединения регистраторов и IP-камер в одном окне браузера</strong></p>
 
   <p>
-    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.3.3-3b82f6?style=flat-square" alt="Version 1.3.3" /></a>
+    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.3.4-3b82f6?style=flat-square" alt="Version 1.3.4" /></a>
     <a href="https://github.com/Sergey125/cctv_web/pkgs/container/cctv_web"><img src="https://img.shields.io/badge/GHCR-docker%20image-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Image" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/HTTPS%2FWSS-TLS%201.2%2F1.3-16a34a?style=flat-square" alt="HTTPS/WSS TLS" />
@@ -31,7 +31,7 @@
 
 ### Скриншоты интерфейса
 
-> *На скриншотах показан реальный интерфейс CCTV Web v1.3.3 с синтетическими демонстрационными кадрами.*
+> *На скриншотах показан реальный интерфейс CCTV Web v1.3.4 с синтетическими демонстрационными кадрами.*
 
 **Живой мониторинг (сетка 2×2, дерево регистраторов, SD/HD, сохранённые виды):**
 
