@@ -297,7 +297,15 @@
           <span class="cam-item-name">${esc(cam.name)}</span>
         `;
         if (supported) {
-          item.addEventListener("click", () => selectCamera(cam.id));
+          item.addEventListener("click", () => {
+            selectCamera(cam.id);
+            if (window.innerWidth <= 760) {
+              const sb = $("#archive-cam-sidebar");
+              const bd = $("#mobile-sidebar-backdrop");
+              if (sb) sb.classList.remove("mobile-open");
+              if (bd) bd.classList.add("hidden");
+            }
+          });
         } else {
           item.addEventListener("click", () => toast(cam.archive_note || window.CctvI18n.t("Этот регистратор не поддерживает просмотр архива", "This recorder does not support archive playback")));
         }
@@ -685,13 +693,14 @@
     } else if (hvccIdx !== -1) {
       vCodec = "hvc1.1.6.L153.B0";
     }
+    const MS = window.MediaSource || window.ManagedMediaSource;
     const hasAudio = findBytes(buf, [0x6d, 0x70, 0x34, 0x61]) !== -1; // "mp4a"
     if (hasAudio) {
       const withAudio = `video/mp4; codecs="${vCodec}, mp4a.40.2"`;
-      if (window.MediaSource && MediaSource.isTypeSupported(withAudio)) return withAudio;
+      if (MS && MS.isTypeSupported(withAudio)) return withAudio;
     }
     const videoOnly = `video/mp4; codecs="${vCodec}"`;
-    if (window.MediaSource && MediaSource.isTypeSupported(videoOnly)) return videoOnly;
+    if (MS && MS.isTypeSupported(videoOnly)) return videoOnly;
     return 'video/mp4; codecs="avc1.4d002a"';
   }
 
@@ -754,8 +763,9 @@
 
     setOverlay(`${window.CctvI18n.t("Загрузка записи с", "Loading recording from")} ${secToHMS(targetSec)}...`);
 
-    // Fallback to direct <video src> only if MediaSource is unavailable
-    if (!window.MediaSource) {
+    // Fallback to direct <video src> only if both MediaSource and iOS ManagedMediaSource are unavailable
+    const MS = window.MediaSource || window.ManagedMediaSource;
+    if (!MS) {
       video.src = url;
       video.playbackRate = arch.speed;
       video.load();
@@ -804,7 +814,10 @@
       }
 
       const mime = detectMp4Mime(initBuf);
-      const ms = new MediaSource();
+      const ms = new MS();
+      if (MS === window.ManagedMediaSource) {
+        video.disableRemotePlayback = true;
+      }
       const objUrl = URL.createObjectURL(ms);
       arch.objectUrl = objUrl;
       video.src = objUrl;

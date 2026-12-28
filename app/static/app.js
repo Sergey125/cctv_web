@@ -838,8 +838,45 @@
     );
   });
 
+  // ---------- Mobile Camera Drawer (Live & Archive) ----------
+  function closeMobileDrawers() {
+    const liveSb = $("#live-cam-sidebar");
+    const archSb = $("#archive-cam-sidebar");
+    const bd = $("#mobile-sidebar-backdrop");
+    if (liveSb) liveSb.classList.remove("mobile-open");
+    if (archSb) archSb.classList.remove("mobile-open");
+    if (bd) bd.classList.add("hidden");
+  }
+
+  function toggleMobileDrawer(sidebarSelector) {
+    const sb = $(sidebarSelector);
+    const bd = $("#mobile-sidebar-backdrop");
+    if (!sb) return;
+    const willOpen = !sb.classList.contains("mobile-open");
+    closeMobileDrawers();
+    if (willOpen) {
+      sb.classList.add("mobile-open");
+      if (bd) bd.classList.remove("hidden");
+    }
+  }
+
+  const mobLiveBtn = $("#btn-mobile-live-cams");
+  if (mobLiveBtn) mobLiveBtn.addEventListener("click", () => toggleMobileDrawer("#live-cam-sidebar"));
+  const mobLiveClose = $("#btn-mobile-live-close");
+  if (mobLiveClose) mobLiveClose.addEventListener("click", closeMobileDrawers);
+  const mobArchBtn = $("#btn-mobile-arch-cams");
+  if (mobArchBtn) mobArchBtn.addEventListener("click", () => toggleMobileDrawer("#archive-cam-sidebar"));
+  const mobArchClose = $("#btn-mobile-arch-close");
+  if (mobArchClose) mobArchClose.addEventListener("click", closeMobileDrawers);
+  const mobBd = $("#mobile-sidebar-backdrop");
+  if (mobBd) mobBd.addEventListener("click", closeMobileDrawers);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMobileDrawers();
+  });
+
   // ---------- Navigation ----------
   function clearBgPauseState() {
+    closeMobileDrawers();
     if (state.bgPauseTimer) {
       clearTimeout(state.bgPauseTimer);
       state.bgPauseTimer = null;
@@ -1420,6 +1457,7 @@
         state.selectedSlot = idx;
       }
       renderAllLive();
+      if (window.innerWidth <= 760 && slot.playing) closeMobileDrawers();
       return;
     }
     // Not in grid yet -> put into selected slot (if empty) or first empty slot on current page
@@ -1435,6 +1473,7 @@
       }
     }
     assignCameraToSlot(camId, target, true);
+    if (window.innerWidth <= 760) closeMobileDrawers();
   }
 
   function renderAllLive() {
@@ -1453,7 +1492,10 @@
     $("#btn-page-next").disabled = state.page >= pages - 1;
 
     const playingCount = state.slots.filter((s) => s && s.playing).length;
-    $("#active-streams-count").textContent = `${window.CctvI18n.t("Активно:", "Active:")} ${playingCount}`;
+    const activeTxt = `${window.CctvI18n.t("Активно:", "Active:")} ${playingCount}`;
+    $("#active-streams-count").textContent = activeTxt;
+    const mobAct = $("#mobile-active-count");
+    if (mobAct) mobAct.textContent = activeTxt;
   }
 
   function startRecorderCameras(recName, quality) {
@@ -3352,13 +3394,13 @@
 
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td>${cam.id}</td>
-        <td>${recCellHtml}</td>
-        <td><b>${esc(cam.name)}</b></td>
-        <td>${aliasesHtml}</td>
-        <td>#${cam.channel}</td>
-        <td>${cam.enabled ? window.CctvI18n.t("<span class=\"badge green\">Вкл</span>", "<span class=\"badge green\">On</span>") : window.CctvI18n.t("<span class=\"badge gray\">Выкл</span>", "<span class=\"badge gray\">Off</span>")}</td>
-        <td>
+        <td data-label="ID">${cam.id}</td>
+        <td data-label="${esc(window.CctvI18n.t("Регистратор", "Recorder"))}">${recCellHtml}</td>
+        <td class="td-primary" data-label="${esc(window.CctvI18n.t("Название", "Name"))}"><b>${esc(cam.name)}</b></td>
+        <td data-label="${esc(window.CctvI18n.t("Личные названия", "Personal names"))}">${aliasesHtml}</td>
+        <td data-label="${esc(window.CctvI18n.t("Канал", "Channel"))}">#${cam.channel}</td>
+        <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}">${cam.enabled ? window.CctvI18n.t("<span class=\"badge green\">Вкл</span>", "<span class=\"badge green\">On</span>") : window.CctvI18n.t("<span class=\"badge gray\">Выкл</span>", "<span class=\"badge gray\">Off</span>")}</td>
+        <td class="td-actions">
           <button class="btn small btn-edit">${window.CctvI18n.t("Изменить", "Edit")}</button>
           <button class="btn small danger btn-del">${window.CctvI18n.t("Удалить", "Delete")}</button>
         </td>
@@ -4225,13 +4267,13 @@
 
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td><b>${esc(u.username)}</b></td>
-        <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
-        <td>${roleCell}</td>
-        <td>${activityCell}</td>
-        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${statsBadge} ${renBadge} ${ttlBadge}</td>
-        <td>${accessText}</td>
-        <td>
+        <td class="td-primary" data-label="${esc(window.CctvI18n.t("Логин", "Username"))}"><b>${esc(u.username)}</b></td>
+        <td data-label="${esc(window.CctvI18n.t("Имя", "Name"))}">${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
+        <td data-label="${esc(window.CctvI18n.t("Роль", "Role"))}">${roleCell}</td>
+        <td data-label="${esc(window.CctvI18n.t("Активность", "Activity"))}">${activityCell}</td>
+        <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}"><div class="td-badges-wrap">${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${statsBadge} ${renBadge} ${ttlBadge}</div></td>
+        <td data-label="${esc(window.CctvI18n.t("Камеры", "Cameras"))}"><div class="td-badges-wrap">${accessText}</div></td>
+        <td class="td-actions">
           <button class="btn small btn-edit">${window.CctvI18n.t("Права / Изменить", "Permissions / Edit")}</button>
           ${u.id !== state.user.id ? `<button class="btn small btn-revoke" title="${window.CctvI18n.t("Завершить все активные сессии пользователя", "Revoke all active sessions for this user")}">${window.CctvI18n.t("Выгнать", "Kick")}</button>` : ""}
           ${u.id !== state.user.id ? window.CctvI18n.t("<button class=\"btn small danger btn-del\">Удалить</button>", "<button class=\"btn small danger btn-del\">Delete</button>") : ""}
@@ -4405,13 +4447,13 @@
             : window.CctvI18n.t("Ошибка", "Fail");
         const tr = document.createElement("tr");
         tr.innerHTML = `
-          <td style="white-space:nowrap;font-variant-numeric:tabular-nums">${esc(fmtLocalDateTime(ev.ts, true))}</td>
-          <td><b>${ev.username ? esc(ev.username) : '<span class="muted">—</span>'}</b></td>
-          <td style="font-variant-numeric:tabular-nums">${esc(ev.ip || "—")}</td>
-          <td>${esc(actLabel)}</td>
-          <td>${esc(ev.target || "—")}</td>
-          <td><span class="badge ${stCls}">${esc(stText)}</span></td>
-          <td class="audit-detail-cell" title="${esc(ev.detail || "")}">${esc(ev.detail || "—")}</td>
+          <td class="td-primary" data-label="${esc(window.CctvI18n.t("Время", "Time"))}" style="white-space:nowrap;font-variant-numeric:tabular-nums">${esc(fmtLocalDateTime(ev.ts, true))}</td>
+          <td data-label="${esc(window.CctvI18n.t("Пользователь", "User"))}"><b>${ev.username ? esc(ev.username) : '<span class="muted">—</span>'}</b></td>
+          <td data-label="IP" style="font-variant-numeric:tabular-nums">${esc(ev.ip || "—")}</td>
+          <td data-label="${esc(window.CctvI18n.t("Событие", "Event"))}">${esc(actLabel)}</td>
+          <td data-label="${esc(window.CctvI18n.t("Объект", "Target"))}">${esc(ev.target || "—")}</td>
+          <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}"><span class="badge ${stCls}">${esc(stText)}</span></td>
+          <td class="audit-detail-cell" data-label="${esc(window.CctvI18n.t("Детали", "Details"))}" title="${esc(ev.detail || "")}">${esc(ev.detail || "—")}</td>
         `;
         tbody.appendChild(tr);
       }

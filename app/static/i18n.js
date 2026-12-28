@@ -64,6 +64,7 @@
   "Активно: 0": "Active: 0",
   "Очистить все ячейки": "Clear all cells",
   "Очистить": "Clear",
+  "☰ Камеры": "☰ Cameras",
   "Камеры архива": "Archive cameras",
   "Прямой просмотр с регистратора": "Direct playback from recorder",
   "⬇ Выгрузить по датам": "⬇ Export by dates",

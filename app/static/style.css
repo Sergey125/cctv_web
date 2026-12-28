@@ -795,10 +795,22 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
 }
 .admin-tabs {
   display: flex;
+  align-items: center;
   gap: 8px;
   border-bottom: 1px solid var(--border);
   padding-bottom: 12px;
   margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+.admin-tabs-nav {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.admin-tabs-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
   flex-wrap: wrap;
 }
 .tab-btn {
@@ -823,7 +835,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
 
 .card-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 14px;
 }
 .rec-card {
@@ -2390,6 +2402,35 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   font-variant-numeric: tabular-nums;
 }
 
+.sidebar-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.sidebar-top-row select {
+  flex: 1;
+  min-width: 0;
+}
+.mobile-drawer-bar,
+.mobile-only-btn,
+.mobile-sidebar-close {
+  display: none;
+}
+.mobile-sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.58);
+  z-index: 940;
+}
+.td-badges-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
 /* Touch devices: show camera hover controls when a cell is tapped/selected */
 @media (hover: none) {
   .grid-cell.selected .cell-hover-bar {
@@ -2399,92 +2440,534 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   }
 }
 
-/* Keep the interface language selector, server gauges and controls comfortable on phones. */
+/* ===== Comprehensive Mobile & Tablet Experience (Live, Archive, Admin) ===== */
 @media (max-width: 760px) {
-  .topbar {
-    height: auto;
-    min-height: 46px;
-    flex-wrap: wrap;
-    padding: 6px 10px;
-    gap: 6px;
+  /* Prevent iOS Safari zoom on input focus */
+  input[type="text"],
+  input[type="password"],
+  input[type="number"],
+  input[type="date"],
+  input[type="time"],
+  select,
+  textarea {
+    font-size: 16px;
   }
 
-  .topbar-left, .topbar-right {
-    min-width: 0;
-    flex-wrap: wrap;
+  /* Clean 2-row Topbar: Row 1 = Brand + Gauges + Logout; Row 2 = Full-width Nav Tabs */
+  .topbar {
+    height: auto;
+    min-height: 44px;
+    padding: 6px 10px;
     gap: 6px;
+    flex-wrap: wrap;
+  }
+  .topbar-left {
+    display: contents;
+  }
+  .brand {
+    order: 1;
+    font-size: 14px;
+    gap: 6px !important;
+  }
+  #app-version-badge,
+  #live-clock,
+  #current-user-label {
+    display: none;
+  }
+  .topbar-right {
+    order: 2;
+    margin-left: auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .nav-tabs {
+    order: 3;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .nav-btn {
+    padding: 8px 6px;
+    font-size: 13px;
+    font-weight: 600;
+    text-align: center;
+    min-height: 36px;
   }
 
   .srv-gauges-bar {
-    gap: 6px;
+    gap: 5px;
     padding: 2px 7px;
     height: 28px;
   }
-
   .srv-ring {
-    width: 24px;
-    height: 24px;
+    width: 23px;
+    height: 23px;
   }
-
   .srv-gauge-val {
-    width: 24px;
-    font-size: 8px;
+    width: 23px;
+    font-size: 7.5px;
   }
-
   .srv-gauge-lbl {
     display: none;
   }
-
   .srv-net-text {
-    min-width: 46px;
-    font-size: 9.5px;
+    min-width: 42px;
+    font-size: 9px;
   }
 
-  .grid-bottom-bar {
-    flex-wrap: wrap;
+  /* Slide-over Camera Drawer for Live & Archive (gives full screen to video!) */
+  .mobile-drawer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .mobile-only-btn,
+  .mobile-sidebar-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mobile-sidebar-close {
+    width: 34px;
+    height: 34px;
+    font-size: 20px;
+    flex-shrink: 0;
+  }
+
+  .live-layout {
+    flex-direction: column;
+    position: relative;
+  }
+  #live-cam-sidebar,
+  #archive-cam-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(86vw, 330px);
+    max-height: none;
+    height: 100dvh;
+    z-index: 950;
+    transform: translateX(-105%);
+    transition: transform 0.22s ease;
+    border-right: 1px solid var(--border);
+    border-bottom: none;
+    box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
+  }
+  #live-cam-sidebar.mobile-open,
+  #archive-cam-sidebar.mobile-open {
+    transform: translateX(0);
+  }
+  #live-cam-sidebar .sidebar-cam-item,
+  #archive-cam-sidebar .arch-cam-item {
+    min-height: 40px;
+    padding: 8px 10px;
+  }
+  #live-cam-sidebar .sidebar-bottom {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 10px;
+  }
+  #live-cam-sidebar .sidebar-bottom .btn {
+    min-height: 36px;
+  }
+
+  /* Live Grid Bottom Bar */
+  .grid-bar {
     height: auto;
     padding: 6px 8px;
     gap: 6px;
+    flex-wrap: wrap;
+    justify-content: space-between;
   }
-
-  .table-wrap {
-    -webkit-overflow-scrolling: touch;
+  .grid-bar-left,
+  .grid-bar-center,
+  .grid-bar-right {
+    flex-wrap: wrap;
+    gap: 5px;
   }
-}
-
-@media (max-width: 600px) {
-  #live-clock {
+  .grid-bar-left > .muted,
+  #active-streams-count {
     display: none;
   }
-
-  .brand {
-    font-size: 14px;
+  #grid-selector button[data-size="4"],
+  #grid-selector button[data-size="5"],
+  #grid-selector button[data-size="6"] {
+    display: none;
   }
-
-  .nav-btn {
-    padding: 5px 9px;
+  .grid-bar .btn.small,
+  .grid-bar .bar-select {
+    min-height: 34px;
     font-size: 12.5px;
   }
+  .hover-btn {
+    min-width: 34px;
+    min-height: 30px;
+  }
+  .cell-footer {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 28px;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .cell-title-group {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .cell-controls {
+    width: 100%;
+    justify-content: space-between;
+    gap: 3px;
+  }
+  .cam-ctrl-btn {
+    flex: 1 1 auto;
+    min-width: 24px;
+    min-height: 26px;
+    padding: 2px 4px;
+    font-size: 11px;
+  }
 
-  .form-row {
-    grid-template-columns: 1fr;
+  /* Archive Mobile Polish */
+  .archive-layout {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .archive-stage-header {
+    padding: 8px 10px;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .archive-video-wrap {
+    min-height: 220px;
+    max-height: 44vh;
+  }
+  .archive-controls-bar {
+    padding: 8px;
+    gap: 8px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .arch-ctrl-group {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .arch-ctrl-group .btn.small {
+    min-height: 36px;
+    padding: 5px 10px;
+  }
+  .archive-rail {
+    width: 100%;
+    height: auto;
+    min-height: 440px;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+  .arch-timeline-scroll {
+    min-height: 280px;
+    max-height: 380px;
+  }
+
+  /* ===== Admin Panel & Settings Mobile Overhaul ===== */
+  .view-section {
+    padding: 10px 10px 28px;
+  }
+  .personal-settings-card {
+    padding: 12px;
+  }
+  .personal-settings-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .setting-control {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .setting-control .lang-switch {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .setting-control .lang-opt {
+    min-height: 38px;
+    text-align: center;
+  }
+  .setting-control .btn {
+    width: 100%;
+    min-height: 40px;
+  }
+  .admin-version-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .admin-version-bar .btn {
+    width: 100%;
+    min-height: 36px;
+  }
+
+  /* Admin Tabs: all 5 tabs visible cleanly in a 2-row flex grid + clean utility buttons below */
+  .admin-tabs {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+  }
+  .admin-tabs-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .admin-tabs-nav .tab-btn {
+    flex: 1 1 auto;
+    text-align: center;
+    padding: 8px 10px;
+    min-height: 38px;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .admin-tabs-actions {
+    margin-left: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .admin-tabs-actions .btn.small {
+    flex: 1 1 calc(50% - 4px);
+    min-height: 36px;
+    padding: 6px 8px;
+    font-size: 12px;
+    text-align: center;
+    white-space: normal;
+    line-height: 1.2;
+  }
+
+  /* Panel Headers */
+  .panel-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .panel-header h2 {
+    font-size: 16.5px;
+  }
+  .panel-header > .btn,
+  .panel-header > div {
+    width: 100%;
+    display: flex;
     gap: 8px;
   }
+  .panel-header > div > .btn,
+  .panel-header > .btn {
+    flex: 1;
+    min-height: 40px;
+    justify-content: center;
+  }
 
+  /* Cards (Recorders, Roles, Security Status) */
+  .card-list,
+  .sec-status-grid,
+  .role-picker-grid,
   .perm-switch-grid {
     grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .rec-card {
+    padding: 13px;
+  }
+  .rec-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .rec-actions .btn.small {
+    min-height: 38px;
+    font-size: 12.5px;
+    justify-content: center;
+  }
+  .sec-online-strip {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 6px;
   }
 
+  /* ===== Responsive Mobile Card Tables (Cameras, Users, Security Audit Log) ===== */
+  .table-wrap {
+    background: transparent;
+    border: none;
+    overflow: visible;
+  }
+  .data-table,
+  .data-table tbody {
+    display: block;
+    width: 100%;
+  }
+  .data-table thead {
+    display: none;
+  }
+  .data-table tr {
+    display: block;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .data-table td {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    text-align: right;
+    font-size: 13px;
+    word-break: break-word;
+  }
+  .data-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    color: var(--muted);
+    text-align: left;
+    flex-shrink: 0;
+    padding-top: 2px;
+    max-width: 42%;
+  }
+  .data-table td.td-primary {
+    font-size: 14.5px;
+    padding-top: 2px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .data-table td.td-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 10px;
+    padding-bottom: 2px;
+    border-bottom: none;
+    justify-content: stretch;
+  }
+  .data-table td.td-actions::before {
+    display: none;
+  }
+  .data-table td.td-actions .btn.small {
+    flex: 1 1 auto;
+    min-height: 38px;
+    font-size: 13px;
+    text-align: center;
+  }
+  .data-table td[colspan] {
+    display: block;
+    text-align: center;
+    border-bottom: none;
+    padding: 16px 8px;
+  }
+  .data-table td[colspan]::before {
+    display: none;
+  }
+  .data-table .td-badges-wrap {
+    justify-content: flex-end;
+  }
+  .data-table .user-activity-cell {
+    align-items: flex-end;
+  }
+  .data-table .audit-detail-cell {
+    max-width: none;
+    white-space: normal;
+  }
+
+  /* Camera Permission Matrix in Role/User Modals */
+  .perm-matrix-master {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .perm-group-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+  .perm-matrix-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px;
+    border-color: rgba(255, 255, 255, 0.05);
+    margin-bottom: 4px;
+  }
+  .perm-matrix-cols {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    width: 100%;
+  }
+  .perm-pill-cb {
+    justify-content: center;
+    padding: 6px 4px;
+    min-height: 34px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  /* Bottom-Sheet Modals on Mobile */
+  .form-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
   .modal-backdrop {
-    padding: 10px;
+    padding: 0;
+    align-items: flex-end;
   }
-
-  .modal-box {
+  .modal-box,
+  .modal-box.modal-wide {
+    max-width: 100%;
+    width: 100%;
     max-height: 92dvh;
+    border-radius: 14px 14px 0 0;
+    border-bottom: none;
   }
-
-  .hover-btn, .cam-ctrl-btn {
-    min-width: 30px;
-    min-height: 28px;
+  .modal-header {
+    padding: 12px 14px;
+  }
+  .modal-body {
+    padding: 14px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .modal-actions {
+    position: sticky;
+    bottom: -14px;
+    background: var(--surface);
+    padding: 10px 0 6px;
+    margin-top: 14px;
+    border-top: 1px solid var(--border);
+  }
+  .modal-actions .btn {
+    flex: 1;
+    min-height: 42px;
+    font-size: 14px;
+  }
+  .toast {
+    left: 12px;
+    right: 12px;
+    bottom: 16px;
+    text-align: center;
   }
 }
