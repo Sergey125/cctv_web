@@ -264,6 +264,7 @@ def init_db():
                 allow_archive INTEGER NOT NULL DEFAULT 0,
                 allow_archive_download INTEGER NOT NULL DEFAULT 0,
                 allow_audit_log INTEGER NOT NULL DEFAULT 0,
+                allow_server_stats INTEGER NOT NULL DEFAULT 0,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -290,6 +291,7 @@ def init_db():
                 allow_archive INTEGER NOT NULL DEFAULT 0,
                 allow_archive_download INTEGER NOT NULL DEFAULT 0,
                 allow_audit_log INTEGER NOT NULL DEFAULT 0,
+                allow_server_stats INTEGER NOT NULL DEFAULT 0,
                 archive_override INTEGER DEFAULT NULL,
                 session_ttl_minutes INTEGER NOT NULL DEFAULT 10080,
                 session_ttl_override INTEGER DEFAULT NULL,
@@ -413,6 +415,8 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         if "allow_audit_log" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN allow_audit_log INTEGER NOT NULL DEFAULT 0")
+        if "allow_server_stats" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN allow_server_stats INTEGER NOT NULL DEFAULT 0")
 
         role_cols = {r[1] for r in conn.execute("PRAGMA table_info(roles)").fetchall()}
         if "session_ttl_minutes" not in role_cols:
@@ -425,6 +429,8 @@ def init_db():
         if "allow_audit_log" not in role_cols:
             conn.execute("ALTER TABLE roles ADD COLUMN allow_audit_log INTEGER NOT NULL DEFAULT 0")
             added_role_audit_col = True
+        if "allow_server_stats" not in role_cols:
+            conn.execute("ALTER TABLE roles ADD COLUMN allow_server_stats INTEGER NOT NULL DEFAULT 0")
 
         rec_cols = {r[1] for r in conn.execute("PRAGMA table_info(recorders)").fetchall()}
         if "archive_support" not in rec_cols:
@@ -476,33 +482,33 @@ def init_db():
                 (
                     "Наблюдатель (SD)",
                     "Только живой просмотр в SD, локальная сетка у себя, без архива",
-                    0, 0, 1, "none", 0, 0, 0, 480,
+                    0, 0, 1, "none", 0, 0, 0, 0, 480,
                 ),
                 (
                     "Охрана (HD + Архив)",
                     "Просмотр в HD и доступ к архиву без скачивания MP4, сетка только у себя",
-                    1, 0, 1, "none", 1, 0, 0, 720,
+                    1, 0, 1, "none", 1, 0, 0, 0, 720,
                 ),
                 (
                     "Руководитель (Полный + MP4)",
                     "HD, просмотр и экспорт архива в MP4, общая сетка, личные названия камер",
-                    1, 1, 1, "personal", 1, 1, 0, 0,
+                    1, 1, 1, "personal", 1, 1, 0, 0, 0,
                 ),
                 (
                     "Служба безопасности (Аудит)",
-                    "HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)",
-                    1, 0, 1, "none", 1, 1, 1, 720,
+                    "HD, просмотр и экспорт архива, доступ к журналу безопасности, нагрузке сервера и онлайн-активности (без изменения настроек)",
+                    1, 0, 1, "none", 1, 1, 1, 1, 720,
                 ),
             ]
-            for (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, ttl) in starter_roles:
+            for (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, a_st, ttl) in starter_roles:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO roles
                         (name, description, allow_hd, allow_reorder, allow_fullscreen,
-                         rename_mode, allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         rename_mode, allow_archive, allow_archive_download, allow_audit_log, allow_server_stats, session_ttl_minutes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, ttl),
+                    (r_name, r_desc, a_hd, a_re, a_fs, r_mod, a_ar, a_dl, a_au, a_st, ttl),
                 )
         elif added_role_audit_col:
             # Automatically add the ready-made Security Auditor starter role when upgrading existing DBs
@@ -510,12 +516,12 @@ def init_db():
                 """
                 INSERT OR IGNORE INTO roles
                     (name, description, allow_hd, allow_reorder, allow_fullscreen,
-                     rename_mode, allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes)
-                VALUES (?, ?, 1, 0, 1, 'none', 1, 1, 1, 720)
+                     rename_mode, allow_archive, allow_archive_download, allow_audit_log, allow_server_stats, session_ttl_minutes)
+                VALUES (?, ?, 1, 0, 1, 'none', 1, 1, 1, 1, 720)
                 """,
                 (
                     "Служба безопасности (Аудит)",
-                    "HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)",
+                    "HD, просмотр и экспорт архива, доступ к журналу безопасности, нагрузке сервера и онлайн-активности (без изменения настроек)",
                 ),
             )
 

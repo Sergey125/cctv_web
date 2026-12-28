@@ -141,8 +141,18 @@
   }
 
   let modalOnClose = null;
+  let modalLocked = false;
+
+  function setModalLocked(locked) {
+    modalLocked = Boolean(locked);
+    const closeBtn = $("#modal-close");
+    if (closeBtn) closeBtn.disabled = modalLocked;
+  }
 
   function openModal(title, html, onReady, opts = {}) {
+    modalLocked = false;
+    const closeBtn = $("#modal-close");
+    if (closeBtn) closeBtn.disabled = false;
     if (modalOnClose) {
       const prev = modalOnClose;
       modalOnClose = null;
@@ -156,7 +166,11 @@
     if (onReady) onReady($("#modal-body"));
   }
 
-  function closeModal() {
+  function closeModal(force = false) {
+    if (modalLocked && !force) return;
+    modalLocked = false;
+    const closeBtn = $("#modal-close");
+    if (closeBtn) closeBtn.disabled = false;
     if (modalOnClose) {
       const fn = modalOnClose;
       modalOnClose = null;
@@ -167,9 +181,9 @@
     $(".modal-box").classList.remove("modal-wide");
   }
 
-  $("#modal-close").addEventListener("click", closeModal);
+  $("#modal-close").addEventListener("click", () => closeModal(false));
   $("#modal-backdrop").addEventListener("click", (e) => {
-    if (e.target === $("#modal-backdrop")) closeModal();
+    if (e.target === $("#modal-backdrop")) closeModal(false);
   });
 
   // ---------- Persistence for user's slot arrangement & views (Server SQLite + localStorage mirror) ----------
@@ -288,6 +302,7 @@
   // ---------- Auth & Init ----------
   function showSetup() {
     clearBgPauseState();
+    stopServerMetrics();
     destroyAllPlayers();
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
@@ -299,6 +314,7 @@
 
   function showLogin() {
     clearBgPauseState();
+    stopServerMetrics();
     destroyAllPlayers();
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
@@ -319,6 +335,262 @@
 
   function canViewAudit() {
     return Boolean(state.user && (state.user.role === "admin" || state.user.allow_audit_log));
+  }
+
+  function canViewServerStats() {
+    return Boolean(state.user && (state.user.role === "admin" || state.user.allow_server_stats));
+  }
+
+  // ---------- Topbar Live Server Load Circular Gauges ----------
+  const SRV_RING_C = 2 * Math.PI * 14.5; // ~91.11
+  const SRV_RING_LG_C = 2 * Math.PI * 32; // ~201.06
+  let srvMetricsTimer = null;
+  let srvMetricsModalUpdater = null;
+  let srvLastMetrics = null;
+
+  function metricLevelClass(pct) {
+    const v = Number(pct) || 0;
+    if (v >= 88) return "lvl-crit";
+    if (v >= 72) return "lvl-warn";
+    if (v >= 45) return "lvl-mid";
+    return "lvl-ok";
+  }
+
+  function fmtNetCompact(bytesPerSec) {
+    const bits = Math.max(0, Number(bytesPerSec) || 0) * 8;
+    if (bits >= 1_000_000_000) return `${(bits / 1_000_000_000).toFixed(1)}${window.CctvI18n.t("Г", "G")}`;
+    if (bits >= 1_000_000) return `${(bits / 1_000_000).toFixed(1)}${window.CctvI18n.t("М", "M")}`;
+    if (bits >= 1_000) return `${Math.round(bits / 1_000)}${window.CctvI18n.t("К", "K")}`;
+    return `0${window.CctvI18n.t("К", "K")}`;
+  }
+
+  function fmtNetFull(bytesPerSec) {
+    const bps = Math.max(0, Number(bytesPerSec) || 0);
+    const bits = bps * 8;
+    if (bits >= 1_000_000) {
+      return `${(bits / 1_000_000).toFixed(2)} ${window.CctvI18n.t("Мбит/с", "Mbps")}`;
+    }
+    if (bits >= 1_000) {
+      return `${Math.round(bits / 1_000)} ${window.CctvI18n.t("Кбит/с", "Kbps")}`;
+    }
+    return `0 ${window.CctvI18n.t("Кбит/с", "Kbps")}`;
+  }
+
+  function fmtRamGb(mb) {
+    const n = Number(mb) || 0;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} ${window.CctvI18n.t("ГБ", "GB")}`;
+    return `${n} ${window.CctvI18n.t("МБ", "MB")}`;
+  }
+
+  function fmtUptimeShort(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}${window.CctvI18n.t("д", "d")} ${h}${window.CctvI18n.t("ч", "h")} ${m}${window.CctvI18n.t("м", "m")}`;
+    if (h > 0) return `${h}${window.CctvI18n.t("ч", "h")} ${m}${window.CctvI18n.t("м", "m")}`;
+    return `${m}${window.CctvI18n.t("м", "m")}`;
+  }
+
+  function applyRingArc(circleEl, pct, circumference) {
+    if (!circleEl) return;
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    circleEl.style.strokeDasharray = circumference.toFixed(2);
+    circleEl.style.strokeDashoffset = (circumference * (1 - clamped / 100)).toFixed(2);
+  }
+
+  function renderTopbarServerMetrics(m) {
+    if (!m) return;
+    srvLastMetrics = m;
+    const bar = $("#server-metrics-bar");
+    if (!bar) return;
+
+    const cpuPct = Math.round(Number(m.cpu_percent) || 0);
+    const ramPct = Math.round(Number(m.ram_percent) || 0);
+    const totalBps = (Number(m.net_rx_bps) || 0) + (Number(m.net_tx_bps) || 0);
+    const totalMbps = (totalBps * 8) / 1_000_000;
+    // Visual fill for network circle: smooth 0..100% mapped against 100 Mbps link scale
+    const netPct = totalBps > 0 ? Math.max(6, Math.min(100, Math.round(totalMbps))) : 0;
+
+    const cpuItem = $("#srv-g-cpu");
+    const ramItem = $("#srv-g-ram");
+    const netItem = $("#srv-g-net");
+    if (cpuItem) cpuItem.className = `srv-gauge-item ${metricLevelClass(cpuPct)}`;
+    if (ramItem) ramItem.className = `srv-gauge-item ${metricLevelClass(ramPct)}`;
+    if (netItem) netItem.className = `srv-gauge-item srv-gauge-net ${metricLevelClass(netPct)}`;
+
+    applyRingArc($("#srv-ring-cpu"), cpuPct, SRV_RING_C);
+    applyRingArc($("#srv-ring-ram"), ramPct, SRV_RING_C);
+    applyRingArc($("#srv-ring-net"), netPct, SRV_RING_C);
+
+    const cpuVal = $("#srv-val-cpu");
+    const ramVal = $("#srv-val-ram");
+    const rxVal = $("#srv-val-net-rx");
+    const txVal = $("#srv-val-net-tx");
+    if (cpuVal) cpuVal.textContent = `${cpuPct}%`;
+    if (ramVal) ramVal.textContent = `${ramPct}%`;
+    if (rxVal) rxVal.textContent = `↓ ${fmtNetCompact(m.net_rx_bps)}`;
+    if (txVal) txVal.textContent = `↑ ${fmtNetCompact(m.net_tx_bps)}`;
+
+    bar.title = [
+      `${window.CctvI18n.t("ЦП:", "CPU:")} ${m.cpu_percent}% (${m.cpu_cores} ${window.CctvI18n.t("яд.", "cores")}, LA ${m.load_1m})`,
+      `${window.CctvI18n.t("ОЗУ:", "RAM:")} ${fmtRamGb(m.ram_used_mb)} / ${fmtRamGb(m.ram_total_mb)} (${m.ram_percent}%)`,
+      `${window.CctvI18n.t("Сеть:", "Network:")} ↓ ${fmtNetFull(m.net_rx_bps)} · ↑ ${fmtNetFull(m.net_tx_bps)}`,
+      `${window.CctvI18n.t("Активных потоков:", "Active streams:")} ${m.active_streams || 0}`,
+      window.CctvI18n.t("Нажмите для подробностей", "Click for details"),
+    ].join("\n");
+
+    if (typeof srvMetricsModalUpdater === "function") {
+      try { srvMetricsModalUpdater(m); } catch {}
+    }
+  }
+
+  async function refreshServerMetrics() {
+    if (!canViewServerStats() || document.hidden) return;
+    try {
+      const m = await api("/api/system/metrics");
+      renderTopbarServerMetrics(m);
+    } catch {}
+  }
+
+  function startServerMetrics() {
+    stopServerMetrics();
+    const bar = $("#server-metrics-bar");
+    if (!canViewServerStats()) {
+      if (bar) bar.classList.add("hidden");
+      return;
+    }
+    if (bar) bar.classList.remove("hidden");
+    refreshServerMetrics();
+    srvMetricsTimer = setInterval(() => {
+      if (!document.hidden && canViewServerStats()) {
+        refreshServerMetrics();
+      }
+    }, 3000);
+  }
+
+  function stopServerMetrics() {
+    if (srvMetricsTimer) {
+      clearInterval(srvMetricsTimer);
+      srvMetricsTimer = null;
+    }
+    srvMetricsModalUpdater = null;
+    const bar = $("#server-metrics-bar");
+    if (bar) bar.classList.add("hidden");
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && canViewServerStats()) {
+      refreshServerMetrics();
+    }
+  });
+
+  function openServerMetricsModal() {
+    if (!canViewServerStats()) return;
+    openModal(
+      window.CctvI18n.t("Нагрузка на сервер", "Server Load"),
+      `
+      <div class="srv-modal-grid">
+        <div class="srv-modal-card" id="srvm-card-cpu">
+          <div class="srv-ring-lg-wrap">
+            <svg class="srv-ring-lg" viewBox="0 0 74 74" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="37" cy="37" r="32"></circle>
+              <circle class="srv-ring-fg" id="srvm-ring-cpu" cx="37" cy="37" r="32"></circle>
+            </svg>
+            <span class="srv-ring-lg-val" id="srvm-val-cpu">--%</span>
+          </div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Процессор (ЦП)", "Processor (CPU)")}</div>
+          <div class="srv-modal-sub" id="srvm-sub-cpu">—</div>
+        </div>
+
+        <div class="srv-modal-card" id="srvm-card-ram">
+          <div class="srv-ring-lg-wrap">
+            <svg class="srv-ring-lg" viewBox="0 0 74 74" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="37" cy="37" r="32"></circle>
+              <circle class="srv-ring-fg" id="srvm-ring-ram" cx="37" cy="37" r="32"></circle>
+            </svg>
+            <span class="srv-ring-lg-val" id="srvm-val-ram">--%</span>
+          </div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Память (ОЗУ)", "Memory (RAM)")}</div>
+          <div class="srv-modal-sub" id="srvm-sub-ram">—</div>
+        </div>
+
+        <div class="srv-modal-card" id="srvm-card-net">
+          <div class="srv-ring-lg-wrap">
+            <svg class="srv-ring-lg" viewBox="0 0 74 74" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="37" cy="37" r="32"></circle>
+              <circle class="srv-ring-fg" id="srvm-ring-net" cx="37" cy="37" r="32"></circle>
+            </svg>
+            <span class="srv-ring-lg-val" id="srvm-val-net" style="font-size:12px">--</span>
+          </div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Сеть (контейнер)", "Network (server)")}</div>
+          <div class="srv-modal-sub" id="srvm-sub-net">—</div>
+        </div>
+      </div>
+
+      <div class="srv-modal-footer">
+        <span id="srvm-streams">${window.CctvI18n.t("Активных видеопотоков:", "Active video streams:")} —</span>
+        <span id="srvm-uptime">${window.CctvI18n.t("Аптайм:", "Uptime:")} —</span>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" id="srvm-close-btn">${window.CctvI18n.t("Закрыть", "Close")}</button>
+      </div>
+      `,
+      (body) => {
+        body.querySelector("#srvm-close-btn").onclick = () => closeModal(false);
+        const colorFor = (pct) => {
+          const v = Number(pct) || 0;
+          if (v >= 88) return "#ef4444";
+          if (v >= 72) return "#f59e0b";
+          if (v >= 45) return "#38bdf8";
+          return "#10b981";
+        };
+        const paint = (m) => {
+          if (!m) return;
+          const cpuPct = Number(m.cpu_percent) || 0;
+          const ramPct = Number(m.ram_percent) || 0;
+          const totalBps = (Number(m.net_rx_bps) || 0) + (Number(m.net_tx_bps) || 0);
+          const totalMbps = (totalBps * 8) / 1_000_000;
+          const netPct = totalBps > 0 ? Math.max(6, Math.min(100, Math.round(totalMbps))) : 0;
+
+          const rCpu = body.querySelector("#srvm-ring-cpu");
+          const rRam = body.querySelector("#srvm-ring-ram");
+          const rNet = body.querySelector("#srvm-ring-net");
+          if (rCpu) rCpu.style.stroke = colorFor(cpuPct);
+          if (rRam) rRam.style.stroke = colorFor(ramPct);
+          if (rNet) rNet.style.stroke = colorFor(netPct);
+          applyRingArc(rCpu, cpuPct, SRV_RING_LG_C);
+          applyRingArc(rRam, ramPct, SRV_RING_LG_C);
+          applyRingArc(rNet, netPct, SRV_RING_LG_C);
+
+          body.querySelector("#srvm-val-cpu").textContent = `${Math.round(cpuPct)}%`;
+          body.querySelector("#srvm-sub-cpu").textContent = `${m.cpu_cores} ${window.CctvI18n.t("ядер", "cores")} · LA ${m.load_1m} / ${m.load_5m}`;
+
+          body.querySelector("#srvm-val-ram").textContent = `${Math.round(ramPct)}%`;
+          body.querySelector("#srvm-sub-ram").textContent = `${fmtRamGb(m.ram_used_mb)} / ${fmtRamGb(m.ram_total_mb)}`;
+
+          body.querySelector("#srvm-val-net").textContent = fmtNetCompact(totalBps);
+          body.querySelector("#srvm-sub-net").textContent = `↓ ${fmtNetFull(m.net_rx_bps)}\n↑ ${fmtNetFull(m.net_tx_bps)}`;
+          body.querySelector("#srvm-sub-net").style.whiteSpace = "pre-line";
+
+          body.querySelector("#srvm-streams").textContent = `${window.CctvI18n.t("Активных видеопотоков:", "Active video streams:")} ${m.active_streams || 0}`;
+          body.querySelector("#srvm-uptime").textContent = `${window.CctvI18n.t("Аптайм:", "Uptime:")} ${fmtUptimeShort(m.uptime_sec)}`;
+        };
+        srvMetricsModalUpdater = paint;
+        if (srvLastMetrics) paint(srvLastMetrics);
+        refreshServerMetrics();
+      },
+      {
+        onClose: () => {
+          srvMetricsModalUpdater = null;
+        },
+      }
+    );
+  }
+
+  const srvMetricsBarBtn = $("#server-metrics-bar");
+  if (srvMetricsBarBtn) {
+    srvMetricsBarBtn.addEventListener("click", openServerMetricsModal);
   }
 
   function canSaveSharedGrid() {
@@ -360,6 +632,7 @@
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
     $("#btn-clear-grid").classList.toggle("hidden", !canReorder());
+    startServerMetrics();
     let initialView = "live";
     try {
       const savedView = sessionStorage.getItem("cctv_return_view");
@@ -426,29 +699,11 @@
     $("#setup-import-file").click();
   });
 
-  $("#setup-import-file").addEventListener("change", async (e) => {
+  $("#setup-import-file").addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
-    const errEl = $("#setup-error");
-    errEl.classList.add("hidden");
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (parsed.encrypted_with_passphrase) {
-        const pwd = prompt(window.CctvI18n.t("Этот файл бэкапа защищён паролем. Введите пароль:", "This backup is password-protected. Enter its password:"));
-        if (pwd === null) return;
-        parsed.backup_password = pwd;
-      }
-      const res = await api("/api/auth/setup-import", {
-        method: "POST",
-        body: JSON.stringify(parsed),
-      });
-      showLogin();
-      showToast(`${window.CctvI18n.t("Бэкап восстановлен (рег.", "Backup restored (recorders")} ${res.recorders}${window.CctvI18n.t(", кам.", ", cameras")} ${res.cameras}${window.CctvI18n.t(", польз.", ", users")} ${res.users}${window.CctvI18n.t("). Войдите под своей учётной записью.", "). Sign in with your account.")}`);
-    } catch (err) {
-      errEl.textContent = window.CctvI18n.t("Ошибка восстановления: ", "Restore failed: ") + window.CctvI18n.error(err.message);
-      errEl.classList.remove("hidden");
-    }
+    $("#setup-error").classList.add("hidden");
+    openBackupImportModal(file, "setup");
   });
 
   $("#login-form").addEventListener("submit", async (e) => {
@@ -2095,48 +2350,399 @@
     }
   });
 
+  function fmtFileSizeShort(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} ${window.CctvI18n.t("МБ", "MB")}`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} ${window.CctvI18n.t("КБ", "KB")}`;
+    return `${n} ${window.CctvI18n.t("Б", "B")}`;
+  }
+
+  function postJsonWithUploadProgress(url, payloadObj, onUploadPct) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0 && typeof onUploadPct === "function") {
+          onUploadPct(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data || {});
+        } else {
+          if (xhr.status === 401 && url.startsWith("/api/admin/")) {
+            showLogin();
+          }
+          reject(new Error((data && data.detail) || `${window.CctvI18n.t("Ошибка HTTP", "HTTP error")} ${xhr.status}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error(window.CctvI18n.t("Ошибка сети при отправке бэкапа", "Network error while uploading backup")));
+      xhr.ontimeout = () => reject(new Error(window.CctvI18n.t("Превышено время ожидания ответа сервера", "Server request timed out")));
+      xhr.send(JSON.stringify(payloadObj));
+    });
+  }
+
+  async function openBackupImportModal(file, mode = "admin") {
+    let parsed = null;
+    try {
+      const text = await file.text();
+      parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.users)) {
+        throw new Error(window.CctvI18n.t("Некорректный формат файла бэкапа", "Invalid backup file format"));
+      }
+    } catch (err) {
+      const msg = window.CctvI18n.t("Не удалось прочитать файл бэкапа: ", "Could not read backup file: ") + window.CctvI18n.error(err.message);
+      if (mode === "setup") {
+        const errEl = $("#setup-error");
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.classList.remove("hidden");
+        }
+      } else {
+        alert(msg);
+      }
+      return;
+    }
+
+    const isProtected = Boolean(parsed.encrypted_with_passphrase);
+    const recCnt = Array.isArray(parsed.recorders) ? parsed.recorders.length : 0;
+    const camCnt = Array.isArray(parsed.cameras) ? parsed.cameras.length : 0;
+    const roleCnt = Array.isArray(parsed.roles) ? parsed.roles.length : 0;
+    const userCnt = Array.isArray(parsed.users) ? parsed.users.length : 0;
+    const expAt = parsed.exported_at ? fmtLocalDateTime(parsed.exported_at, true) : "";
+    const endpoint = mode === "setup" ? "/api/auth/setup-import" : "/api/admin/import";
+
+    let stageTimer = null;
+    const stopTimer = () => {
+      if (stageTimer) {
+        clearInterval(stageTimer);
+        stageTimer = null;
+      }
+    };
+
+    openModal(
+      window.CctvI18n.t("Восстановление настроек из бэкапа", "Restore settings from backup"),
+      `
+      <div id="backup-import-form-wrap">
+        <div class="backup-summary-box">
+          <div class="backup-summary-top">
+            <span class="backup-summary-name" title="${esc(file.name)}">${esc(file.name)}</span>
+            <span class="badge ${isProtected ? "green" : "gray"}">${isProtected ? window.CctvI18n.t("🔒 Защищён паролем", "🔒 Password-protected") : window.CctvI18n.t("📄 Без пароля", "📄 No password")}</span>
+          </div>
+          <div class="backup-summary-meta">
+            <span>${fmtFileSizeShort(file.size)}</span>
+            ${expAt ? `<span>· ${esc(expAt)}</span>` : ""}
+          </div>
+          <div class="backup-summary-pills">
+            <span class="badge blue">${window.CctvI18n.t("Регистраторы:", "Recorders:")} ${recCnt}</span>
+            <span class="badge blue">${window.CctvI18n.t("Камеры:", "Cameras:")} ${camCnt}</span>
+            <span class="badge gray">${window.CctvI18n.t("Роли:", "Roles:")} ${roleCnt}</span>
+            <span class="badge gray">${window.CctvI18n.t("Пользователи:", "Users:")} ${userCnt}</span>
+          </div>
+        </div>
+
+        ${mode === "admin" ? `<div class="export-notice" style="margin:12px 0">${window.CctvI18n.t("Внимание: текущие регистраторы, камеры, роли и пользователи будут заменены данными из файла бэкапа.", "Warning: current recorders, cameras, roles and users will be replaced with data from this backup.")}</div>` : ""}
+
+        <form id="backup-import-form" style="margin-top:12px">
+          ${
+            isProtected
+              ? `<label>${window.CctvI18n.t("Пароль от файла бэкапа", "Backup password")}
+                   ${renderPasswordWrap("backup_password", `id="import-pass-input" autocomplete="current-password" required placeholder="${window.CctvI18n.t("Введите пароль бэкапа", "Enter backup password")}"`)}
+                 </label>`
+              : ""
+          }
+          <div id="import-form-error" class="error-msg hidden"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="cancel-import-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+            <button type="submit" class="btn primary" id="btn-run-backup-import">${window.CctvI18n.t("Восстановить настройки", "Restore settings")}</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="backup-import-progress-wrap" class="hidden">
+        <div class="export-progress-box">
+          <div class="export-progress-head">
+            <span id="imp-stage-title">${window.CctvI18n.t("Подготовка файла...", "Preparing file...")}</span>
+            <span id="imp-pct-badge" class="badge blue">10%</span>
+          </div>
+          <div class="export-progress-track">
+            <div class="export-progress-fill animated" id="imp-progress-bar" style="width:10%"></div>
+          </div>
+          <div class="export-progress-meta">
+            <span id="imp-stage-sub">${window.CctvI18n.t("Не закрывайте окно до завершения восстановления", "Please keep this window open until restore completes")}</span>
+            <span id="imp-elapsed">0 ${window.CctvI18n.t("с", "s")}</span>
+          </div>
+        </div>
+        <div class="modal-actions hidden" id="imp-done-actions">
+          <button type="button" class="btn primary" id="imp-btn-finish">${window.CctvI18n.t("Готово", "Done")}</button>
+        </div>
+      </div>
+      `,
+      (body) => {
+        body.querySelector("#cancel-import-modal").onclick = () => closeModal(true);
+        wirePasswordEyes(body);
+        const passInput = body.querySelector("#import-pass-input");
+        if (passInput) passInput.focus();
+
+        const formWrap = body.querySelector("#backup-import-form-wrap");
+        const progWrap = body.querySelector("#backup-import-progress-wrap");
+        const errEl = body.querySelector("#import-form-error");
+        const stageTitle = body.querySelector("#imp-stage-title");
+        const stageSub = body.querySelector("#imp-stage-sub");
+        const pctBadge = body.querySelector("#imp-pct-badge");
+        const progBar = body.querySelector("#imp-progress-bar");
+        const elapsedEl = body.querySelector("#imp-elapsed");
+        const doneActions = body.querySelector("#imp-done-actions");
+
+        const setProgress = (pct, title, sub) => {
+          const p = Math.max(0, Math.min(100, Math.round(pct)));
+          progBar.style.width = `${p}%`;
+          pctBadge.textContent = `${p}%`;
+          if (title) stageTitle.textContent = title;
+          if (sub) stageSub.textContent = sub;
+        };
+
+        body.querySelector("#backup-import-form").onsubmit = async (e) => {
+          e.preventDefault();
+          errEl.classList.add("hidden");
+          const payload = { ...parsed };
+          if (isProtected) {
+            const pwd = passInput ? passInput.value : "";
+            if (!pwd) {
+              errEl.textContent = window.CctvI18n.t("Введите пароль от файла бэкапа", "Enter the backup password");
+              errEl.classList.remove("hidden");
+              return;
+            }
+            payload.backup_password = pwd;
+          }
+
+          formWrap.classList.add("hidden");
+          progWrap.classList.remove("hidden");
+          doneActions.classList.add("hidden");
+          progBar.classList.add("animated");
+          pctBadge.className = "badge blue";
+          setModalLocked(true);
+
+          let curPct = 12;
+          const startedAt = Date.now();
+          setProgress(
+            curPct,
+            window.CctvI18n.t("Отправка файла на сервер...", "Uploading backup to server..."),
+            window.CctvI18n.t("Передача зашифрованных настроек...", "Transferring settings...")
+          );
+
+          let uploadDone = false;
+          stopTimer();
+          stageTimer = setInterval(() => {
+            const sec = Math.floor((Date.now() - startedAt) / 1000);
+            elapsedEl.textContent = `${sec} ${window.CctvI18n.t("с", "s")}`;
+            if (uploadDone && curPct < 94) {
+              curPct = Math.min(94, curPct + (curPct < 75 ? 4 : 1.5));
+              if (curPct < 76) {
+                setProgress(
+                  curPct,
+                  isProtected
+                    ? window.CctvI18n.t("Расшифровка и запись базы данных...", "Decrypting and restoring database...")
+                    : window.CctvI18n.t("Запись настроек в базу данных...", "Restoring settings into database..."),
+                  window.CctvI18n.t("Проверка и импорт регистраторов, камер, ролей и пользователей...", "Validating and importing recorders, cameras, roles and users...")
+                );
+              } else {
+                setProgress(
+                  curPct,
+                  window.CctvI18n.t("Синхронизация камер с go2rtc...", "Synchronizing cameras with go2rtc..."),
+                  window.CctvI18n.t("Применение потоков камер...", "Applying camera streams...")
+                );
+              }
+            }
+          }, 450);
+
+          try {
+            const res = await postJsonWithUploadProgress(endpoint, payload, (upPct) => {
+              const mapped = 12 + Math.round(upPct * 0.43); // 12% -> 55%
+              if (mapped > curPct) {
+                curPct = mapped;
+                setProgress(
+                  curPct,
+                  upPct < 100
+                    ? window.CctvI18n.t("Отправка файла на сервер...", "Uploading backup to server...")
+                    : (isProtected
+                        ? window.CctvI18n.t("Расшифровка и запись базы данных...", "Decrypting and restoring database...")
+                        : window.CctvI18n.t("Запись настроек в базу данных...", "Restoring settings into database...")),
+                  null
+                );
+              }
+              if (upPct >= 100) uploadDone = true;
+            });
+
+            uploadDone = true;
+            stopTimer();
+            progBar.classList.remove("animated");
+            pctBadge.className = "badge green";
+            const summaryTxt = `${window.CctvI18n.t("Регистраторов:", "Recorders:")} ${res.recorders}, ${window.CctvI18n.t("камер:", "cameras:")} ${res.cameras}, ${window.CctvI18n.t("ролей:", "roles:")} ${res.roles ?? roleCnt}, ${window.CctvI18n.t("пользователей:", "users:")} ${res.users}`;
+            setProgress(
+              100,
+              window.CctvI18n.t("Бэкап успешно восстановлен!", "Backup restored successfully!"),
+              summaryTxt
+            );
+            pctBadge.textContent = window.CctvI18n.t("Готово", "Done");
+            setModalLocked(false);
+
+            if (mode === "admin") {
+              try {
+                await Promise.all([loadAdminData(), loadCameras()]);
+              } catch {}
+            }
+
+            const finishAction = () => {
+              closeModal(true);
+              if (mode === "setup") {
+                showLogin();
+                showToast(window.CctvI18n.t("Бэкап восстановлен. Войдите под своей учётной записью.", "Backup restored. Sign in with your account."));
+              } else {
+                showToast(`${window.CctvI18n.t("Настройки восстановлены:", "Settings restored:")} ${summaryTxt}`);
+              }
+            };
+
+            doneActions.classList.remove("hidden");
+            const finBtn = body.querySelector("#imp-btn-finish");
+            finBtn.textContent = mode === "setup"
+              ? window.CctvI18n.t("Перейти ко входу", "Go to sign in")
+              : window.CctvI18n.t("Готово", "Done");
+            finBtn.onclick = finishAction;
+          } catch (err) {
+            stopTimer();
+            setModalLocked(false);
+            progWrap.classList.add("hidden");
+            formWrap.classList.remove("hidden");
+            errEl.textContent = window.CctvI18n.t("Ошибка восстановления: ", "Restore failed: ") + window.CctvI18n.error(err.message);
+            errEl.classList.remove("hidden");
+            if (passInput) {
+              passInput.select();
+              passInput.focus();
+            }
+          }
+        };
+      },
+      { onClose: stopTimer }
+    );
+  }
+
   $("#btn-export-settings").addEventListener("click", () => {
     openModal(
-      window.CctvI18n.t("Выгрузить зашифрованный бэкап", "Export encrypted backup"),
+      window.CctvI18n.t("Выгрузить настройки (бэкап)", "Export settings (backup)"),
       `
       <form id="export-form">
-        <p class="muted small-text" style="margin-bottom:12px">
-          ${window.CctvI18n.t("Все пароли регистраторов и RTSP-ссылки шифруются алгоритмом PBKDF2-SHA256 + Fernet. Ключ в файл не сохраняется — при восстановлении потребуется этот пароль.", "All recorder passwords and RTSP URLs are encrypted with PBKDF2-SHA256 + Fernet. The key is never stored inside the file — restoring requires this password.")}
-        </p>
-        <label>${window.CctvI18n.t("Пароль для шифрования бэкапа (мин. 6 символов)", "Backup encryption password (min. 6 characters)")}
-          ${renderPasswordWrap("backup_pass", `id="export-pass-input" minlength="6" maxlength="128" autocomplete="new-password" required placeholder="${window.CctvI18n.t("Минимум 6 символов", "At least 6 characters")}"`)}
-        </label>
-        <label>${window.CctvI18n.t("Повторите пароль", "Repeat password")}
-          ${renderPasswordWrap("backup_pass2", `id="export-pass-input2" minlength="6" maxlength="128" autocomplete="new-password" required`)}
-        </label>
+        <div class="backup-mode-grid">
+          <label class="backup-mode-card selected" id="exp-card-protected">
+            <input type="radio" name="export_mode" value="protected" checked />
+            <div>
+              <div class="backup-mode-title">${window.CctvI18n.t("🔒 С паролем (рекомендуется)", "🔒 Password-protected (recommended)")}</div>
+              <div class="backup-mode-sub">${window.CctvI18n.t("Шифрование PBKDF2 + Fernet, ключ в файл не сохраняется", "PBKDF2 + Fernet encryption, key is not saved inside the file")}</div>
+            </div>
+          </label>
+          <label class="backup-mode-card" id="exp-card-plain">
+            <input type="radio" name="export_mode" value="plain" />
+            <div>
+              <div class="backup-mode-title">${window.CctvI18n.t("📄 Без пароля (быстрый бэкап)", "📄 Without password (quick backup)")}</div>
+              <div class="backup-mode-sub">${window.CctvI18n.t("Восстанавливается одним кликом без ввода пароля", "Restores in one click without entering a password")}</div>
+            </div>
+          </label>
+        </div>
+
+        <div id="export-pass-fields">
+          <label>${window.CctvI18n.t("Пароль для шифрования бэкапа (мин. 6 символов)", "Backup encryption password (min. 6 characters)")}
+            ${renderPasswordWrap("backup_pass", `id="export-pass-input" minlength="6" maxlength="128" autocomplete="new-password" required placeholder="${window.CctvI18n.t("Минимум 6 символов", "At least 6 characters")}"`)}
+          </label>
+          <label>${window.CctvI18n.t("Повторите пароль", "Repeat password")}
+            ${renderPasswordWrap("backup_pass2", `id="export-pass-input2" minlength="6" maxlength="128" autocomplete="new-password" required`)}
+          </label>
+        </div>
+
+        <div id="export-plain-notice" class="export-notice hidden" style="margin:10px 0">
+          ${window.CctvI18n.t("Файл без пароля содержит ключ восстановления внутри — храните его в защищённом месте и не передавайте посторонним.", "A passwordless backup embeds its restore key inside the file — store it securely and do not share it.")}
+        </div>
+
+        <div id="export-progress-box" class="export-progress-box hidden" style="margin:10px 0">
+          <div class="export-progress-head">
+            <span id="exp-bk-title">${window.CctvI18n.t("Формирование файла бэкапа...", "Building backup file...")}</span>
+            <span class="badge blue">...</span>
+          </div>
+          <div class="export-progress-track">
+            <div class="export-progress-fill animated" style="width:75%"></div>
+          </div>
+        </div>
+
         <div id="export-pass-error" class="error-msg hidden"></div>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
-          <button type="submit" class="btn primary">${window.CctvI18n.t("Скачать зашифрованный бэкап", "Download encrypted backup")}</button>
+          <button type="submit" class="btn primary" id="export-submit-btn">${window.CctvI18n.t("Скачать с паролем", "Download with password")}</button>
         </div>
       </form>
       `,
       (body) => {
-        body.querySelector("#cancel-modal").onclick = closeModal;
+        body.querySelector("#cancel-modal").onclick = () => closeModal(false);
         wirePasswordEyes(body);
+        const passFields = body.querySelector("#export-pass-fields");
+        const plainNotice = body.querySelector("#export-plain-notice");
         const passInput = body.querySelector("#export-pass-input");
         const passInput2 = body.querySelector("#export-pass-input2");
         const errEl = body.querySelector("#export-pass-error");
-        passInput.focus();
+        const submitBtn = body.querySelector("#export-submit-btn");
+        const progBox = body.querySelector("#export-progress-box");
+        const cardProt = body.querySelector("#exp-card-protected");
+        const cardPlain = body.querySelector("#exp-card-plain");
+
+        let exportMode = "protected";
+        const syncMode = () => {
+          const isProt = exportMode === "protected";
+          cardProt.classList.toggle("selected", isProt);
+          cardPlain.classList.toggle("selected", !isProt);
+          passFields.classList.toggle("hidden", !isProt);
+          plainNotice.classList.toggle("hidden", isProt);
+          passInput.required = isProt;
+          passInput2.required = isProt;
+          errEl.classList.add("hidden");
+          submitBtn.textContent = isProt
+            ? window.CctvI18n.t("Скачать с паролем", "Download with password")
+            : window.CctvI18n.t("Скачать без пароля", "Download without password");
+          if (isProt) passInput.focus();
+        };
+
+        body.querySelectorAll('input[name="export_mode"]').forEach((rb) => {
+          rb.onchange = () => {
+            if (rb.checked) {
+              exportMode = rb.value;
+              syncMode();
+            }
+          };
+        });
+        syncMode();
+
         body.querySelector("#export-form").onsubmit = async (e) => {
           e.preventDefault();
           errEl.classList.add("hidden");
-          const pwd = passInput.value;
-          if (pwd.length < 6) {
-            errEl.textContent = window.CctvI18n.t("Пароль должен содержать минимум 6 символов", "Password must be at least 6 characters");
-            errEl.classList.remove("hidden");
-            return;
+          const isProt = exportMode === "protected";
+          let pwd = "";
+          if (isProt) {
+            pwd = passInput.value;
+            if (pwd.length < 6) {
+              errEl.textContent = window.CctvI18n.t("Пароль должен содержать минимум 6 символов", "Password must be at least 6 characters");
+              errEl.classList.remove("hidden");
+              return;
+            }
+            if (pwd !== passInput2.value) {
+              errEl.textContent = window.CctvI18n.t("Пароли не совпадают", "Passwords do not match");
+              errEl.classList.remove("hidden");
+              return;
+            }
           }
-          if (pwd !== passInput2.value) {
-            errEl.textContent = window.CctvI18n.t("Пароли не совпадают", "Passwords do not match");
-            errEl.classList.remove("hidden");
-            return;
-          }
+          submitBtn.disabled = true;
+          progBox.classList.remove("hidden");
+          setModalLocked(true);
           try {
             const res = await fetch("/api/admin/export", {
               method: "POST",
@@ -2151,16 +2757,23 @@
             const blob = await res.blob();
             const disp = res.headers.get("Content-Disposition") || "";
             const m = disp.match(/filename="([^"]+)"/);
-            const fname = m ? m[1] : "cctv-backup-protected.json";
+            const fname = m ? m[1] : (isProt ? "cctv-backup-protected.json" : "cctv-backup.json");
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");
             a.href = url;
             a.download = fname;
             a.click();
             setTimeout(() => URL.revokeObjectURL(url), 2000);
-            closeModal();
-            showToast(window.CctvI18n.t("Зашифрованный бэкап скачан", "Encrypted backup downloaded"));
+            closeModal(true);
+            showToast(
+              isProt
+                ? window.CctvI18n.t("Зашифрованный бэкап скачан", "Encrypted backup downloaded")
+                : window.CctvI18n.t("Бэкап настроек скачан", "Settings backup downloaded")
+            );
           } catch (err) {
+            setModalLocked(false);
+            progBox.classList.add("hidden");
+            submitBtn.disabled = false;
             errEl.textContent = window.CctvI18n.t("Ошибка выгрузки: ", "Export failed: ") + window.CctvI18n.error(err.message);
             errEl.classList.remove("hidden");
           }
@@ -2174,29 +2787,10 @@
     $("#import-file-input").click();
   });
 
-  $("#import-file-input").addEventListener("change", async (e) => {
+  $("#import-file-input").addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
-    if (!confirm(window.CctvI18n.t("Загрузить настройки из файла? Текущие регистраторы, камеры и пользователи будут заменены.", "Import settings from this file? Current recorders, cameras and users will be replaced."))) {
-      return;
-    }
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (parsed.encrypted_with_passphrase) {
-        const pwd = prompt(window.CctvI18n.t("Этот файл бэкапа защищён паролем. Введите пароль:", "This backup is password-protected. Enter its password:"));
-        if (pwd === null) return;
-        parsed.backup_password = pwd;
-      }
-      const res = await api("/api/admin/import", {
-        method: "POST",
-        body: JSON.stringify(parsed),
-      });
-      showToast(`${window.CctvI18n.t("Загружено: рег.", "Imported: recorders")} ${res.recorders}${window.CctvI18n.t(", кам.", ", cameras")} ${res.cameras}${window.CctvI18n.t(", польз.", ", users")} ${res.users}`);
-      await loadAdminData();
-    } catch (err) {
-      alert(window.CctvI18n.t("Ошибка импорта: ", "Import failed: ") + window.CctvI18n.error(err.message));
-    }
+    openBackupImportModal(file, "admin");
   });
 
   async function loadAdminUpdateStatus(force = false) {
@@ -3185,6 +3779,7 @@
           <span class="badge ${hasArch ? "cyan" : "gray"}">${hasArch ? `${window.CctvI18n.t("Архив:", "Archive:")} ${archCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Без архива", "No archive")}</span>
           ${hasArch ? `<span class="badge ${r.allow_archive_download ? "green" : "gray"}">${r.allow_archive_download ? `${window.CctvI18n.t("Скачивание:", "Download:")} ${dlCount} ${window.CctvI18n.t("кам.", "cameras")}` : window.CctvI18n.t("Только просмотр", "View only")}</span>` : ""}
           ${r.allow_audit_log ? `<span class="badge purple">${window.CctvI18n.t("Журнал безопасности", "Audit log")}</span>` : ""}
+          ${r.allow_server_stats ? `<span class="badge blue">${window.CctvI18n.t("Нагрузка сервера", "Server load")}</span>` : ""}
           <span class="badge ${r.rename_mode !== "none" ? "blue" : "gray"}">${renText}</span>
           <span class="badge ${r.allow_reorder ? "green" : "gray"}">${r.allow_reorder ? window.CctvI18n.t("Сетка: общая", "Grid: shared") : window.CctvI18n.t("Сетка: только у себя", "Grid: personal only")}</span>
           <span class="badge gray">${window.CctvI18n.t("Сессия:", "Session:")} ${formatTtlLabel(r.session_ttl_minutes)}</span>
@@ -3223,6 +3818,7 @@
       allow_archive: false,
       allow_archive_download: false,
       allow_audit_log: false,
+      allow_server_stats: false,
       rename_mode: "none",
       session_ttl_minutes: 480,
     },
@@ -3237,6 +3833,7 @@
       allow_archive: true,
       allow_archive_download: false,
       allow_audit_log: false,
+      allow_server_stats: false,
       rename_mode: "none",
       session_ttl_minutes: 720,
     },
@@ -3251,6 +3848,7 @@
       allow_archive: true,
       allow_archive_download: true,
       allow_audit_log: false,
+      allow_server_stats: false,
       rename_mode: "personal",
       session_ttl_minutes: 0,
     },
@@ -3258,13 +3856,14 @@
       id: "sec_auditor",
       label: window.CctvI18n.t("🔐 Служба безопасности (Аудит)", "🔐 Security Officer (Audit)"),
       name: window.CctvI18n.t("Служба безопасности (Аудит)", "Security Officer (Audit)"),
-      description: window.CctvI18n.t("HD, просмотр и экспорт архива, доступ к журналу безопасности и онлайн-активности (без изменения настроек)", "HD, archive & MP4 export, read-only access to security audit log and online users"),
+      description: window.CctvI18n.t("HD, просмотр и экспорт архива, доступ к журналу безопасности, нагрузке сервера и онлайн-активности (без изменения настроек)", "HD, archive & MP4 export, read-only access to security audit log, server load and online users"),
       allow_hd: true,
       allow_reorder: false,
       allow_fullscreen: true,
       allow_archive: true,
       allow_archive_download: true,
       allow_audit_log: true,
+      allow_server_stats: true,
       rename_mode: "none",
       session_ttl_minutes: 720,
     },
@@ -3279,6 +3878,7 @@
       allow_archive: false,
       allow_archive_download: false,
       allow_audit_log: false,
+      allow_server_stats: false,
       rename_mode: "none",
       session_ttl_minutes: 0,
     },
@@ -3377,6 +3977,17 @@
               <span class="ui-switch-slider"></span>
             </span>
           </label>
+
+          <label class="perm-switch-card">
+            <span class="perm-switch-info">
+              <span class="perm-switch-title">${window.CctvI18n.t("📊 Нагрузка на сервер (ЦП / ОЗУ / Сеть)", "📊 Server Load (CPU / RAM / Network)")}</span>
+              <span class="perm-switch-sub">${window.CctvI18n.t("Показывает круговые индикаторы нагрузки в верхней панели", "Shows circular load gauges in the top bar")}</span>
+            </span>
+            <span class="ui-switch">
+              <input type="checkbox" name="allow_server_stats" ${r && r.allow_server_stats ? "checked" : ""} />
+              <span class="ui-switch-slider"></span>
+            </span>
+          </label>
         </div>
 
         <div class="form-row">
@@ -3431,6 +4042,7 @@
             archCb.checked = p.allow_archive;
             dlCb.checked = p.allow_archive_download;
             form.elements.allow_audit_log.checked = Boolean(p.allow_audit_log);
+            form.elements.allow_server_stats.checked = Boolean(p.allow_server_stats);
             form.elements.rename_mode.value = p.rename_mode;
             form.elements.session_ttl_minutes.value = String(p.session_ttl_minutes);
             syncArchUi();
@@ -3470,6 +4082,7 @@
             allow_archive: archCb.checked,
             allow_archive_download: archCb.checked && dlCb.checked,
             allow_audit_log: fd.get("allow_audit_log") === "on",
+            allow_server_stats: fd.get("allow_server_stats") === "on",
             rename_mode: fd.get("rename_mode") || "none",
             session_ttl_minutes: Number(fd.get("session_ttl_minutes")),
             camera_ids: camIds,
@@ -3535,6 +4148,8 @@
 
       const effAudit = u.role === "admin" || (roleObj ? Boolean(roleObj.allow_audit_log) : Boolean(u.allow_audit_log));
       const auditBadge = effAudit && u.role !== "admin" ? `<span class="badge purple">${window.CctvI18n.t("Аудит", "Audit")}</span>` : "";
+      const effStats = u.role === "admin" || (roleObj ? Boolean(roleObj.allow_server_stats) : Boolean(u.allow_server_stats));
+      const statsBadge = effStats && u.role !== "admin" ? `<span class="badge blue">${window.CctvI18n.t("Сервер", "Server")}</span>` : "";
       const hdBadge = effHd ? '<span class="badge green">HD</span>' : window.CctvI18n.t("<span class=\"badge gray\">Только SD</span>", "<span class=\"badge gray\">SD only</span>");
       const archBadge = effArch
         ? effDl
@@ -3595,7 +4210,7 @@
         <td>${fullName ? esc(fullName) : '<span class="muted">—</span>'}</td>
         <td>${roleCell}</td>
         <td>${activityCell}</td>
-        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${renBadge} ${ttlBadge}</td>
+        <td>${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${statsBadge} ${renBadge} ${ttlBadge}</td>
         <td>${accessText}</td>
         <td>
           <button class="btn small btn-edit">${window.CctvI18n.t("Права / Изменить", "Permissions / Edit")}</button>
@@ -3707,10 +4322,10 @@
           sub: window.CctvI18n.t("script-src 'self', X-Frame-Options: DENY, Swagger скрыт", "script-src 'self', X-Frame-Options: DENY, Swagger hidden"),
         },
         {
-          title: window.CctvI18n.t("Зашифрованные бэкапы", "Encrypted Backups"),
-          ok: Boolean(sec.encrypted_backups_only),
+          title: window.CctvI18n.t("Шифрование бэкапов", "Backup Encryption"),
+          ok: Boolean(sec.encrypted_backups_supported !== false),
           badge: "PBKDF2 + Fernet",
-          sub: window.CctvI18n.t("Ключи и пароли никогда не сохраняются открыто", "Keys & passwords are never exported in plaintext"),
+          sub: window.CctvI18n.t("Доступна защита бэкапа паролем при выгрузке", "Password-protected backup export available"),
         },
         {
           title: window.CctvI18n.t("Ошибки входа (24ч)", "Failed Logins (24h)"),
@@ -3851,6 +4466,7 @@
               <span class="badge ${r.allow_hd ? "green" : "gray"}">${r.allow_hd ? "HD" : "SD"}</span>
               ${r.allow_archive ? `<span class="badge cyan">${window.CctvI18n.t("Архив", "Archive")}${aCnt ? ` (${aCnt})` : ""}${r.allow_archive_download ? " + MP4" : ""}</span>` : `<span class="badge gray">${window.CctvI18n.t("Без архива", "No archive")}</span>`}
               ${r.allow_audit_log ? `<span class="badge purple">${window.CctvI18n.t("Аудит", "Audit")}</span>` : ""}
+              ${r.allow_server_stats ? `<span class="badge blue">${window.CctvI18n.t("Сервер", "Server")}</span>` : ""}
             </div>
           </div>
         `;
@@ -3977,6 +4593,17 @@
                 </span>
                 <span class="ui-switch">
                   <input type="checkbox" name="allow_audit_log" ${u && u.allow_audit_log ? "checked" : ""} />
+                  <span class="ui-switch-slider"></span>
+                </span>
+              </label>
+
+              <label class="perm-switch-card">
+                <span class="perm-switch-info">
+                  <span class="perm-switch-title">${window.CctvI18n.t("📊 Нагрузка на сервер (ЦП / ОЗУ / Сеть)", "📊 Server Load (CPU / RAM / Network)")}</span>
+                  <span class="perm-switch-sub">${window.CctvI18n.t("Круговые индикаторы нагрузки в верхней панели", "Circular load gauges in the top bar")}</span>
+                </span>
+                <span class="ui-switch">
+                  <input type="checkbox" name="allow_server_stats" ${u && u.allow_server_stats ? "checked" : ""} />
                   <span class="ui-switch-slider"></span>
                 </span>
               </label>
@@ -4142,6 +4769,7 @@
                 allow_archive: userArchCb.checked,
                 allow_archive_download: userArchCb.checked && userDlCb.checked,
                 allow_audit_log: fd.get("allow_audit_log") === "on",
+                allow_server_stats: fd.get("allow_server_stats") === "on",
                 archive_override: archiveOverride,
                 clear_archive_override: archiveOverride === null,
                 session_ttl_minutes: sessionTtlMinutes,
@@ -4170,6 +4798,7 @@
                   allow_archive: userArchCb.checked,
                   allow_archive_download: userArchCb.checked && userDlCb.checked,
                   allow_audit_log: fd.get("allow_audit_log") === "on",
+                  allow_server_stats: fd.get("allow_server_stats") === "on",
                   archive_override: archiveOverride,
                   session_ttl_minutes: sessionTtlMinutes,
                   session_ttl_override: sessionTtlOverride,

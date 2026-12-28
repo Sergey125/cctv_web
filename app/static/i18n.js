@@ -26,6 +26,9 @@
   "Логин": "Username",
   "Пароль": "Password",
   "Войти": "Sign in",
+  "Нагрузка на сервер (нажмите для подробностей)": "Server load (click for details)",
+  "ЦП": "CPU",
+  "ОЗУ": "RAM",
   "Мониторинг": "Monitoring",
   "Архив": "Archive",
   "Настройки": "Settings",
@@ -215,12 +218,14 @@
   "Межсайтовый запрос запрещён (CSRF)": "Cross-site request blocked (CSRF)",
   "Требуется защищённое HTTPS-соединение. Передача данных в открытом виде запрещена.": "Secure HTTPS connection is required. Plaintext transmission is disabled.",
   "Задайте пароль минимум из 6 символов — выгрузка настроек без шифрования отключена": "Enter a password of at least 6 characters — unencrypted settings export is disabled",
+  "Пароль должен содержать минимум 6 символов": "Password must be at least 6 characters",
   "Некорректный IP-адрес или имя хоста регистратора": "Invalid recorder IP address or hostname",
   "Укажите корректную RTSP/HTTP ссылку на поток": "Enter a valid RTSP/HTTP stream URL",
   "Недопустимый формат ссылки на поток": "Invalid stream URL format",
   "Разрешены только потоки rtsp://, rtsps://, rtmp://, http://, https:// (или ffmpeg:rtsp://)": "Only rtsp://, rtsps://, rtmp://, http://, https:// (or ffmpeg:rtsp://) streams are allowed",
   "Недопустимые параметры в ffmpeg-ссылке": "Disallowed options in ffmpeg URL",
-  "Недостаточно прав для просмотра журнала безопасности": "Insufficient permissions to view the security audit log"
+  "Недостаточно прав для просмотра журнала безопасности": "Insufficient permissions to view the security audit log",
+  "Недостаточно прав для просмотра нагрузки сервера": "Insufficient permissions to view server load metrics"
 };
   const error = value => language === "en" && Object.hasOwn(errorEnglish, value)
     ? errorEnglish[value] : value;

@@ -47,6 +47,7 @@ from auth import (
     record_user_login,
     require_admin,
     require_audit_access,
+    require_server_stats_access,
     resolve_user_ttl_seconds,
     revoke_user_sessions,
     touch_user_seen,
@@ -593,6 +594,7 @@ class RoleIn(BaseModel):
     allow_archive: bool = False
     allow_archive_download: bool = False
     allow_audit_log: bool = False
+    allow_server_stats: bool = False
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     camera_ids: List[int] = []
     archive_camera_ids: List[int] = []
@@ -612,6 +614,7 @@ class UserCreate(BaseModel):
     allow_archive: bool = False
     allow_archive_download: bool = False
     allow_audit_log: bool = False
+    allow_server_stats: bool = False
     archive_override: Optional[int] = None
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     session_ttl_override: Optional[int] = Field(default=None, ge=0, le=525600)
@@ -633,6 +636,7 @@ class UserUpdate(BaseModel):
     allow_archive: Optional[bool] = None
     allow_archive_download: Optional[bool] = None
     allow_audit_log: Optional[bool] = None
+    allow_server_stats: Optional[bool] = None
     archive_override: Optional[int] = None
     clear_archive_override: bool = False
     session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
@@ -1195,6 +1199,138 @@ def user_rename_camera(camera_id: int, body: UserCameraRename, user=Depends(get_
 
 # ---------- Authenticated Stream Proxy (WebSocket + Snapshot) ----------
 
+_ACTIVE_WS_STREAMS = 0
+_METRICS_PREV: Dict[str, Any] = {"ts": 0.0, "cpu_total": 0, "cpu_idle": 0, "rx": 0, "tx": 0}
+_METRICS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _read_proc_cpu_ticks() -> Tuple[int, int]:
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            line = f.readline()
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "cpu":
+            vals = [int(x) for x in parts[1:]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            return total, idle
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _read_proc_mem_mb() -> Tuple[int, int, int, float]:
+    info: Dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                if k in ("MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"):
+                    info[k] = int(v.strip().split()[0])
+    except Exception:
+        return 0, 0, 0, 0.0
+    total_kb = info.get("MemTotal", 0)
+    if total_kb <= 0:
+        return 0, 0, 0, 0.0
+    avail_kb = info.get("MemAvailable")
+    if avail_kb is None:
+        avail_kb = info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0)
+    avail_kb = max(0, min(total_kb, avail_kb))
+    used_kb = total_kb - avail_kb
+    pct = round((used_kb / total_kb) * 100.0, 1)
+    return total_kb // 1024, used_kb // 1024, avail_kb // 1024, pct
+
+
+def _read_proc_net_bytes() -> Tuple[int, int, int]:
+    rx_total = 0
+    tx_total = 0
+    ifaces = 0
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as f:
+            for line in f.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                if not iface or iface == "lo":
+                    continue
+                cols = rest.split()
+                if len(cols) >= 9:
+                    rx_total += int(cols[0])
+                    tx_total += int(cols[8])
+                    ifaces += 1
+    except Exception:
+        pass
+    return rx_total, tx_total, ifaces
+
+
+def _read_uptime_sec() -> int:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return int(float(f.read().split()[0]))
+    except Exception:
+        return 0
+
+
+@app.get("/api/system/metrics")
+async def get_system_metrics(_=Depends(require_server_stats_access)):
+    now = time.monotonic()
+    if _METRICS_CACHE["data"] is not None and (now - _METRICS_CACHE["ts"]) < 1.8:
+        out = dict(_METRICS_CACHE["data"])
+        out["active_streams"] = max(0, _ACTIVE_WS_STREAMS)
+        return out
+
+    # On the very first call after boot, collect a short 150ms baseline so CPU% and net speed are immediately accurate
+    if _METRICS_PREV["ts"] <= 0.0:
+        c_tot0, c_idle0 = _read_proc_cpu_ticks()
+        rx0, tx0, _ = _read_proc_net_bytes()
+        _METRICS_PREV.update({"ts": time.monotonic(), "cpu_total": c_tot0, "cpu_idle": c_idle0, "rx": rx0, "tx": tx0})
+        await asyncio.sleep(0.15)
+        now = time.monotonic()
+
+    c_tot, c_idle = _read_proc_cpu_ticks()
+    rx, tx, ifaces = _read_proc_net_bytes()
+    dt = max(0.05, now - _METRICS_PREV["ts"])
+
+    d_tot = c_tot - _METRICS_PREV["cpu_total"]
+    d_idle = c_idle - _METRICS_PREV["cpu_idle"]
+    cpu_pct = round(max(0.0, min(100.0, ((d_tot - d_idle) / d_tot) * 100.0)), 1) if d_tot > 0 else 0.0
+
+    d_rx = max(0, rx - _METRICS_PREV["rx"])
+    d_tx = max(0, tx - _METRICS_PREV["tx"])
+    rx_bps = int(d_rx / dt)
+    tx_bps = int(d_tx / dt)
+
+    _METRICS_PREV.update({"ts": now, "cpu_total": c_tot, "cpu_idle": c_idle, "rx": rx, "tx": tx})
+
+    ram_total_mb, ram_used_mb, ram_avail_mb, ram_pct = _read_proc_mem_mb()
+    try:
+        la1, la5, _ = os.getloadavg()
+    except OSError:
+        la1, la5 = 0.0, 0.0
+
+    payload = {
+        "cpu_percent": cpu_pct,
+        "cpu_cores": os.cpu_count() or 1,
+        "load_1m": round(la1, 2),
+        "load_5m": round(la5, 2),
+        "ram_total_mb": ram_total_mb,
+        "ram_used_mb": ram_used_mb,
+        "ram_avail_mb": ram_avail_mb,
+        "ram_percent": ram_pct,
+        "net_rx_bps": rx_bps,
+        "net_tx_bps": tx_bps,
+        "net_interfaces": ifaces,
+        "active_streams": max(0, _ACTIVE_WS_STREAMS),
+        "uptime_sec": _read_uptime_sec(),
+    }
+    _METRICS_CACHE["ts"] = now
+    _METRICS_CACHE["data"] = payload
+    return payload
+
+
 @app.websocket("/api/ws/{camera_id}")
 async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Query(default="sub")):
     if _HTTPS_ENABLED and not _ALLOW_INSECURE_HTTP and not _is_https_ws(websocket):
@@ -1231,6 +1367,8 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     upstream_url = go2rtc_ws_url(sname)
 
     await websocket.accept()
+    global _ACTIVE_WS_STREAMS
+    _ACTIVE_WS_STREAMS += 1
     uid = int(user["id"])
     touch_user_seen(uid)
     last_ws_touch = time.monotonic()
@@ -1300,6 +1438,7 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     except Exception as exc:
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
+        _ACTIVE_WS_STREAMS = max(0, _ACTIVE_WS_STREAMS - 1)
         try:
             if revoked_close:
                 await websocket.close(code=4401, reason="Session revoked")
@@ -2711,9 +2850,9 @@ def admin_create_role(body: RoleIn, request: Request, current_admin=Depends(requ
             """
             INSERT INTO roles (
                 name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen,
-                allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes
+                allow_archive, allow_archive_download, allow_audit_log, allow_server_stats, session_ttl_minutes
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.name.strip(),
@@ -2725,6 +2864,7 @@ def admin_create_role(body: RoleIn, request: Request, current_admin=Depends(requ
                 eff_allow_arch,
                 eff_allow_dl,
                 1 if body.allow_audit_log else 0,
+                1 if body.allow_server_stats else 0,
                 body.session_ttl_minutes,
             ),
         )
@@ -2760,7 +2900,7 @@ def admin_update_role(role_id: int, body: RoleIn, request: Request, current_admi
             """
             UPDATE roles
             SET name = ?, description = ?, allow_hd = ?, rename_mode = ?, allow_reorder = ?, allow_fullscreen = ?,
-                allow_archive = ?, allow_archive_download = ?, allow_audit_log = ?, session_ttl_minutes = ?
+                allow_archive = ?, allow_archive_download = ?, allow_audit_log = ?, allow_server_stats = ?, session_ttl_minutes = ?
             WHERE id = ?
             """,
             (
@@ -2773,6 +2913,7 @@ def admin_update_role(role_id: int, body: RoleIn, request: Request, current_admi
                 eff_allow_arch,
                 eff_allow_dl,
                 1 if body.allow_audit_log else 0,
+                1 if body.allow_server_stats else 0,
                 body.session_ttl_minutes,
                 role_id,
             ),
@@ -2808,7 +2949,7 @@ def admin_list_users(_=Depends(require_admin)):
             conn.execute(
                 """
                 SELECT u.id, u.username, u.first_name, u.last_name, u.role, u.custom_role_id, r.name AS custom_role_name,
-                       u.is_active, u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.allow_audit_log,
+                       u.is_active, u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.allow_audit_log, u.allow_server_stats,
                        u.archive_override, u.session_ttl_minutes, u.session_ttl_override, u.last_login_at, u.last_seen_at, u.created_at
                 FROM users u
                 LEFT JOIN roles r ON r.id = u.custom_role_id
@@ -2856,9 +2997,9 @@ def admin_create_user(body: UserCreate, request: Request, current_admin=Depends(
             INSERT INTO users (
                 username, first_name, last_name, password_hash, role, custom_role_id,
                 is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
-                allow_audit_log, archive_override, session_ttl_minutes, session_ttl_override
+                allow_audit_log, allow_server_stats, archive_override, session_ttl_minutes, session_ttl_override
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.username.strip(),
@@ -2873,6 +3014,7 @@ def admin_create_user(body: UserCreate, request: Request, current_admin=Depends(
                 eff_arch,
                 eff_arch_dl,
                 1 if (body.role == "admin" or body.allow_audit_log) else 0,
+                1 if (body.role == "admin" or body.allow_server_stats) else 0,
                 eff_ov,
                 body.session_ttl_minutes,
                 eff_ttl_ov,
@@ -2943,6 +3085,8 @@ def admin_update_user(user_id: int, body: UserUpdate, request: Request, current_
             conn.execute("UPDATE users SET allow_archive_download = ? WHERE id = ?", (1 if body.allow_archive_download else 0, user_id))
         if body.allow_audit_log is not None:
             conn.execute("UPDATE users SET allow_audit_log = ? WHERE id = ?", (1 if body.allow_audit_log else 0, user_id))
+        if body.allow_server_stats is not None:
+            conn.execute("UPDATE users SET allow_server_stats = ? WHERE id = ?", (1 if body.allow_server_stats else 0, user_id))
         if body.clear_archive_override:
             conn.execute("UPDATE users SET archive_override = NULL WHERE id = ?", (user_id,))
         elif body.archive_override is not None:
@@ -3066,7 +3210,8 @@ def admin_security_status(request: Request, _=Depends(require_audit_access)):
         "csp_enabled": True,
         "csrf_origin_guard": True,
         "ws_origin_guard": True,
-        "encrypted_backups_only": True,
+        "encrypted_backups_supported": True,
+        "encrypted_backups_only": False,
         "fails_24h": int(fails_24h),
         "active_lockouts": int(active_lockouts),
         "audit_events_count": int(total_events),
@@ -3169,23 +3314,23 @@ def _build_export_response(passphrase: str = "") -> JSONResponse:
 @app.post("/api/admin/export")
 def admin_export_settings_post(body: BackupExportRequest, request: Request, current_admin=Depends(require_admin)):
     pwd = (body.password or "").strip()
-    if len(pwd) < 6:
+    if pwd and len(pwd) < 6:
         raise HTTPException(
             status_code=400,
-            detail="Задайте пароль минимум из 6 символов — выгрузка настроек без шифрования отключена",
+            detail="Пароль должен содержать минимум 6 символов",
         )
     record_audit_event(
         "backup_export",
         user_id=current_admin["id"],
         username=current_admin["username"],
         ip=_client_ip_for_rate_limit(request),
-        detail="protected",
+        detail="protected" if pwd else "unprotected",
     )
     return _build_export_response(pwd)
 
 
 @app.post("/api/admin/import")
-async def admin_import_settings(body: BackupImportPayload, request: Request, current_admin=Depends(require_admin)):
+async def admin_import_settings(body: BackupImportPayload, request: Request, response: Response, current_admin=Depends(require_admin)):
     client_ip = _client_ip_for_rate_limit(request)
     _check_login_rate_limit(client_ip, "backup_import")
     try:
@@ -3196,9 +3341,32 @@ async def admin_import_settings(body: BackupImportPayload, request: Request, cur
             record_audit_event("backup_import", user_id=current_admin["id"], username=current_admin["username"], ip=client_ip, status="fail", detail="Invalid backup password")
         raise
     _clear_login_failures(client_ip, "backup_import")
+    # Re-issue session cookie if the same admin username still exists after autoincrement user re-creation
+    with get_db() as conn:
+        restored_admin = conn.execute(
+            "SELECT id, password_hash, COALESCE(token_version, 1) AS token_version FROM users WHERE username = ? AND role = 'admin' AND is_active = 1",
+            (current_admin["username"],),
+        ).fetchone()
+    if restored_admin:
+        ttl_sec = resolve_user_ttl_seconds(int(restored_admin["id"]))
+        new_tok = create_session_token(
+            int(restored_admin["id"]),
+            ttl_seconds=ttl_sec,
+            password_hash=restored_admin["password_hash"],
+            token_version=int(restored_admin["token_version"]),
+        )
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=new_tok,
+            httponly=True,
+            secure=_is_https_request(request),
+            samesite="lax",
+            max_age=ttl_sec,
+            path="/",
+        )
     record_audit_event(
         "backup_import",
-        user_id=current_admin["id"],
+        user_id=int(restored_admin["id"]) if restored_admin else current_admin["id"],
         username=current_admin["username"],
         ip=client_ip,
         detail=f"recorders={res.get('recorders')} cameras={res.get('cameras')} users={res.get('users')}",
@@ -3331,9 +3499,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 """
                 INSERT INTO roles (
                     name, description, allow_hd, rename_mode, allow_reorder, allow_fullscreen,
-                    allow_archive, allow_archive_download, allow_audit_log, session_ttl_minutes
+                    allow_archive, allow_archive_download, allow_audit_log, allow_server_stats, session_ttl_minutes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(rl["name"])[:64],
@@ -3345,6 +3513,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if rl.get("allow_archive", 0) else 0,
                     1 if rl.get("allow_archive_download", 0) else 0,
                     1 if rl.get("allow_audit_log", 0) else 0,
+                    1 if rl.get("allow_server_stats", 0) else 0,
                     max(0, min(525600, int(rl.get("session_ttl_minutes", 10080)))),
                 ),
             )
@@ -3386,9 +3555,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 INSERT INTO users (
                     username, first_name, last_name, password_hash, role, custom_role_id,
                     is_active, allow_hd, rename_mode, allow_archive, allow_archive_download,
-                    allow_audit_log, archive_override, session_ttl_minutes, session_ttl_override, last_login_at, last_seen_at
+                    allow_audit_log, allow_server_stats, archive_override, session_ttl_minutes, session_ttl_override, last_login_at, last_seen_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(u["username"])[:64],
@@ -3403,6 +3572,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if u.get("allow_archive", 0) else 0,
                     1 if u.get("allow_archive_download", 0) else 0,
                     1 if u.get("allow_audit_log", 0) else 0,
+                    1 if u.get("allow_server_stats", 0) else 0,
                     u.get("archive_override"),
                     max(0, min(525600, int(u.get("session_ttl_minutes", 10080)))),
                     u.get("session_ttl_override"),

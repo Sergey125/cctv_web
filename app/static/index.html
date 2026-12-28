@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=33" />
+  <link rel="stylesheet" href="/static/style.css?v=34" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -101,6 +101,34 @@
         </nav>
       </div>
       <div class="topbar-right">
+        <button type="button" id="server-metrics-bar" class="srv-gauges-bar hidden" title="Нагрузка на сервер (нажмите для подробностей)">
+          <span class="srv-gauge-item" id="srv-g-cpu">
+            <svg class="srv-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="18" cy="18" r="14.5"></circle>
+              <circle class="srv-ring-fg" id="srv-ring-cpu" cx="18" cy="18" r="14.5"></circle>
+            </svg>
+            <span class="srv-gauge-val" id="srv-val-cpu">--%</span>
+            <span class="srv-gauge-lbl">ЦП</span>
+          </span>
+          <span class="srv-gauge-item" id="srv-g-ram">
+            <svg class="srv-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="18" cy="18" r="14.5"></circle>
+              <circle class="srv-ring-fg" id="srv-ring-ram" cx="18" cy="18" r="14.5"></circle>
+            </svg>
+            <span class="srv-gauge-val" id="srv-val-ram">--%</span>
+            <span class="srv-gauge-lbl">ОЗУ</span>
+          </span>
+          <span class="srv-gauge-item srv-gauge-net" id="srv-g-net">
+            <svg class="srv-ring" viewBox="0 0 36 36" aria-hidden="true">
+              <circle class="srv-ring-bg" cx="18" cy="18" r="14.5"></circle>
+              <circle class="srv-ring-fg" id="srv-ring-net" cx="18" cy="18" r="14.5"></circle>
+            </svg>
+            <span class="srv-net-text">
+              <span class="srv-net-line" id="srv-val-net-rx">↓ --</span>
+              <span class="srv-net-line" id="srv-val-net-tx">↑ --</span>
+            </span>
+          </span>
+        </button>
         <span id="live-clock" class="user-badge" style="font-variant-numeric:tabular-nums;color:var(--text)"></span>
         <span id="current-user-label" class="user-badge"></span>
         <button class="btn small danger" id="btn-logout">Выйти</button>
@@ -502,9 +530,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=8"></script>
+  <script src="/static/i18n.js?v=9"></script>
   <script src="/static/player.js?v=29"></script>
   <script src="/static/archive.js?v=40"></script>
-  <script src="/static/app.js?v=45"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>

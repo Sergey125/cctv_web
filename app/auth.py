@@ -182,7 +182,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.first_name, u.last_name, u.password_hash, u.role, u.custom_role_id, u.is_active,
-                   u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.allow_audit_log, u.archive_override,
+                   u.allow_hd, u.rename_mode, u.allow_archive, u.allow_archive_download, u.allow_audit_log, u.allow_server_stats, u.archive_override,
                    u.session_ttl_minutes, u.session_ttl_override, COALESCE(u.token_version, 1) AS token_version, u.created_at,
                    r.name AS custom_role_name,
                    r.allow_hd AS role_allow_hd,
@@ -192,6 +192,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
                    r.allow_archive AS role_allow_archive,
                    r.allow_archive_download AS role_allow_archive_download,
                    r.allow_audit_log AS role_allow_audit_log,
+                   r.allow_server_stats AS role_allow_server_stats,
                    r.session_ttl_minutes AS role_session_ttl_minutes
             FROM users u
             LEFT JOIN roles r ON r.id = u.custom_role_id
@@ -233,12 +234,14 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["allow_archive"] = 1
             user["allow_archive_download"] = 1
             user["allow_audit_log"] = 1
+            user["allow_server_stats"] = 1
         elif user.get("custom_role_id") and user.get("custom_role_name"):
             user["allow_hd"] = user["role_allow_hd"]
             user["rename_mode"] = user["role_rename_mode"]
             user["allow_reorder"] = user["role_allow_reorder"]
             user["allow_fullscreen"] = user["role_allow_fullscreen"]
             user["allow_audit_log"] = 1 if user.get("role_allow_audit_log") else 0
+            user["allow_server_stats"] = 1 if user.get("role_allow_server_stats") else 0
             if user.get("session_ttl_override") is not None:
                 user["session_ttl_minutes"] = user["session_ttl_override"]
             else:
@@ -254,6 +257,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             user["allow_reorder"] = 1
             user["allow_fullscreen"] = 1
             user["allow_audit_log"] = 1 if user.get("allow_audit_log") else 0
+            user["allow_server_stats"] = 1 if user.get("allow_server_stats") else 0
             ov = user.get("archive_override")
             if ov is not None:
                 user["allow_archive"] = 1 if int(ov) >= 1 else 0
@@ -269,6 +273,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             "role_allow_archive",
             "role_allow_archive_download",
             "role_allow_audit_log",
+            "role_allow_server_stats",
             "role_session_ttl_minutes",
         ):
             user.pop(k, None)
@@ -297,6 +302,15 @@ def require_audit_access(user: Dict[str, Any] = Depends(get_current_user)) -> Di
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Недостаточно прав для просмотра журнала безопасности",
+    )
+
+
+def require_server_stats_access(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user["role"] == "admin" or bool(user.get("allow_server_stats")):
+        return user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Недостаточно прав для просмотра нагрузки сервера",
     )
 
 
