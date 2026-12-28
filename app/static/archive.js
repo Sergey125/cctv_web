@@ -63,6 +63,10 @@
     streamReaderDone: false,
     waitTimer: null,
     stallTimer: null,
+    progressWatchdog: null,
+    lastWatchdogCt: -1,
+    lastWatchdogAt: 0,
+    _tryRecoverBufferingStall: null,
     mseFallbackTimer: null,
     stallRetries: 0,
     lastProgressCt: -1,
@@ -168,6 +172,10 @@
       clearTimeout(arch.mseFallbackTimer);
       arch.mseFallbackTimer = null;
     }
+    if (arch.progressWatchdog) {
+      clearInterval(arch.progressWatchdog);
+      arch.progressWatchdog = null;
+    }
   }
 
   function clearBgArchiveTimer() {
@@ -216,12 +224,25 @@
   function updateClockDisplay(sec) {
     const el = $("#archive-current-ts");
     const jump = $("#arch-jump-time");
+    const osd = $("#archive-osd-clock");
+    const cam = getSelectedCam();
+    const showOsd = Boolean(cam && cam.show_clock);
     if (sec === null || sec === undefined) {
       if (el) el.textContent = `${fmtDisplayDate(arch.selectedDate)} --:--:--`;
+      if (osd) osd.classList.add("hidden");
       return;
     }
     const hms = secToHMS(sec);
-    if (el) el.textContent = `${fmtDisplayDate(arch.selectedDate)} ${hms}`;
+    const fullStr = `${fmtDisplayDate(arch.selectedDate)} ${hms}`;
+    if (el) el.textContent = fullStr;
+    if (osd) {
+      if (showOsd) {
+        osd.textContent = fullStr;
+        osd.classList.remove("hidden");
+      } else {
+        osd.classList.add("hidden");
+      }
+    }
     if (jump && document.activeElement !== jump) {
       jump.value = hms;
     }
@@ -509,19 +530,27 @@
       badge.textContent = window.CctvI18n.t("Частично", "Partial");
     }
 
-    // Quality selector (SD / HD) only when recorder supports both archive streams and user has HD permission
+    // Quality selector (SD / HD) available on ALL archive cameras when user has HD permission
+    // (DevLine defaults to native 0%-CPU SD substream; single-track NVRs default to lossless HD copy)
     const qGroup = $("#arch-quality-group");
-    const supportsDualStream = cam.archive_driver === "devline";
-    const showQuality = supportsDualStream && canHd();
+    const fsQBtn = $("#arch-fs-q-btn");
+    const showQuality = canHd();
     if (qGroup) qGroup.classList.toggle("hidden", !showQuality);
-    if (!supportsDualStream) {
-      arch.quality = "main";
-    } else if (!canHd()) {
+    if (fsQBtn) fsQBtn.classList.toggle("hidden", !showQuality);
+    if (!canHd()) {
       arch.quality = "sub";
+    } else if (cam.archive_driver === "devline") {
+      if (arch.quality !== "main" && arch.quality !== "sub") arch.quality = "sub";
+    } else {
+      arch.quality = "main";
     }
     $$("#arch-quality-group button").forEach((b) =>
       b.classList.toggle("active", b.dataset.quality === arch.quality)
     );
+    if (fsQBtn) {
+      fsQBtn.textContent = arch.quality === "sub" ? "SD" : "HD";
+      fsQBtn.classList.toggle("is-hd", arch.quality === "main");
+    }
 
     // Download button gated by per-camera download permission (or any downloadable camera for batch export)
     syncExportButtons();
@@ -782,6 +811,19 @@
       }
 
       const reader = resp.body.getReader();
+      const readWithTimeout = (ms) =>
+        new Promise((resolve, reject) => {
+          const t = setTimeout(() => {
+            try { ctrl.abort(); } catch {}
+            const e = new Error("Stream read timeout");
+            e.name = "StreamTimeoutError";
+            reject(e);
+          }, ms);
+          reader.read().then(
+            (res) => { clearTimeout(t); resolve(res); },
+            (err) => { clearTimeout(t); reject(err); }
+          );
+        });
       let initBuf = new Uint8Array(0);
       let streamDone = false;
 
@@ -789,7 +831,7 @@
       const hasCodecBox = (b) =>
         findBytes(b, [0x61, 0x76, 0x63, 0x43]) !== -1 || findBytes(b, [0x68, 0x76, 0x63, 0x43]) !== -1;
       while (initBuf.length < 512 || (!hasCodecBox(initBuf) && initBuf.length < 65536)) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readWithTimeout(15000);
         if (sessionId !== arch.playSessionId) {
           try { reader.cancel(); } catch {}
           return;
@@ -829,11 +871,6 @@
       if (sessionId !== arch.playSessionId || ms.readyState !== "open") return;
 
       const sb = ms.addSourceBuffer(mime);
-      sb.addEventListener("error", () => {
-        if (sessionId === arch.playSessionId) {
-          setOverlay(window.CctvI18n.t("Ошибка декодирования видеопотока в браузере", "Could not decode the video stream in this browser"));
-        }
-      });
       const queue = [initBuf];
       let startedPlayback = false;
       let readerFinished = streamDone;
@@ -859,6 +896,12 @@
           video.play().catch(() => {});
         });
       };
+
+      sb.addEventListener("error", () => {
+        if (sessionId === arch.playSessionId) {
+          fallbackToNativeVideo();
+        }
+      });
 
       const tryFinish = () => {
         if (readerFinished && queue.length === 0 && !sb.updating && ms.readyState === "open") {
@@ -976,7 +1019,7 @@
       pumpQueue();
 
       while (!readerFinished && !fellBackToNative) {
-        const { value, done } = await reader.read();
+        const { value, done } = await readWithTimeout(20000);
         if (sessionId !== arch.playSessionId || fellBackToNative) {
           try { reader.cancel(); } catch {}
           return;
@@ -1009,6 +1052,12 @@
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
+      if (err && err.name === "StreamTimeoutError") {
+        if (sessionId === arch.playSessionId && typeof arch._tryRecoverBufferingStall === "function") {
+          arch._tryRecoverBufferingStall();
+        }
+        return;
+      }
       if (sessionId === arch.playSessionId) {
         setOverlay(window.CctvI18n.t("Ошибка воспроизведения архива: ", "Archive playback failed: ") + (err ? window.CctvI18n.error(err.message) : ""));
       }
@@ -2129,6 +2178,28 @@
       stopVideo();
       setOverlay(window.CctvI18n.t("Буферизация прервалась — нажмите ▶ или выберите другой участок таймлайна", "Buffering timed out — press ▶ or pick another section of the timeline"));
     };
+    arch._tryRecoverBufferingStall = tryRecoverBufferingStall;
+
+    const startProgressWatchdog = () => {
+      if (arch.progressWatchdog) {
+        clearInterval(arch.progressWatchdog);
+        arch.progressWatchdog = null;
+      }
+      arch.lastWatchdogCt = Number.isFinite(video.currentTime) ? video.currentTime : -1;
+      arch.lastWatchdogAt = Date.now();
+      arch.progressWatchdog = setInterval(() => {
+        if (arch.playStartSec === null || video.paused || document.hidden) return;
+        const ct = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+        const now = Date.now();
+        if (ct > arch.lastWatchdogCt + 0.05) {
+          arch.lastWatchdogCt = ct;
+          arch.lastWatchdogAt = now;
+        } else if (now - arch.lastWatchdogAt > 7000) {
+          arch.lastWatchdogAt = now;
+          tryRecoverBufferingStall();
+        }
+      }, 3000);
+    };
 
     const scheduleBufferingWatchdog = () => {
       clearWaitTimer();
@@ -2153,6 +2224,7 @@
       setOverlay(null);
       video.playbackRate = arch.speed;
       updatePlayBtn();
+      startProgressWatchdog();
     });
     video.addEventListener("loadeddata", () => {
       if (video.videoWidth > 0 && !video.paused) {
@@ -2162,6 +2234,10 @@
     });
     video.addEventListener("pause", () => {
       clearWaitTimer();
+      if (arch.progressWatchdog) {
+        clearInterval(arch.progressWatchdog);
+        arch.progressWatchdog = null;
+      }
       updatePlayBtn();
     });
     video.addEventListener("waiting", () => {
@@ -2307,26 +2383,60 @@
       };
     });
 
-    // Quality selector (SD / HD)
+    // Quality selector (SD / HD) — shared between normal bar and fullscreen overlay bar
+    const syncArchQualityUi = () => {
+      $$("#arch-quality-group button").forEach((b) =>
+        b.classList.toggle("active", b.dataset.quality === arch.quality)
+      );
+      const fsQ = $("#arch-fs-q-btn");
+      if (fsQ) {
+        fsQ.textContent = arch.quality === "sub" ? "SD" : "HD";
+        fsQ.classList.toggle("is-hd", arch.quality === "main");
+      }
+    };
+    const setArchiveQuality = (nextQ) => {
+      const q = nextQ === "main" ? "main" : "sub";
+      if (q === "main" && !canHd()) return;
+      if (arch.quality === q) return;
+      arch.quality = q;
+      syncArchQualityUi();
+      if (arch.currentSec !== null) playFromSecond(arch.currentSec, false);
+    };
     $$("#arch-quality-group button").forEach((btn) => {
-      btn.onclick = () => {
-        const nextQ = btn.dataset.quality === "main" ? "main" : "sub";
-        if (nextQ === "main" && !canHd()) return;
-        if (arch.quality === nextQ) return;
-        arch.quality = nextQ;
-        $$("#arch-quality-group button").forEach((b) =>
-          b.classList.toggle("active", b.dataset.quality === arch.quality)
-        );
-        if (arch.currentSec !== null) playFromSecond(arch.currentSec, false);
-      };
+      btn.onclick = () => setArchiveQuality(btn.dataset.quality);
     });
+    const fsQBtn = $("#arch-fs-q-btn");
+    if (fsQBtn) {
+      fsQBtn.onclick = (e) => {
+        e.stopPropagation();
+        setArchiveQuality(arch.quality === "sub" ? "main" : "sub");
+      };
+    }
 
     // Mute toggle
     video.muted = true;
-    $("#arch-btn-mute").onclick = () => {
+    const toggleArchMute = () => {
       video.muted = !video.muted;
-      $("#arch-btn-mute").textContent = video.muted ? "🔇" : "🔊";
+      const ic = video.muted ? "🔇" : "🔊";
+      $("#arch-btn-mute").textContent = ic;
+      const fm = $("#arch-fs-mute");
+      if (fm) fm.textContent = ic;
     };
+    $("#arch-btn-mute").onclick = toggleArchMute;
+    const fsMuteBtn = $("#arch-fs-mute");
+    if (fsMuteBtn) fsMuteBtn.onclick = (e) => { e.stopPropagation(); toggleArchMute(); };
+
+    // Fullscreen overlay transport controls
+    const fsBack10 = $("#arch-fs-back10");
+    if (fsBack10) fsBack10.onclick = (e) => { e.stopPropagation(); seekRelative(-10); };
+    const fsFwd10 = $("#arch-fs-fwd10");
+    if (fsFwd10) fsFwd10.onclick = (e) => { e.stopPropagation(); seekRelative(10); };
+    const fsPlayBtn = $("#arch-fs-play");
+    if (fsPlayBtn) fsPlayBtn.onclick = (e) => { e.stopPropagation(); $("#arch-btn-play").click(); };
+    const fsSnapBtn = $("#arch-fs-snap");
+    if (fsSnapBtn) fsSnapBtn.onclick = (e) => { e.stopPropagation(); $("#arch-btn-snap").click(); };
+    video.addEventListener("play", () => { if (fsPlayBtn) fsPlayBtn.textContent = "⏸"; });
+    video.addEventListener("pause", () => { if (fsPlayBtn) fsPlayBtn.textContent = "▶"; });
 
     // Screenshot JPG
     $("#arch-btn-snap").onclick = () => {
@@ -2385,12 +2495,57 @@
         zoomResetBtn.classList.remove("hidden");
       }
     };
-    const isFs = () => document.fullscreenElement === videoWrap;
-    $("#arch-btn-fs").onclick = () => {
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else if (videoWrap.requestFullscreen) videoWrap.requestFullscreen().catch(() => {});
+    const isFs = () =>
+      document.fullscreenElement === videoWrap || videoWrap.classList.contains("is-pseudo-fs");
+    let archFsTapTimer = null;
+    const showArchFsBarBriefly = () => {
+      videoWrap.classList.add("fs-controls-visible");
+      if (archFsTapTimer) clearTimeout(archFsTapTimer);
+      archFsTapTimer = setTimeout(() => {
+        videoWrap.classList.remove("fs-controls-visible");
+      }, 4200);
     };
-    videoWrap.addEventListener("dblclick", () => $("#arch-btn-fs").click());
+    const toggleArchFs = () => {
+      if (document.fullscreenElement === videoWrap) {
+        document.exitFullscreen().catch(() => {});
+      } else if (videoWrap.classList.contains("is-pseudo-fs")) {
+        videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
+        if (arch.dz !== 1) { arch.dz = 1; applyZoom(); }
+      } else if (videoWrap.requestFullscreen) {
+        videoWrap.requestFullscreen().then(() => {
+          showArchFsBarBriefly();
+        }).catch(() => {
+          videoWrap.classList.add("is-pseudo-fs");
+          showArchFsBarBriefly();
+        });
+      } else {
+        videoWrap.classList.add("is-pseudo-fs");
+        showArchFsBarBriefly();
+      }
+    };
+    $("#arch-btn-fs").onclick = toggleArchFs;
+    const fsExitBtn = $("#arch-fs-exit");
+    if (fsExitBtn) fsExitBtn.onclick = (e) => { e.stopPropagation(); toggleArchFs(); };
+    videoWrap.addEventListener("click", (e) => {
+      if (!isFs()) return;
+      if (e.target.closest(".arch-fs-bar") || e.target === zoomResetBtn) return;
+      if (videoWrap.classList.contains("fs-controls-visible")) {
+        videoWrap.classList.remove("fs-controls-visible");
+        if (archFsTapTimer) clearTimeout(archFsTapTimer);
+      } else {
+        showArchFsBarBriefly();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && videoWrap.classList.contains("is-pseudo-fs")) {
+        videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
+        if (arch.dz !== 1) { arch.dz = 1; applyZoom(); }
+      }
+    });
+    videoWrap.addEventListener("dblclick", (e) => {
+      if (e.target.closest(".arch-fs-bar")) return;
+      toggleArchFs();
+    });
     videoWrap.addEventListener(
       "wheel",
       (e) => {

@@ -581,7 +581,12 @@ class CameraIn(BaseModel):
     rtsp_url: str = Field(min_length=1)
     rtsp_sub_url: str = ""
     enabled: bool = True
+    show_clock: bool = False
     sort_order: int = 0
+
+
+class CameraClockBulkIn(BaseModel):
+    camera_ids: List[int] = []
 
 
 class RoleIn(BaseModel):
@@ -1081,7 +1086,7 @@ def list_my_cameras(user=Depends(get_current_user)):
                 SELECT c.id, c.recorder_id, c.group_name,
                        COALESCE(NULLIF(a.alias, ''), c.name) AS name,
                        c.name AS global_name,
-                       c.channel, c.enabled, c.sort_order,
+                       c.channel, c.enabled, c.show_clock, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
                        COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
                        COALESCE(r.archive_support, 'none') AS archive_support,
@@ -1109,7 +1114,7 @@ def list_my_cameras(user=Depends(get_current_user)):
                 SELECT DISTINCT c.id, c.recorder_id, c.group_name,
                        COALESCE(NULLIF(a.alias, ''), c.name) AS name,
                        c.name AS global_name,
-                       c.channel, c.enabled, c.sort_order,
+                       c.channel, c.enabled, c.show_clock, c.sort_order,
                        CASE WHEN c.rtsp_sub_url != '' THEN 1 ELSE 0 END AS has_sub,
                        COALESCE(NULLIF(c.group_name, ''), r.name, 'Отдельные камеры') AS recorder_name,
                        COALESCE(r.archive_support, 'none') AS archive_support,
@@ -1532,16 +1537,17 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                         if msg["type"] == "websocket.disconnect":
                             break
                         if msg.get("text") is not None:
-                            await upstream.send(msg["text"])
+                            await asyncio.wait_for(upstream.send(msg["text"]), timeout=8.0)
                         elif msg.get("bytes") is not None:
-                            await upstream.send(msg["bytes"])
-                except WebSocketDisconnect:
+                            await asyncio.wait_for(upstream.send(msg["bytes"]), timeout=8.0)
+                except (WebSocketDisconnect, Exception):
                     pass
 
             async def upstream_to_client():
                 nonlocal last_ws_touch
                 try:
-                    async for msg in upstream:
+                    while True:
+                        msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
                         now_m = time.monotonic()
                         if now_m - last_ws_touch >= 30.0:
                             last_ws_touch = now_m
@@ -2845,8 +2851,8 @@ async def admin_create_camera(body: CameraIn, request: Request, current_admin=De
     with get_db() as conn:
         cur = conn.execute(
             """
-            INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, show_clock, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.recorder_id,
@@ -2856,6 +2862,7 @@ async def admin_create_camera(body: CameraIn, request: Request, current_admin=De
                 encrypt_secret(safe_main),
                 encrypt_secret(safe_sub),
                 1 if body.enabled else 0,
+                1 if body.show_clock else 0,
                 body.sort_order,
             ),
         )
@@ -2863,6 +2870,29 @@ async def admin_create_camera(body: CameraIn, request: Request, current_admin=De
     await sync_all_streams()
     record_audit_event("camera_create", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=body.name.strip())
     return _sanitize_camera(dict(cam))
+
+
+@app.put("/api/admin/cameras/clock")
+def admin_update_cameras_clock(body: CameraClockBulkIn, request: Request, current_admin=Depends(require_admin)):
+    clean_ids = sorted({int(cid) for cid in body.camera_ids if isinstance(cid, int) and cid > 0})
+    with get_db() as conn:
+        conn.execute("UPDATE cameras SET show_clock = 0")
+        enabled_count = 0
+        if clean_ids:
+            placeholders = ",".join("?" for _ in clean_ids)
+            cur = conn.execute(
+                f"UPDATE cameras SET show_clock = 1 WHERE id IN ({placeholders})",
+                clean_ids,
+            )
+            enabled_count = int(cur.rowcount or 0)
+    record_audit_event(
+        "camera_clock_update",
+        user_id=current_admin["id"],
+        username=current_admin["username"],
+        ip=_client_ip_for_rate_limit(request),
+        detail=f"enabled={enabled_count}",
+    )
+    return {"ok": True, "enabled_count": enabled_count}
 
 
 @app.put("/api/admin/cameras/{camera_id}")
@@ -2889,7 +2919,7 @@ async def admin_update_camera(camera_id: int, body: CameraIn, request: Request, 
         conn.execute(
             """
             UPDATE cameras
-            SET recorder_id = ?, group_name = ?, name = ?, channel = ?, rtsp_url = ?, rtsp_sub_url = ?, enabled = ?, sort_order = ?
+            SET recorder_id = ?, group_name = ?, name = ?, channel = ?, rtsp_url = ?, rtsp_sub_url = ?, enabled = ?, show_clock = ?, sort_order = ?
             WHERE id = ?
             """,
             (
@@ -2900,6 +2930,7 @@ async def admin_update_camera(camera_id: int, body: CameraIn, request: Request, 
                 new_main,
                 new_sub,
                 1 if body.enabled else 0,
+                1 if body.show_clock else 0,
                 body.sort_order,
                 camera_id,
             ),
@@ -3615,8 +3646,8 @@ async def _perform_backup_import(body: BackupImportPayload):
             plain_sub = _validate_camera_stream_url(_backup_decrypt(bf, c.get("rtsp_sub_url", "")), allow_empty=True)
             cur = conn.execute(
                 """
-                INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO cameras (recorder_id, group_name, name, channel, rtsp_url, rtsp_sub_url, enabled, show_clock, sort_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_rec_id,
@@ -3626,6 +3657,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                     encrypt_secret(plain_main),
                     encrypt_secret(plain_sub),
                     1 if c.get("enabled", 1) else 0,
+                    1 if c.get("show_clock", 0) else 0,
                     int(c.get("sort_order", 0)),
                 ),
             )

@@ -326,6 +326,7 @@ def init_db():
                 rtsp_url TEXT NOT NULL,
                 rtsp_sub_url TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
+                show_clock INTEGER NOT NULL DEFAULT 0,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -471,6 +472,8 @@ def init_db():
         cam_cols = {r[1] for r in conn.execute("PRAGMA table_info(cameras)").fetchall()}
         if "group_name" not in cam_cols:
             conn.execute("ALTER TABLE cameras ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
+        if "show_clock" not in cam_cols:
+            conn.execute("ALTER TABLE cameras ADD COLUMN show_clock INTEGER NOT NULL DEFAULT 0")
 
         # Note: No default admin is auto-seeded anymore.
         # On a fresh database (0 users), the web UI opens the first-run setup wizard.

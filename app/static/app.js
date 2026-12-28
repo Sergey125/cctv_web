@@ -938,7 +938,7 @@
     if (state.cellObserver || typeof IntersectionObserver === "undefined") return state.cellObserver;
     state.cellObserver = new IntersectionObserver(
       (entries) => {
-        if (state.activeView !== "live" || document.hidden || state.bgSuspended) return;
+        if (state.activeView !== "live" || document.hidden || state.bgSuspended || state.fsSlotIdx !== null) return;
         for (const io of entries) {
           const slotIdx = Number(io.target.dataset.slotIdx);
           if (Number.isNaN(slotIdx)) continue;
@@ -953,10 +953,10 @@
               player.resume("offscreen", 40);
             }
           } else {
-            if (prevT || state.fsSlotIdx === slotIdx || state.recorders.has(slotIdx)) continue;
+            if (prevT || state.fsSlotIdx !== null || state.recorders.has(slotIdx)) continue;
             const t = setTimeout(() => {
               state.offscreenTimers.delete(slotIdx);
-              if (document.hidden || state.fsSlotIdx === slotIdx || state.recorders.has(slotIdx)) return;
+              if (document.hidden || state.fsSlotIdx !== null || state.recorders.has(slotIdx)) return;
               const player = state.players.get(slotIdx);
               if (player && !player.pausedByUser) {
                 player.suspend("offscreen");
@@ -1017,65 +1017,33 @@
     if (grid) grid.innerHTML = "";
   }
 
-  // Game-engine occlusion culling + Auto-LOD on Fullscreen:
-  // While one camera is fullscreen, all hidden grid cameras hibernate (0% CPU/GPU/NVR load),
-  // and the fullscreen camera automatically upgrades SD -> HD when permitted.
-  document.addEventListener("fullscreenchange", () => {
-    if (state.activeView !== "live") return;
-    const fsEl = document.fullscreenElement;
+  // Keep all active grid streams warm across fullscreen enter/exit so exiting fullscreen is instant
+  // with ZERO camera reconnecting; quality (SD/HD) is switched on-demand right inside the fullscreen bar.
+  function syncLiveFullscreenState() {
+    const fsEl = document.fullscreenElement || document.querySelector(".cell-video-wrap.is-pseudo-fs");
     const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
     const newFsSlot = fsCell ? Number(fsCell.dataset.slotIdx) : null;
-
     if (newFsSlot !== null && !Number.isNaN(newFsSlot)) {
       state.fsSlotIdx = newFsSlot;
-      // 1. Suspend all occluded grid players (skip any actively recording to PC)
-      for (const [slotIdx, player] of state.players.entries()) {
-        if (slotIdx === newFsSlot) {
-          player.resume("occluded", 0);
-          player.resume("offscreen", 0);
-          continue;
-        }
-        if (state.recorders.has(slotIdx)) continue;
-        player.suspend("occluded");
-      }
-      // 2. Auto-LOD: boost fullscreen camera from SD -> HD temporarily (if allowed & not recording)
-      const fsSlotObj = state.slots[newFsSlot];
-      const fsCam = fsSlotObj ? state.cameraMap.get(fsSlotObj.cameraId) : null;
-      const fsPlayer = state.players.get(newFsSlot);
-      if (
-        fsPlayer &&
-        fsCam &&
-        fsCam.has_sub &&
-        canUseHd() &&
-        fsPlayer.quality === "sub" &&
-        !fsPlayer.pausedByUser &&
-        !state.recorders.has(newFsSlot)
-      ) {
-        state.fsAutoHdSlot = newFsSlot;
-        fsPlayer.setQuality("main");
-        const entry = state.cellMap.get(newFsSlot);
-        if (entry && entry.qBtn) entry.qBtn.textContent = "HD";
-      }
-    } else if (state.fsSlotIdx !== null) {
-      const prevAutoSlot = state.fsAutoHdSlot;
+      for (const t of state.offscreenTimers.values()) clearTimeout(t);
+      state.offscreenTimers.clear();
+    } else {
       state.fsSlotIdx = null;
       state.fsAutoHdSlot = null;
-      // Revert temporary Auto-LOD HD back to grid SD
-      if (prevAutoSlot !== null) {
-        const prevSlotObj = state.slots[prevAutoSlot];
-        const prevPlayer = state.players.get(prevAutoSlot);
-        if (prevSlotObj && prevPlayer && prevSlotObj.quality === "sub" && !state.recorders.has(prevAutoSlot)) {
-          prevPlayer.setQuality("sub");
-          const entry = state.cellMap.get(prevAutoSlot);
-          if (entry && entry.qBtn) entry.qBtn.textContent = "SD";
-        }
-      }
-      // Smoothly resume occluded grid cameras with staggered ramp
-      let stagger = 0;
-      for (const [slotIdx, player] of state.players.entries()) {
-        if (player.suspendReasons && player.suspendReasons.has("occluded")) {
-          player.resume("occluded", stagger++ * 65);
-        }
+    }
+  }
+
+  document.addEventListener("fullscreenchange", () => {
+    if (state.activeView !== "live") return;
+    syncLiveFullscreenState();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const pfs = document.querySelector(".cell-video-wrap.is-pseudo-fs");
+      if (pfs) {
+        pfs.classList.remove("is-pseudo-fs", "fs-controls-visible");
+        syncLiveFullscreenState();
       }
     }
   });
@@ -1119,9 +1087,48 @@
           }
         }
         if (resumeTour) startTour();
+      } else if (state.activeView === "live") {
+        // Quick tab/app switch before 3s suspend fired: nudge active players so mobile browsers
+        // don't leave streams silently paused or frozen
+        for (const player of state.players.values()) {
+          if (typeof player.nudgeOnVisible === "function") {
+            player.nudgeOnVisible(false);
+          }
+        }
       }
     }
   });
+
+  window.addEventListener("online", () => {
+    if (!state.user || document.hidden || state.activeView !== "live") return;
+    for (const player of state.players.values()) {
+      if (typeof player.nudgeOnVisible === "function") {
+        player.nudgeOnVisible(true);
+      }
+    }
+  });
+
+  // Shared 1-second OSD clock ticker for cameras with corner date/time enabled (0% CPU when hidden)
+  let liveOsdClockTimer = null;
+  function fmtLiveOsdNow() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+  function tickLiveOsdClocks() {
+    if (document.hidden || state.activeView !== "live") return;
+    let stamp = null;
+    for (const entry of state.cellMap.values()) {
+      if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
+        if (!stamp) stamp = fmtLiveOsdNow();
+        entry.clockEl.textContent = stamp;
+      }
+    }
+  }
+  function ensureLiveOsdClockTicker() {
+    if (liveOsdClockTimer) return;
+    liveOsdClockTimer = setInterval(tickLiveOsdClocks, 1000);
+  }
 
   // ---------- Saved Views (Layout Presets) ----------
   function viewsStorageKey() {
@@ -1897,7 +1904,19 @@
         existing.hasSub === Boolean(cam.has_sub)
       ) {
         existing.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
+        if (existing.clockEl) {
+          const wantClock = Boolean(cam.show_clock);
+          existing.clockEl.classList.toggle("hidden", !wantClock);
+          if (wantClock) {
+            existing.clockEl.textContent = fmtLiveOsdNow();
+            ensureLiveOsdClockTicker();
+          }
+        }
         if (existing.qBtn) existing.qBtn.textContent = qLabel;
+        if (existing.hoverQBtn) {
+          existing.hoverQBtn.textContent = qLabel;
+          existing.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
+        }
         const activePlayer = state.players.get(slotIdx);
 
         if (isPlaying && !activePlayer) {
@@ -1916,15 +1935,10 @@
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
           state.players.set(slotIdx, newPlayer);
-          if (state.fsSlotIdx !== null && state.fsSlotIdx !== slotIdx) {
-            newPlayer.suspend("occluded");
-          } else {
-            newPlayer.start(startStaggerIdx++ * 65);
-          }
+          newPlayer.start(startStaggerIdx++ * 65);
         } else if (isPlaying && activePlayer) {
-          const desiredQ = state.fsAutoHdSlot === slotIdx ? "main" : effectiveQ;
-          if (activePlayer.quality !== desiredQ) {
-            activePlayer.setQuality(desiredQ);
+          if (activePlayer.quality !== effectiveQ) {
+            activePlayer.setQuality(effectiveQ);
           }
           if (existing.psBtn) {
             existing.psBtn.innerHTML = "&#9632;";
@@ -1982,17 +1996,22 @@
       }
 
       const cellHasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
+      const showCamClock = Boolean(cam.show_clock);
+      if (showCamClock) ensureLiveOsdClockTicker();
       cell.innerHTML = `
         <div class="cell-video-wrap">
           <video autoplay muted playsinline></video>
           <div class="rec-badge hidden">REC 00:00</div>
+          <div class="cam-osd-clock${showCamClock ? "" : " hidden"}">${showCamClock ? fmtLiveOsdNow() : ""}</div>
           <div class="cell-overlay">${isPlaying ? window.CctvI18n.t("Подключение...", "Connecting...") : window.CctvI18n.t("Поток остановлен", "Stream stopped")}</div>
           <div class="cell-hover-bar">
             <button class="hover-btn btn-h-pause" title="${window.CctvI18n.t("Пауза / Продолжить", "Pause / Resume")}">&#9208;</button>
+            ${cam.has_sub && canUseHd() ? `<button class="hover-btn hover-q-btn btn-h-q ${effectiveQ === "main" ? "is-hd" : ""}" title="${window.CctvI18n.t("Переключить SD/HD", "Switch SD/HD")}">${qLabel}</button>` : ""}
             <button class="hover-btn btn-h-snap" title="${window.CctvI18n.t("Снимок кадра (JPG)", "Take snapshot (JPG)")}">&#128247;</button>
             <button class="hover-btn btn-h-rec" title="${window.CctvI18n.t("Записать видео на ПК", "Record video to this computer")}">&#9210;</button>
             <button class="hover-btn btn-h-mute" title="${window.CctvI18n.t("Включить / выключить звук", "Toggle audio")}">&#128263;</button>
             <button class="hover-btn btn-h-zoom hidden" title="${window.CctvI18n.t("Сбросить цифровой зум (1×)", "Reset digital zoom (1×)")}">1×</button>
+            ${canFullscreen() ? `<button class="hover-btn btn-h-fs" title="${window.CctvI18n.t("Выйти из полного экрана", "Exit full screen")}">&times;</button>` : ""}
           </div>
         </div>
         <div class="cell-footer">
@@ -2024,6 +2043,7 @@
       const overlay = cell.querySelector(".cell-overlay");
       const dot = cell.querySelector(".status-dot");
       const recBadge = cell.querySelector(".rec-badge");
+      const clockEl = cell.querySelector(".cam-osd-clock");
       const hoverBar = cell.querySelector(".cell-hover-bar");
 
       // --- Digital Zoom (mouse wheel) & Pan (drag when zoomed) ---
@@ -2058,7 +2078,9 @@
       };
 
       const isCellFullscreen = () =>
-        document.fullscreenElement === videoWrap || document.fullscreenElement === cell;
+        document.fullscreenElement === videoWrap ||
+        document.fullscreenElement === cell ||
+        videoWrap.classList.contains("is-pseudo-fs");
 
       videoWrap.addEventListener(
         "wheel",
@@ -2280,6 +2302,8 @@
 
       const psBtn = cell.querySelector(".btn-play-stop");
       const qBtn = cell.querySelector(".btn-q");
+      const hoverQBtn = cell.querySelector(".btn-h-q");
+      const hoverFsBtn = cell.querySelector(".btn-h-fs");
 
       state.cellMap.set(slotIdx, {
         cell,
@@ -2289,8 +2313,10 @@
         video,
         dot,
         overlay,
+        clockEl,
         psBtn,
         qBtn,
+        hoverQBtn,
         pauseBtn,
         updateStatus,
         abort: cellAbort,
@@ -2301,11 +2327,7 @@
       if (isPlaying) {
         const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
         state.players.set(slotIdx, player);
-        if (state.fsSlotIdx !== null && state.fsSlotIdx !== slotIdx) {
-          player.suspend("occluded");
-        } else {
-          player.start(startStaggerIdx++ * 65);
-        }
+        player.start(startStaggerIdx++ * 65);
       }
 
       psBtn.addEventListener("click", (e) => {
@@ -2317,20 +2339,25 @@
         renderAllLive();
       });
 
-      if (qBtn) {
-        qBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          const curSlot = state.slots[slotIdx];
-          if (!curSlot) return;
-          if (state.fsAutoHdSlot === slotIdx) state.fsAutoHdSlot = null;
-          curSlot.quality = curSlot.quality === "sub" ? "main" : "sub";
-          qBtn.textContent = curSlot.quality === "sub" ? "SD" : "HD";
-          saveLayout();
-          const curPlayer = state.players.get(slotIdx);
-          if (curPlayer) curPlayer.setQuality(curSlot.quality);
-          renderSidebar();
-        });
-      }
+      const handleQualityToggle = (e) => {
+        e.stopPropagation();
+        const curSlot = state.slots[slotIdx];
+        if (!curSlot) return;
+        curSlot.quality = curSlot.quality === "sub" ? "main" : "sub";
+        const lbl = curSlot.quality === "sub" ? "SD" : "HD";
+        if (qBtn) qBtn.textContent = lbl;
+        if (hoverQBtn) {
+          hoverQBtn.textContent = lbl;
+          hoverQBtn.classList.toggle("is-hd", curSlot.quality === "main");
+        }
+        saveLayout();
+        const curPlayer = state.players.get(slotIdx);
+        if (curPlayer) curPlayer.setQuality(curSlot.quality);
+        renderSidebar();
+      };
+
+      if (qBtn) qBtn.addEventListener("click", handleQualityToggle);
+      if (hoverQBtn) hoverQBtn.addEventListener("click", handleQualityToggle);
 
       cell.querySelector(".btn-reload").addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2349,16 +2376,55 @@
         }
       });
 
+      let fsTapTimer = null;
+
+      const showFsControlsBriefly = () => {
+        videoWrap.classList.add("fs-controls-visible");
+        if (fsTapTimer) clearTimeout(fsTapTimer);
+        fsTapTimer = setTimeout(() => {
+          videoWrap.classList.remove("fs-controls-visible");
+        }, 4200);
+      };
+
       const toggleFullscreen = () => {
-        const wrap = cell.querySelector(".cell-video-wrap");
-        if (document.fullscreenElement) {
+        if (document.fullscreenElement === videoWrap) {
           document.exitFullscreen().catch(() => {});
-        } else if (wrap.requestFullscreen) {
-          wrap.requestFullscreen().catch(() => {});
-        } else if (video.webkitEnterFullscreen) {
-          video.webkitEnterFullscreen();
+        } else if (videoWrap.classList.contains("is-pseudo-fs")) {
+          videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
+          syncLiveFullscreenState();
+        } else if (videoWrap.requestFullscreen) {
+          videoWrap.requestFullscreen().then(() => {
+            showFsControlsBriefly();
+          }).catch(() => {
+            videoWrap.classList.add("is-pseudo-fs");
+            showFsControlsBriefly();
+            syncLiveFullscreenState();
+          });
+        } else {
+          // iOS Safari / browsers without element Fullscreen API: pseudo-fullscreen keeps SD/HD & controls!
+          videoWrap.classList.add("is-pseudo-fs");
+          showFsControlsBriefly();
+          syncLiveFullscreenState();
         }
       };
+
+      videoWrap.addEventListener("click", (e) => {
+        if (!isCellFullscreen()) return;
+        if (e.target.closest(".cell-hover-bar")) return;
+        if (videoWrap.classList.contains("fs-controls-visible")) {
+          videoWrap.classList.remove("fs-controls-visible");
+          if (fsTapTimer) clearTimeout(fsTapTimer);
+        } else {
+          showFsControlsBriefly();
+        }
+      });
+
+      if (hoverFsBtn) {
+        hoverFsBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleFullscreen();
+        });
+      }
 
       const fsBtn = cell.querySelector(".btn-fs");
       if (fsBtn) {
@@ -2368,7 +2434,10 @@
         });
       }
       if (canFullscreen()) {
-        cell.querySelector(".cell-video-wrap").addEventListener("dblclick", toggleFullscreen);
+        videoWrap.addEventListener("dblclick", (e) => {
+          if (e.target.closest(".cell-hover-bar")) return;
+          toggleFullscreen();
+        });
       }
 
       const remBtn = cell.querySelector(".btn-remove");
@@ -2900,6 +2969,14 @@
     checkUpdateBtn.addEventListener("click", () => loadAdminUpdateStatus(true));
   }
 
+  async function loadCameras() {
+    try {
+      const cams = await api("/api/cameras");
+      state.cameras = cams;
+      state.cameraMap = new Map(cams.map((c) => [c.id, c]));
+    } catch {}
+  }
+
   async function loadAdminData() {
     loadAdminUpdateStatus(false);
     try {
@@ -3399,7 +3476,7 @@
         <td class="td-primary" data-label="${esc(window.CctvI18n.t("Название", "Name"))}"><b>${esc(cam.name)}</b></td>
         <td data-label="${esc(window.CctvI18n.t("Личные названия", "Personal names"))}">${aliasesHtml}</td>
         <td data-label="${esc(window.CctvI18n.t("Канал", "Channel"))}">#${cam.channel}</td>
-        <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}">${cam.enabled ? window.CctvI18n.t("<span class=\"badge green\">Вкл</span>", "<span class=\"badge green\">On</span>") : window.CctvI18n.t("<span class=\"badge gray\">Выкл</span>", "<span class=\"badge gray\">Off</span>")}</td>
+        <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}">${cam.enabled ? window.CctvI18n.t("<span class=\"badge green\">Вкл</span>", "<span class=\"badge green\">On</span>") : window.CctvI18n.t("<span class=\"badge gray\">Выкл</span>", "<span class=\"badge gray\">Off</span>")}${cam.show_clock ? ` <span class="badge blue" title="${esc(window.CctvI18n.t("Дата и время в углу включены", "Corner date & time overlay enabled"))}">🕒</span>` : ""}</td>
         <td class="td-actions">
           <button class="btn small btn-edit">${window.CctvI18n.t("Изменить", "Edit")}</button>
           <button class="btn small danger btn-del">${window.CctvI18n.t("Удалить", "Delete")}</button>
@@ -3434,6 +3511,102 @@
   }
 
   $("#btn-add-camera").addEventListener("click", () => openCameraModal(null));
+  const camClockOsdBtn = $("#btn-cameras-clock-osd");
+  if (camClockOsdBtn) camClockOsdBtn.addEventListener("click", () => openCamerasClockModal());
+
+  function openCamerasClockModal() {
+    if (!state.adminCameras || state.adminCameras.length === 0) {
+      showToast(window.CctvI18n.t("Сначала добавьте камеры", "Add cameras first"));
+      return;
+    }
+    const groups = new Map();
+    for (const cam of state.adminCameras) {
+      const key = cam.recorder_name || window.CctvI18n.t("Отдельные камеры", "Standalone cameras");
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(cam);
+    }
+    let listHtml = "";
+    for (const [grpName, cams] of groups.entries()) {
+      const itemsHtml = cams
+        .map(
+          (c) => `
+          <label class="perm-item" style="margin:0;padding:6px 10px;border-bottom:1px solid rgba(255,255,255,0.05)">
+            <input type="checkbox" class="clock-osd-cb" value="${c.id}" ${c.show_clock ? "checked" : ""} />
+            <span style="flex:1">${esc(c.name)}</span>
+            <span class="muted small-text">#${c.channel}</span>
+          </label>`
+        )
+        .join("");
+      listHtml += `
+        <div class="perm-group-block" style="margin-bottom:10px">
+          <div style="font-size:12px;font-weight:600;color:var(--muted);padding:6px 10px;background:rgba(255,255,255,0.03);border-bottom:1px solid var(--border)">${esc(grpName)}</div>
+          <div>${itemsHtml}</div>
+        </div>
+      `;
+    }
+
+    openModal(
+      window.CctvI18n.t("🕒 Дата и время поверх камер", "🕒 Date & time overlay on cameras"),
+      `
+      <form id="clock-osd-form">
+        <p class="muted small-text" style="margin-bottom:10px">
+          ${window.CctvI18n.t("Выберите камеры, на которых в правом верхнем углу видео будет выводиться текущая дата и время (и время записи в архиве). Изменения применяются сразу без переподключения потоков.", "Select cameras that will display the current date and time in the top-right corner of the video (and recording time in Archive). Changes apply immediately without reconnecting streams.")}
+        </p>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+          <span id="clock-osd-counter" class="small-text muted"></span>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn small" id="btn-clock-select-all">${window.CctvI18n.t("Выбрать все", "Select all")}</button>
+            <button type="button" class="btn small" id="btn-clock-clear-all">${window.CctvI18n.t("Снять все", "Clear all")}</button>
+          </div>
+        </div>
+        <div style="max-height:360px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
+          ${listHtml}
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
+        </div>
+      </form>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const cbs = Array.from(body.querySelectorAll(".clock-osd-cb"));
+        const counter = body.querySelector("#clock-osd-counter");
+        const updateCounter = () => {
+          const cnt = cbs.filter((cb) => cb.checked).length;
+          if (counter) {
+            counter.textContent = `${window.CctvI18n.t("Выбрано:", "Selected:")} ${cnt} ${window.CctvI18n.t("из", "of")} ${cbs.length}`;
+          }
+        };
+        updateCounter();
+        cbs.forEach((cb) => cb.addEventListener("change", updateCounter));
+        body.querySelector("#btn-clock-select-all").onclick = () => {
+          cbs.forEach((cb) => (cb.checked = true));
+          updateCounter();
+        };
+        body.querySelector("#btn-clock-clear-all").onclick = () => {
+          cbs.forEach((cb) => (cb.checked = false));
+          updateCounter();
+        };
+        body.querySelector("#clock-osd-form").onsubmit = async (e) => {
+          e.preventDefault();
+          const ids = cbs.filter((cb) => cb.checked).map((cb) => Number(cb.value));
+          try {
+            await api("/api/admin/cameras/clock", {
+              method: "PUT",
+              body: JSON.stringify({ camera_ids: ids }),
+            });
+            showToast(window.CctvI18n.t("Настройки даты и времени сохранены", "Date & time overlay settings saved"));
+            closeModal();
+            await Promise.all([loadAdminData(), loadCameras()]);
+            if (state.activeView === "live") renderAllLive();
+          } catch (err) {
+            alert(window.CctvI18n.error(err.message));
+          }
+        };
+      }
+    );
+  }
 
   function openCameraModal(cam) {
     const isEditCam = Boolean(cam && cam.id);
@@ -3487,6 +3660,10 @@
           <input type="checkbox" name="enabled" ${!cam || cam.enabled ? "checked" : ""} />
           ${window.CctvI18n.t("Камера включена", "Camera enabled")}
         </label>
+        <label class="perm-item">
+          <input type="checkbox" name="show_clock" ${cam && cam.show_clock ? "checked" : ""} />
+          ${window.CctvI18n.t("Показывать дату и время в углу видео", "Show date and time in video corner")}
+        </label>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
           <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
@@ -3518,6 +3695,7 @@
             rtsp_url: fd.get("rtsp_url"),
             rtsp_sub_url: fd.get("rtsp_sub_url") || "",
             enabled: fd.get("enabled") === "on",
+            show_clock: fd.get("show_clock") === "on",
           };
           try {
             if (isEditCam) {
@@ -3528,7 +3706,8 @@
               showToast(window.CctvI18n.t("Камера добавлена", "Camera added"));
             }
             closeModal();
-            loadAdminData();
+            await Promise.all([loadAdminData(), loadCameras()]);
+            if (state.activeView === "live") renderAllLive();
           } catch (err) {
             alert(window.CctvI18n.error(err.message));
           }

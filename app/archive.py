@@ -1419,7 +1419,7 @@ async def _stream_altcam_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
-        if download:
+        if download or quality != "main":
             threads, v_args = _download_video_encode_args(quality, force_h264=is_hevc)
             in_fmt = "hevc" if is_hevc else "h264"
             extra_in = ["-fflags", "+genpts"] if (is_hevc or quality != "main") else [
@@ -1573,11 +1573,12 @@ async def _stream_rtsp_ffmpeg_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
-        threads, v_args = _download_video_encode_args(quality) if download else ("1", ["-c:v", "copy"])
+        threads, v_args = _download_video_encode_args(quality) if (download or quality != "main") else ("1", ["-c:v", "copy"])
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-threads", threads,
             "-rtsp_transport", "tcp",
+            "-rw_timeout", "10000000",
             "-i", rtsp_url,
             "-t", str(max(5, min(1800, int(duration_sec)))),
             *v_args, "-an",
@@ -1684,8 +1685,8 @@ async def _stream_tantos_qv_mp4(
             if download
             else "frag_every_frame+empty_moov+default_base_moof"
         )
-        threads, v_args = _download_video_encode_args(quality) if download else ("1", ["-c:v", "copy"])
-        is_transcoding = download and quality != "main"
+        threads, v_args = _download_video_encode_args(quality) if (download or quality != "main") else ("1", ["-c:v", "copy"])
+        is_transcoding = quality != "main"
         in_flags = (
             ["-fflags", "+genpts+discardcorrupt"]
             if is_transcoding
