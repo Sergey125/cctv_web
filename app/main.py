@@ -1200,17 +1200,134 @@ def user_rename_camera(camera_id: int, body: UserCameraRename, user=Depends(get_
 # ---------- Authenticated Stream Proxy (WebSocket + Snapshot) ----------
 
 _ACTIVE_WS_STREAMS = 0
-_METRICS_PREV: Dict[str, Any] = {"ts": 0.0, "cpu_total": 0, "cpu_idle": 0, "rx": 0, "tx": 0}
+_APP_STARTED_MONO = time.monotonic()
+_METRICS_PREV: Dict[str, Any] = {"ts": 0.0, "cg_cpu_usec": -1, "host_cpu_total": 0, "host_cpu_idle": 0, "rx": 0, "tx": 0}
 _METRICS_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
 
 
+def _read_cgroup_cpu_usec() -> Optional[int]:
+    """Read cumulative CPU usage in microseconds for the CCTV container (cgroup v2, v1, or /proc/self fallback)."""
+    # cgroup v2
+    try:
+        with open("/sys/fs/cgroup/cpu.stat", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("usage_usec "):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    # cgroup v1 (nanoseconds)
+    for p in ("/sys/fs/cgroup/cpuacct/cpuacct.usage", "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage"):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                return int(f.read().strip()) // 1000
+        except OSError:
+            pass
+    # Non-container fallback: current process CPU time
+    try:
+        return int(time.process_time() * 1_000_000)
+    except Exception:
+        return None
+
+
+def _read_cgroup_cpu_cores() -> float:
+    host_cores = float(os.cpu_count() or 1)
+    # cgroup v2 cpu.max: "<quota> <period>" or "max <period>"
+    try:
+        with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
+            parts = f.read().strip().split()
+            if len(parts) >= 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    return max(0.1, min(host_cores, q / p))
+    except Exception:
+        pass
+    # cgroup v1
+    try:
+        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as fq, open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8"
+        ) as fp:
+            q, p = int(fq.read().strip()), int(fp.read().strip())
+            if q > 0 and p > 0:
+                return max(0.1, min(host_cores, q / p))
+    except Exception:
+        pass
+    return host_cores
+
+
+def _read_cgroup_mem_bytes() -> Tuple[Optional[int], Optional[int]]:
+    """Return (used_bytes, limit_bytes) for the CCTV container; limit_bytes is None if unlimited."""
+    used: Optional[int] = None
+    limit: Optional[int] = None
+    # cgroup v2
+    try:
+        with open("/sys/fs/cgroup/memory.current", "r", encoding="utf-8") as f:
+            cur = int(f.read().strip())
+        inactive_file = 0
+        try:
+            with open("/sys/fs/cgroup/memory.stat", "r", encoding="utf-8") as sf:
+                for line in sf:
+                    if line.startswith("inactive_file "):
+                        inactive_file = int(line.split()[1])
+                        break
+        except OSError:
+            pass
+        used = max(0, cur - inactive_file)
+        try:
+            with open("/sys/fs/cgroup/memory.max", "r", encoding="utf-8") as lf:
+                raw_lim = lf.read().strip()
+                if raw_lim != "max":
+                    v = int(raw_lim)
+                    if 0 < v < (1 << 60):
+                        limit = v
+        except OSError:
+            pass
+        return used, limit
+    except OSError:
+        pass
+    # cgroup v1
+    try:
+        with open("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r", encoding="utf-8") as f:
+            cur = int(f.read().strip())
+        inactive_file = 0
+        try:
+            with open("/sys/fs/cgroup/memory/memory.stat", "r", encoding="utf-8") as sf:
+                for line in sf:
+                    if line.startswith("total_inactive_file "):
+                        inactive_file = int(line.split()[1])
+                        break
+        except OSError:
+            pass
+        used = max(0, cur - inactive_file)
+        try:
+            with open("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r", encoding="utf-8") as lf:
+                v = int(lf.read().strip())
+                if 0 < v < (1 << 60):
+                    limit = v
+        except OSError:
+            pass
+        return used, limit
+    except OSError:
+        pass
+    # Fallback: current process RSS
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    used = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    return used, limit
+
+
 def _read_proc_cpu_ticks() -> Tuple[int, int]:
+    """Read host CPU ticks without double-counting KVM guest/guest_nice (vals[:8])."""
     try:
         with open("/proc/stat", "r", encoding="utf-8") as f:
             line = f.readline()
         parts = line.split()
         if len(parts) >= 5 and parts[0] == "cpu":
-            vals = [int(x) for x in parts[1:]]
+            vals = [int(x) for x in parts[1:9]]
             idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
             total = sum(vals)
             return total, idle
@@ -1266,14 +1383,6 @@ def _read_proc_net_bytes() -> Tuple[int, int, int]:
     return rx_total, tx_total, ifaces
 
 
-def _read_uptime_sec() -> int:
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as f:
-            return int(float(f.read().split()[0]))
-    except Exception:
-        return 0
-
-
 @app.get("/api/system/metrics")
 async def get_system_metrics(_=Depends(require_server_stats_access)):
     now = time.monotonic()
@@ -1284,47 +1393,81 @@ async def get_system_metrics(_=Depends(require_server_stats_access)):
 
     # On the very first call after boot, collect a short 150ms baseline so CPU% and net speed are immediately accurate
     if _METRICS_PREV["ts"] <= 0.0:
-        c_tot0, c_idle0 = _read_proc_cpu_ticks()
+        cg_u0 = _read_cgroup_cpu_usec()
+        h_tot0, h_idle0 = _read_proc_cpu_ticks()
         rx0, tx0, _ = _read_proc_net_bytes()
-        _METRICS_PREV.update({"ts": time.monotonic(), "cpu_total": c_tot0, "cpu_idle": c_idle0, "rx": rx0, "tx": tx0})
+        _METRICS_PREV.update({
+            "ts": time.monotonic(),
+            "cg_cpu_usec": -1 if cg_u0 is None else cg_u0,
+            "host_cpu_total": h_tot0,
+            "host_cpu_idle": h_idle0,
+            "rx": rx0,
+            "tx": tx0,
+        })
         await asyncio.sleep(0.15)
         now = time.monotonic()
 
-    c_tot, c_idle = _read_proc_cpu_ticks()
+    cg_u = _read_cgroup_cpu_usec()
+    h_tot, h_idle = _read_proc_cpu_ticks()
     rx, tx, ifaces = _read_proc_net_bytes()
     dt = max(0.05, now - _METRICS_PREV["ts"])
 
-    d_tot = c_tot - _METRICS_PREV["cpu_total"]
-    d_idle = c_idle - _METRICS_PREV["cpu_idle"]
-    cpu_pct = round(max(0.0, min(100.0, ((d_tot - d_idle) / d_tot) * 100.0)), 1) if d_tot > 0 else 0.0
+    eff_cores = _read_cgroup_cpu_cores()
+    if cg_u is not None and _METRICS_PREV["cg_cpu_usec"] >= 0:
+        d_cg = max(0, cg_u - _METRICS_PREV["cg_cpu_usec"])
+        cpu_one_core_pct = round((d_cg / (dt * 1_000_000.0)) * 100.0, 1)
+        cpu_pct = round(max(0.0, min(100.0, cpu_one_core_pct / eff_cores)), 1)
+    else:
+        cpu_one_core_pct = 0.0
+        cpu_pct = 0.0
+
+    d_htot = h_tot - _METRICS_PREV["host_cpu_total"]
+    d_hidle = h_idle - _METRICS_PREV["host_cpu_idle"]
+    host_cpu_pct = round(max(0.0, min(100.0, ((d_htot - d_hidle) / d_htot) * 100.0)), 1) if d_htot > 0 else 0.0
 
     d_rx = max(0, rx - _METRICS_PREV["rx"])
     d_tx = max(0, tx - _METRICS_PREV["tx"])
     rx_bps = int(d_rx / dt)
     tx_bps = int(d_tx / dt)
 
-    _METRICS_PREV.update({"ts": now, "cpu_total": c_tot, "cpu_idle": c_idle, "rx": rx, "tx": tx})
+    _METRICS_PREV.update({
+        "ts": now,
+        "cg_cpu_usec": -1 if cg_u is None else cg_u,
+        "host_cpu_total": h_tot,
+        "host_cpu_idle": h_idle,
+        "rx": rx,
+        "tx": tx,
+    })
 
-    ram_total_mb, ram_used_mb, ram_avail_mb, ram_pct = _read_proc_mem_mb()
-    try:
-        la1, la5, _ = os.getloadavg()
-    except OSError:
-        la1, la5 = 0.0, 0.0
+    host_ram_total_mb, host_ram_used_mb, _, host_ram_pct = _read_proc_mem_mb()
+    cg_mem_bytes, cg_lim_bytes = _read_cgroup_mem_bytes()
+    ram_used_mb = round((cg_mem_bytes or 0) / (1024 * 1024), 1)
+    if cg_lim_bytes is not None and cg_lim_bytes > 0:
+        ram_limit_mb = min(host_ram_total_mb, cg_lim_bytes // (1024 * 1024)) if host_ram_total_mb > 0 else (cg_lim_bytes // (1024 * 1024))
+        ram_has_limit = True
+    else:
+        ram_limit_mb = host_ram_total_mb
+        ram_has_limit = False
+    ram_pct = round(max(0.0, min(100.0, (ram_used_mb / ram_limit_mb) * 100.0)), 1) if ram_limit_mb > 0 else 0.0
 
     payload = {
+        "scope": "cctv",
         "cpu_percent": cpu_pct,
-        "cpu_cores": os.cpu_count() or 1,
-        "load_1m": round(la1, 2),
-        "load_5m": round(la5, 2),
-        "ram_total_mb": ram_total_mb,
+        "cpu_one_core_percent": cpu_one_core_pct,
+        "cpu_cores": round(eff_cores, 1) if eff_cores != int(eff_cores) else int(eff_cores),
         "ram_used_mb": ram_used_mb,
-        "ram_avail_mb": ram_avail_mb,
+        "ram_total_mb": ram_limit_mb,
+        "ram_has_limit": ram_has_limit,
         "ram_percent": ram_pct,
         "net_rx_bps": rx_bps,
         "net_tx_bps": tx_bps,
         "net_interfaces": ifaces,
         "active_streams": max(0, _ACTIVE_WS_STREAMS),
-        "uptime_sec": _read_uptime_sec(),
+        "uptime_sec": int(max(0.0, now - _APP_STARTED_MONO)),
+        "host_cpu_percent": host_cpu_pct,
+        "host_ram_used_mb": host_ram_used_mb,
+        "host_ram_total_mb": host_ram_total_mb,
+        "host_ram_percent": host_ram_pct,
     }
     _METRICS_CACHE["ts"] = now
     _METRICS_CACHE["data"] = payload

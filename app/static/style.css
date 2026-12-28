@@ -2390,7 +2390,16 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   font-variant-numeric: tabular-nums;
 }
 
-/* Keep the interface language selector and session controls visible on phones. */
+/* Touch devices: show camera hover controls when a cell is tapped/selected */
+@media (hover: none) {
+  .grid-cell.selected .cell-hover-bar {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+}
+
+/* Keep the interface language selector, server gauges and controls comfortable on phones. */
 @media (max-width: 760px) {
   .topbar {
     height: auto;
@@ -2404,5 +2413,78 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
     min-width: 0;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .srv-gauges-bar {
+    gap: 6px;
+    padding: 2px 7px;
+    height: 28px;
+  }
+
+  .srv-ring {
+    width: 24px;
+    height: 24px;
+  }
+
+  .srv-gauge-val {
+    width: 24px;
+    font-size: 8px;
+  }
+
+  .srv-gauge-lbl {
+    display: none;
+  }
+
+  .srv-net-text {
+    min-width: 46px;
+    font-size: 9.5px;
+  }
+
+  .grid-bottom-bar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .table-wrap {
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@media (max-width: 600px) {
+  #live-clock {
+    display: none;
+  }
+
+  .brand {
+    font-size: 14px;
+  }
+
+  .nav-btn {
+    padding: 5px 9px;
+    font-size: 12.5px;
+  }
+
+  .form-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .perm-switch-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .modal-box {
+    max-height: 92dvh;
+  }
+
+  .hover-btn, .cam-ctrl-btn {
+    min-width: 30px;
+    min-height: 28px;
   }
 }

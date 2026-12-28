@@ -379,7 +379,13 @@
   function fmtRamGb(mb) {
     const n = Number(mb) || 0;
     if (n >= 1024) return `${(n / 1024).toFixed(1)} ${window.CctvI18n.t("ГБ", "GB")}`;
-    return `${n} ${window.CctvI18n.t("МБ", "MB")}`;
+    return `${Math.round(n)} ${window.CctvI18n.t("МБ", "MB")}`;
+  }
+
+  function fmtRamCompact(mb) {
+    const n = Number(mb) || 0;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)}${window.CctvI18n.t("Г", "G")}`;
+    return `${Math.round(n)}${window.CctvI18n.t("М", "M")}`;
   }
 
   function fmtUptimeShort(sec) {
@@ -405,22 +411,26 @@
     const bar = $("#server-metrics-bar");
     if (!bar) return;
 
-    const cpuPct = Math.round(Number(m.cpu_percent) || 0);
-    const ramPct = Math.round(Number(m.ram_percent) || 0);
+    const cpuRaw = Number(m.cpu_percent) || 0;
+    const cpuPct = Math.round(cpuRaw);
+    const ramRaw = Number(m.ram_percent) || 0;
+    const ramMb = Number(m.ram_used_mb) || 0;
     const totalBps = (Number(m.net_rx_bps) || 0) + (Number(m.net_tx_bps) || 0);
     const totalMbps = (totalBps * 8) / 1_000_000;
+    const cpuArc = cpuRaw > 0 ? Math.max(4, Math.min(100, cpuRaw)) : 0;
+    const ramArc = ramMb > 0 ? Math.max(4, Math.min(100, ramRaw)) : 0;
     // Visual fill for network circle: smooth 0..100% mapped against 100 Mbps link scale
     const netPct = totalBps > 0 ? Math.max(6, Math.min(100, Math.round(totalMbps))) : 0;
 
     const cpuItem = $("#srv-g-cpu");
     const ramItem = $("#srv-g-ram");
     const netItem = $("#srv-g-net");
-    if (cpuItem) cpuItem.className = `srv-gauge-item ${metricLevelClass(cpuPct)}`;
-    if (ramItem) ramItem.className = `srv-gauge-item ${metricLevelClass(ramPct)}`;
+    if (cpuItem) cpuItem.className = `srv-gauge-item ${metricLevelClass(cpuRaw)}`;
+    if (ramItem) ramItem.className = `srv-gauge-item ${metricLevelClass(ramRaw)}`;
     if (netItem) netItem.className = `srv-gauge-item srv-gauge-net ${metricLevelClass(netPct)}`;
 
-    applyRingArc($("#srv-ring-cpu"), cpuPct, SRV_RING_C);
-    applyRingArc($("#srv-ring-ram"), ramPct, SRV_RING_C);
+    applyRingArc($("#srv-ring-cpu"), cpuArc, SRV_RING_C);
+    applyRingArc($("#srv-ring-ram"), ramArc, SRV_RING_C);
     applyRingArc($("#srv-ring-net"), netPct, SRV_RING_C);
 
     const cpuVal = $("#srv-val-cpu");
@@ -428,14 +438,14 @@
     const rxVal = $("#srv-val-net-rx");
     const txVal = $("#srv-val-net-tx");
     if (cpuVal) cpuVal.textContent = `${cpuPct}%`;
-    if (ramVal) ramVal.textContent = `${ramPct}%`;
+    if (ramVal) ramVal.textContent = fmtRamCompact(ramMb);
     if (rxVal) rxVal.textContent = `↓ ${fmtNetCompact(m.net_rx_bps)}`;
     if (txVal) txVal.textContent = `↑ ${fmtNetCompact(m.net_tx_bps)}`;
 
     bar.title = [
-      `${window.CctvI18n.t("ЦП:", "CPU:")} ${m.cpu_percent}% (${m.cpu_cores} ${window.CctvI18n.t("яд.", "cores")}, LA ${m.load_1m})`,
-      `${window.CctvI18n.t("ОЗУ:", "RAM:")} ${fmtRamGb(m.ram_used_mb)} / ${fmtRamGb(m.ram_total_mb)} (${m.ram_percent}%)`,
-      `${window.CctvI18n.t("Сеть:", "Network:")} ↓ ${fmtNetFull(m.net_rx_bps)} · ↑ ${fmtNetFull(m.net_tx_bps)}`,
+      `CCTV Web — ${window.CctvI18n.t("ЦП:", "CPU:")} ${m.cpu_percent}% (${m.cpu_one_core_percent ?? m.cpu_percent}% ${window.CctvI18n.t("от 1 ядра", "of 1 core")})`,
+      `CCTV Web — ${window.CctvI18n.t("ОЗУ:", "RAM:")} ${fmtRamGb(m.ram_used_mb)} / ${fmtRamGb(m.ram_total_mb)} (${m.ram_percent}%)`,
+      `CCTV Web — ${window.CctvI18n.t("Сеть:", "Network:")} ↓ ${fmtNetFull(m.net_rx_bps)} · ↑ ${fmtNetFull(m.net_tx_bps)}`,
       `${window.CctvI18n.t("Активных потоков:", "Active streams:")} ${m.active_streams || 0}`,
       window.CctvI18n.t("Нажмите для подробностей", "Click for details"),
     ].join("\n");
@@ -488,7 +498,7 @@
   function openServerMetricsModal() {
     if (!canViewServerStats()) return;
     openModal(
-      window.CctvI18n.t("Нагрузка на сервер", "Server Load"),
+      window.CctvI18n.t("Нагрузка CCTV Web", "CCTV Web Load"),
       `
       <div class="srv-modal-grid">
         <div class="srv-modal-card" id="srvm-card-cpu">
@@ -499,7 +509,7 @@
             </svg>
             <span class="srv-ring-lg-val" id="srvm-val-cpu">--%</span>
           </div>
-          <div class="srv-modal-title">${window.CctvI18n.t("Процессор (ЦП)", "Processor (CPU)")}</div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Процессор (CCTV)", "Processor (CCTV)")}</div>
           <div class="srv-modal-sub" id="srvm-sub-cpu">—</div>
         </div>
 
@@ -509,9 +519,9 @@
               <circle class="srv-ring-bg" cx="37" cy="37" r="32"></circle>
               <circle class="srv-ring-fg" id="srvm-ring-ram" cx="37" cy="37" r="32"></circle>
             </svg>
-            <span class="srv-ring-lg-val" id="srvm-val-ram">--%</span>
+            <span class="srv-ring-lg-val" id="srvm-val-ram" style="font-size:13px">--</span>
           </div>
-          <div class="srv-modal-title">${window.CctvI18n.t("Память (ОЗУ)", "Memory (RAM)")}</div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Память (CCTV)", "Memory (CCTV)")}</div>
           <div class="srv-modal-sub" id="srvm-sub-ram">—</div>
         </div>
 
@@ -523,15 +533,16 @@
             </svg>
             <span class="srv-ring-lg-val" id="srvm-val-net" style="font-size:12px">--</span>
           </div>
-          <div class="srv-modal-title">${window.CctvI18n.t("Сеть (контейнер)", "Network (server)")}</div>
+          <div class="srv-modal-title">${window.CctvI18n.t("Сеть (CCTV)", "Network (CCTV)")}</div>
           <div class="srv-modal-sub" id="srvm-sub-net">—</div>
         </div>
       </div>
 
       <div class="srv-modal-footer">
         <span id="srvm-streams">${window.CctvI18n.t("Активных видеопотоков:", "Active video streams:")} —</span>
-        <span id="srvm-uptime">${window.CctvI18n.t("Аптайм:", "Uptime:")} —</span>
+        <span id="srvm-uptime">${window.CctvI18n.t("Работает:", "Uptime:")} —</span>
       </div>
+      <div class="srv-modal-footer" style="margin-top:6px;opacity:0.78;font-size:11.5px" id="srvm-host-ref"></div>
       <div class="modal-actions">
         <button type="button" class="btn primary" id="srvm-close-btn">${window.CctvI18n.t("Закрыть", "Close")}</button>
       </div>
@@ -549,8 +560,11 @@
           if (!m) return;
           const cpuPct = Number(m.cpu_percent) || 0;
           const ramPct = Number(m.ram_percent) || 0;
+          const ramMb = Number(m.ram_used_mb) || 0;
           const totalBps = (Number(m.net_rx_bps) || 0) + (Number(m.net_tx_bps) || 0);
           const totalMbps = (totalBps * 8) / 1_000_000;
+          const cpuArc = cpuPct > 0 ? Math.max(4, Math.min(100, cpuPct)) : 0;
+          const ramArc = ramMb > 0 ? Math.max(4, Math.min(100, ramPct)) : 0;
           const netPct = totalBps > 0 ? Math.max(6, Math.min(100, Math.round(totalMbps))) : 0;
 
           const rCpu = body.querySelector("#srvm-ring-cpu");
@@ -559,22 +573,27 @@
           if (rCpu) rCpu.style.stroke = colorFor(cpuPct);
           if (rRam) rRam.style.stroke = colorFor(ramPct);
           if (rNet) rNet.style.stroke = colorFor(netPct);
-          applyRingArc(rCpu, cpuPct, SRV_RING_LG_C);
-          applyRingArc(rRam, ramPct, SRV_RING_LG_C);
+          applyRingArc(rCpu, cpuArc, SRV_RING_LG_C);
+          applyRingArc(rRam, ramArc, SRV_RING_LG_C);
           applyRingArc(rNet, netPct, SRV_RING_LG_C);
 
-          body.querySelector("#srvm-val-cpu").textContent = `${Math.round(cpuPct)}%`;
-          body.querySelector("#srvm-sub-cpu").textContent = `${m.cpu_cores} ${window.CctvI18n.t("ядер", "cores")} · LA ${m.load_1m} / ${m.load_5m}`;
+          body.querySelector("#srvm-val-cpu").textContent = cpuPct < 10 ? `${cpuPct.toFixed(1)}%` : `${Math.round(cpuPct)}%`;
+          body.querySelector("#srvm-sub-cpu").textContent = `${m.cpu_one_core_percent ?? cpuPct}% ${window.CctvI18n.t("от 1 ядра", "of 1 core")} · ${m.cpu_cores} ${window.CctvI18n.t("ядер", "cores")}`;
 
-          body.querySelector("#srvm-val-ram").textContent = `${Math.round(ramPct)}%`;
-          body.querySelector("#srvm-sub-ram").textContent = `${fmtRamGb(m.ram_used_mb)} / ${fmtRamGb(m.ram_total_mb)}`;
+          body.querySelector("#srvm-val-ram").textContent = fmtRamCompact(ramMb);
+          body.querySelector("#srvm-sub-ram").textContent = `${fmtRamGb(ramMb)} / ${fmtRamGb(m.ram_total_mb)} (${ramPct}%)`;
 
           body.querySelector("#srvm-val-net").textContent = fmtNetCompact(totalBps);
           body.querySelector("#srvm-sub-net").textContent = `↓ ${fmtNetFull(m.net_rx_bps)}\n↑ ${fmtNetFull(m.net_tx_bps)}`;
           body.querySelector("#srvm-sub-net").style.whiteSpace = "pre-line";
 
           body.querySelector("#srvm-streams").textContent = `${window.CctvI18n.t("Активных видеопотоков:", "Active video streams:")} ${m.active_streams || 0}`;
-          body.querySelector("#srvm-uptime").textContent = `${window.CctvI18n.t("Аптайм:", "Uptime:")} ${fmtUptimeShort(m.uptime_sec)}`;
+          body.querySelector("#srvm-uptime").textContent = `${window.CctvI18n.t("Работает:", "Uptime:")} ${fmtUptimeShort(m.uptime_sec)}`;
+
+          const hostRef = body.querySelector("#srvm-host-ref");
+          if (hostRef && m.host_ram_total_mb) {
+            hostRef.textContent = `${window.CctvI18n.t("Справочно (весь сервер):", "Host total (reference):")} ${window.CctvI18n.t("ЦП", "CPU")} ${m.host_cpu_percent}% · ${window.CctvI18n.t("ОЗУ", "RAM")} ${fmtRamGb(m.host_ram_used_mb)} / ${fmtRamGb(m.host_ram_total_mb)} (${m.host_ram_percent}%)`;
+          }
         };
         srvMetricsModalUpdater = paint;
         if (srvLastMetrics) paint(srvLastMetrics);
