@@ -235,6 +235,11 @@
     const hms = secToHMS(sec);
     const fullStr = `${fmtDisplayDate(arch.selectedDate)} ${hms}`;
     if (el) el.textContent = fullStr;
+    const calMobLbl = $("#arch-mobile-cal-label");
+    if (calMobLbl && arch.selectedDate) {
+      const parts = String(arch.selectedDate).split("-");
+      if (parts.length === 3) calMobLbl.textContent = `${parts[2]}.${parts[1]}`;
+    }
     if (osd) {
       if (showOsd) {
         osd.textContent = fullStr;
@@ -598,6 +603,13 @@
 
   async function selectDate(isoDate) {
     arch.selectedDate = isoDate;
+    const calMobLbl = $("#arch-mobile-cal-label");
+    if (calMobLbl && isoDate) {
+      const parts = String(isoDate).split("-");
+      if (parts.length === 3) calMobLbl.textContent = `${parts[2]}.${parts[1]}`;
+    }
+    const calCard = document.querySelector(".arch-calendar-card");
+    if (calCard && window.innerWidth <= 760) calCard.classList.remove("mob-cal-open");
     const [y, m] = isoDate.split("-").map(Number);
     if (y !== arch.calYear || m !== arch.calMonth) {
       arch.calYear = y;
@@ -2670,16 +2682,68 @@
       });
     }
 
-    // Interactive Vertical Timeline Scrubbing (hover + click + drag)
+    // Mobile calendar drawer toggle (keeps video + timeline/events immediately visible on phones)
+    const mobCalToggle = $("#arch-mobile-cal-toggle");
+    if (mobCalToggle) {
+      mobCalToggle.onclick = () => {
+        const calCard = document.querySelector(".arch-calendar-card");
+        if (calCard) calCard.classList.toggle("mob-cal-open");
+      };
+    }
+
+    // Pinch-to-zoom (2 fingers) & touch pan on Archive video for mobile
+    let archPinchDist0 = 0;
+    let archPinchZoom0 = 1;
+    let archTouchPan = false;
+    let archTouchPanX = 0;
+    let archTouchPanY = 0;
+    videoWrap.addEventListener("touchstart", (e) => {
+      if (e.target.closest(".arch-fs-bar") || e.target === zoomResetBtn) return;
+      if (e.touches.length === 2) {
+        archTouchPan = false;
+        archPinchDist0 = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        archPinchZoom0 = arch.dz || 1;
+      } else if (e.touches.length === 1 && arch.dz > 1.01) {
+        archTouchPan = true;
+        archTouchPanX = e.touches[0].clientX - arch.panX * arch.dz;
+        archTouchPanY = e.touches[0].clientY - arch.panY * arch.dz;
+      }
+    }, { passive: true });
+    videoWrap.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 2 && archPinchDist0 > 10) {
+        e.preventDefault();
+        const dist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        arch.dz = Math.max(1, Math.min(5, archPinchZoom0 * (dist / archPinchDist0)));
+        applyZoom();
+      } else if (archTouchPan && e.touches.length === 1 && arch.dz > 1.01) {
+        e.preventDefault();
+        arch.panX = (e.touches[0].clientX - archTouchPanX) / arch.dz;
+        arch.panY = (e.touches[0].clientY - archTouchPanY) / arch.dz;
+        applyZoom();
+      }
+    }, { passive: false });
+    videoWrap.addEventListener("touchend", () => {
+      archPinchDist0 = 0;
+      archTouchPan = false;
+    });
+
+    // Interactive Vertical Timeline Scrubbing (mouse + touch)
     const track = $("#arch-timeline-track");
     const hoverEl = $("#arch-tl-hover");
     const hoverTag = $("#arch-tl-hover-tag");
 
-    const secFromMouseEvent = (e) => {
+    const secFromClientY = (clientY) => {
       const rect = track.getBoundingClientRect();
-      const y = e.clientY - rect.top;
+      const y = clientY - rect.top;
       return { y: Math.max(0, Math.min(rect.height, y)), sec: yToSec(y, rect.height) };
     };
+    const secFromMouseEvent = (e) => secFromClientY(e.clientY);
 
     track.addEventListener("mousemove", (e) => {
       const { y, sec } = secFromMouseEvent(e);
@@ -2708,6 +2772,26 @@
       if (arch.selectedCamId && arch.currentSec !== null) {
         playFromSecond(arch.currentSec, "nearest");
       }
+    });
+
+    // Touch tap/scrub on Archive timeline (distinct from vertical scroll)
+    let tlTouchStartY = 0;
+    let tlTouchMoved = false;
+    track.addEventListener("touchstart", (e) => {
+      if (!arch.selectedCamId || e.touches.length !== 1) return;
+      tlTouchStartY = e.touches[0].clientY;
+      tlTouchMoved = false;
+    }, { passive: true });
+    track.addEventListener("touchmove", (e) => {
+      if (e.touches.length !== 1) return;
+      if (Math.abs(e.touches[0].clientY - tlTouchStartY) > 10) tlTouchMoved = true;
+    }, { passive: true });
+    track.addEventListener("touchend", (e) => {
+      if (!arch.selectedCamId || tlTouchMoved || !e.changedTouches || !e.changedTouches.length) return;
+      const { sec } = secFromClientY(e.changedTouches[0].clientY);
+      arch.currentSec = sec;
+      updateClockDisplay(sec);
+      playFromSecond(sec, "nearest");
     });
   }
 

@@ -218,9 +218,9 @@ class CCTVPlayer {
       if (this.destroyed || this.suspended || this.pausedByUser || document.hidden) return;
       const now = Date.now();
 
-      // 1. Handshake / codec negotiation hung (no SourceBuffer yet)
+      // 1. Handshake / codec negotiation / first keyframe wait (DevLine/long-GOP NVRs can take 5-8s for first IDR)
       if (!this.sb) {
-        if (now - this.lastDataAt > 10000) {
+        if (now - this.lastDataAt > 15000) {
           this._recoverStream("connect_timeout");
         }
         return;
@@ -260,7 +260,7 @@ class CCTVPlayer {
           }
           const stalledMs = now - this.lastProgressAt;
           if (stalledMs > 4500 && !this.stallKicked) {
-            // Soft recovery: jump over any MSE buffer gap and snap to live edge
+            // Soft recovery: jump over any MSE buffer gap and snap to safe live cushion (0.35s)
             this.stallKicked = true;
             this._jumpBufferGap(true);
             // Anchor lastVideoTime at the post-seek position without resetting lastProgressAt
@@ -291,7 +291,7 @@ class CCTVPlayer {
       const lastEnd = b.end(b.length - 1);
 
       if (ct < b.start(0) - 0.05) {
-        this.video.currentTime = Math.max(0, lastEnd - 0.15);
+        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.35);
         return true;
       }
       for (let i = 0; i < b.length - 1; i++) {
@@ -302,8 +302,9 @@ class CCTVPlayer {
           return true;
         }
       }
-      if (snapToLive && lastEnd - ct > 0.35) {
-        this.video.currentTime = Math.max(0, lastEnd - 0.12);
+      if (snapToLive && lastEnd - ct > 0.6) {
+        // Keep 0.35s buffer cushion so low-FPS streams (e.g. 8fps DevLine) never starve immediately
+        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.35);
         return true;
       }
     } catch {}
@@ -429,16 +430,27 @@ class CCTVPlayer {
     if (this.video.paused) return;
     const end = this.video.buffered.end(this.video.buffered.length - 1);
     const start = this.video.buffered.start(0);
+    const lag = end - this.video.currentTime;
 
-    // Keep latency low (jump near live edge if drifted > 1.2s)
-    if (end - this.video.currentTime > 1.2) {
-      this.video.currentTime = Math.max(0, end - 0.15);
+    // Smooth playbackRate catch-up instead of frequent hard seeks!
+    // Hard-seeking long-GOP / low-FPS streams (e.g. DevLine 8fps, 5-8s GOP) forces H.264 decoder
+    // flush + full GOP re-decode, causing visible stutters; gentle 1.06x-1.15x speedup keeps
+    // latency low smoothly with a safe 0.35s jitter cushion, only jumping on large >3s drift.
+    if (lag > 3.0) {
+      this.video.playbackRate = 1.0;
+      this.video.currentTime = Math.max(start, end - 0.35);
+    } else if (lag > 1.6) {
+      if (this.video.playbackRate !== 1.15) this.video.playbackRate = 1.15;
+    } else if (lag > 0.9) {
+      if (this.video.playbackRate !== 1.06) this.video.playbackRate = 1.06;
+    } else if (lag < 0.45) {
+      if (this.video.playbackRate !== 1.0) this.video.playbackRate = 1.0;
     }
 
-    // Tight memory footprint: keep only ~1.5s behind playhead once > 4s accumulated
-    if (this.video.currentTime - start > 4) {
+    // Tight memory footprint: keep enough behind playhead (>=2.5s) to stay smooth on long GOPs
+    if (this.video.currentTime - start > 8) {
       try {
-        this.sb.remove(start, this.video.currentTime - 1.5);
+        this.sb.remove(start, this.video.currentTime - 2.5);
       } catch {
         // ignore if busy
       }

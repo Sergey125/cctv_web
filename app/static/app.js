@@ -307,6 +307,8 @@
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
     $("#app-view").classList.add("hidden");
+    const mobNav = $("#mobile-bottom-nav");
+    if (mobNav) mobNav.classList.add("hidden");
     $("#login-view").classList.add("hidden");
     $("#setup-view").classList.remove("hidden");
     $("#setup-username").focus();
@@ -319,6 +321,8 @@
     if (window.CCTVArchive) window.CCTVArchive.stop();
     state.user = null;
     $("#app-view").classList.add("hidden");
+    const mobNav = $("#mobile-bottom-nav");
+    if (mobNav) mobNav.classList.add("hidden");
     $("#setup-view").classList.add("hidden");
     $("#login-view").classList.remove("hidden");
     $("#login-password").value = "";
@@ -648,6 +652,10 @@
     const audSec = $("#auditor-settings");
     if (audSec) audSec.classList.toggle("hidden", user.role === "admin" || !canViewAudit());
     $("#nav-archive-btn").classList.toggle("hidden", !canUseArchive());
+    const mobNav = $("#mobile-bottom-nav");
+    if (mobNav) mobNav.classList.remove("hidden");
+    const mobArchNav = $("#mob-nav-archive-btn");
+    if (mobArchNav) mobArchNav.classList.toggle("hidden", !canUseArchive());
     $("#btn-start-all-main").classList.toggle("hidden", !canUseHd());
     $("#btn-toggle-all-quality").classList.toggle("hidden", !canUseHd());
     $("#btn-clear-grid").classList.toggle("hidden", !canReorder());
@@ -889,8 +897,10 @@
 
   async function switchMainView(view, targetCamId = null) {
     clearBgPauseState();
+    closeMobileFocusViewer();
     state.activeView = view;
     $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+    $$(".mob-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     $("#view-live").classList.toggle("hidden", view !== "live");
     $("#view-archive").classList.toggle("hidden", view !== "archive");
     $("#view-settings").classList.toggle("hidden", view !== "settings");
@@ -922,7 +932,7 @@
     }
   }
 
-  $$(".nav-btn").forEach((btn) => {
+  $$(".nav-btn, .mob-nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchMainView(btn.dataset.view));
   });
 
@@ -1015,6 +1025,8 @@
     state.fsAutoHdSlot = null;
     const grid = $("#camera-grid");
     if (grid) grid.innerHTML = "";
+    destroyMobileLiveFeed();
+    closeMobileFocusViewer();
   }
 
   // Keep all active grid streams warm across fullscreen enter/exit so exiting fullscreen is instant
@@ -1054,7 +1066,8 @@
   document.addEventListener("visibilitychange", () => {
     if (!state.user) return;
     if (document.hidden) {
-      if (state.activeView !== "live" || state.players.size === 0) return;
+      const hasAnyPlayers = state.players.size > 0 || mobState.players.size > 0 || Boolean(mobFocus.player);
+      if (state.activeView !== "live" || !hasAnyPlayers) return;
       if (state.bgPauseTimer) clearTimeout(state.bgPauseTimer);
       state.bgPauseTimer = setTimeout(() => {
         state.bgPauseTimer = null;
@@ -1063,6 +1076,14 @@
         for (const [slotIdx, player] of state.players.entries()) {
           if (state.recorders.has(slotIdx)) continue;
           player.suspend("bg");
+          suspendedAny = true;
+        }
+        for (const player of mobState.players.values()) {
+          player.suspend("bg");
+          suspendedAny = true;
+        }
+        if (mobFocus.player) {
+          mobFocus.player.suspend("bg");
           suspendedAny = true;
         }
         if (suspendedAny) {
@@ -1086,14 +1107,26 @@
             player.resume("bg", stagger++ * 65);
           }
         }
+        for (const player of mobState.players.values()) {
+          if (player.suspendReasons && player.suspendReasons.has("bg")) {
+            player.resume("bg", stagger++ * 65);
+          }
+        }
+        if (mobFocus.player && mobFocus.player.suspendReasons && mobFocus.player.suspendReasons.has("bg")) {
+          mobFocus.player.resume("bg", 0);
+        }
         if (resumeTour) startTour();
       } else if (state.activeView === "live") {
         // Quick tab/app switch before 3s suspend fired: nudge active players so mobile browsers
         // don't leave streams silently paused or frozen
         for (const player of state.players.values()) {
-          if (typeof player.nudgeOnVisible === "function") {
-            player.nudgeOnVisible(false);
-          }
+          if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(false);
+        }
+        for (const player of mobState.players.values()) {
+          if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(false);
+        }
+        if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
+          mobFocus.player.nudgeOnVisible(false);
         }
       }
     }
@@ -1102,9 +1135,13 @@
   window.addEventListener("online", () => {
     if (!state.user || document.hidden || state.activeView !== "live") return;
     for (const player of state.players.values()) {
-      if (typeof player.nudgeOnVisible === "function") {
-        player.nudgeOnVisible(true);
-      }
+      if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(true);
+    }
+    for (const player of mobState.players.values()) {
+      if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(true);
+    }
+    if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
+      mobFocus.player.nudgeOnVisible(true);
     }
   });
 
@@ -1124,10 +1161,815 @@
         entry.clockEl.textContent = stamp;
       }
     }
+    for (const entry of mobState.cards.values()) {
+      if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
+        if (!stamp) stamp = fmtLiveOsdNow();
+        entry.clockEl.textContent = stamp;
+      }
+    }
+    const focusClk = $("#mob-focus-clock");
+    if (focusClk && !focusClk.classList.contains("hidden")) {
+      if (!stamp) stamp = fmtLiveOsdNow();
+      focusClk.textContent = stamp;
+    }
   }
   function ensureLiveOsdClockTicker() {
     if (liveOsdClockTimer) return;
     liveOsdClockTimer = setInterval(tickLiveOsdClocks, 1000);
+  }
+
+  // ---------- Frigate-Style Mobile Live Feed & Immersive Single-Camera Viewer ----------
+  const mobileMediaQuery = window.matchMedia("(max-width: 760px), (max-height: 500px) and (pointer: coarse)");
+  const isMobileLiveMode = () => mobileMediaQuery.matches || mobFocus.open;
+
+  const mobState = {
+    group: "all",
+    search: "",
+    cols: Number(localStorage.getItem("cctv_mob_cols") || 1) === 2 ? 2 : 1,
+    pausedAll: false,
+    players: new Map(), // camId -> CCTVPlayer
+    cards: new Map(), // camId -> { card, video, dot, overlay, clockEl, qBadge, cam }
+    offTimers: new Map(), // camId -> timerId
+    observer: null,
+  };
+
+  const mobFocus = {
+    open: false,
+    camId: null,
+    quality: "sub",
+    player: null,
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    hideTimer: null,
+    controlsWired: false,
+    swipeHintShown: false,
+  };
+
+  function getMobileFilteredCameras() {
+    let list = state.cameras || [];
+    if (mobState.group !== "all") {
+      list = list.filter((c) => c.recorder_name === mobState.group);
+    }
+    const q = (mobState.search || "").trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (c) =>
+          String(c.name || "").toLowerCase().includes(q) ||
+          String(c.recorder_name || "").toLowerCase().includes(q)
+      );
+    }
+    return list;
+  }
+
+  function updateMobileLiveCounter() {
+    const el = $("#mob-live-count");
+    if (!el) return;
+    if (mobState.pausedAll) {
+      el.textContent = `⏸ ${window.CctvI18n.t("Пауза", "Paused")}`;
+      el.classList.add("is-paused");
+      return;
+    }
+    el.classList.remove("is-paused");
+    let active = 0;
+    for (const p of mobState.players.values()) {
+      if (!p.destroyed && !p.suspended && !p.pausedByUser) active += 1;
+    }
+    el.textContent = `● ${active} ${window.CctvI18n.t("в эфире", "live")}`;
+  }
+
+  function ensureMobileFeedObserver() {
+    if (mobState.observer || typeof IntersectionObserver === "undefined") return mobState.observer;
+    const feed = $("#mob-cam-feed");
+    if (!feed) return null;
+    mobState.observer = new IntersectionObserver(
+      (entries) => {
+        if (state.activeView !== "live" || !isMobileLiveMode() || document.hidden || state.bgSuspended) return;
+        let stagger = 0;
+        for (const io of entries) {
+          const camId = Number(io.target.dataset.camId);
+          if (Number.isNaN(camId)) continue;
+          const cardEntry = mobState.cards.get(camId);
+          if (!cardEntry) continue;
+          const prevT = mobState.offTimers.get(camId);
+          if (io.isIntersecting) {
+            if (prevT) {
+              clearTimeout(prevT);
+              mobState.offTimers.delete(camId);
+            }
+            if (mobState.pausedAll) continue;
+            let player = mobState.players.get(camId);
+            if (!player) {
+              const initQ = cardEntry.cam.has_sub ? "sub" : "main";
+              player = new window.CCTVPlayer(cardEntry.video, camId, initQ, cardEntry.updateStatus);
+              mobState.players.set(camId, player);
+              player.start(stagger++ * 55);
+            } else if (player.suspended) {
+              player.resume("offscreen", stagger++ * 45);
+            }
+          } else {
+            if (prevT) continue;
+            const t = setTimeout(() => {
+              mobState.offTimers.delete(camId);
+              const player = mobState.players.get(camId);
+              if (player && !player.pausedByUser) {
+                player.suspend("offscreen");
+                updateMobileLiveCounter();
+              }
+            }, 900);
+            mobState.offTimers.set(camId, t);
+          }
+        }
+        updateMobileLiveCounter();
+      },
+      { root: feed, rootMargin: "140px 0px", threshold: 0.05 }
+    );
+    return mobState.observer;
+  }
+
+  function destroyMobileCard(camId) {
+    const t = mobState.offTimers.get(camId);
+    if (t) {
+      clearTimeout(t);
+      mobState.offTimers.delete(camId);
+    }
+    const p = mobState.players.get(camId);
+    if (p) {
+      p.destroy();
+      mobState.players.delete(camId);
+    }
+    const entry = mobState.cards.get(camId);
+    if (entry) {
+      if (mobState.observer && entry.card) {
+        try { mobState.observer.unobserve(entry.card); } catch {}
+      }
+      if (entry.card && entry.card.parentNode) entry.card.remove();
+      mobState.cards.delete(camId);
+    }
+  }
+
+  function destroyMobileLiveFeed() {
+    for (const t of mobState.offTimers.values()) clearTimeout(t);
+    mobState.offTimers.clear();
+    if (mobState.observer) {
+      try { mobState.observer.disconnect(); } catch {}
+      mobState.observer = null;
+    }
+    for (const p of mobState.players.values()) p.destroy();
+    mobState.players.clear();
+    mobState.cards.clear();
+    const feed = $("#mob-cam-feed");
+    if (feed) feed.innerHTML = "";
+    updateMobileLiveCounter();
+  }
+
+  function renderMobileGroupPills() {
+    const wrap = $("#mob-group-pills");
+    if (!wrap) return;
+    const groups = new Map();
+    for (const c of state.cameras) {
+      const g = c.recorder_name || window.CctvI18n.t("Камеры", "Cameras");
+      groups.set(g, (groups.get(g) || 0) + 1);
+    }
+    if (mobState.group !== "all" && !groups.has(mobState.group)) {
+      mobState.group = "all";
+    }
+    const items = [
+      { key: "all", label: `${window.CctvI18n.t("Все", "All")} (${state.cameras.length})` },
+      ...Array.from(groups.entries()).map(([name, cnt]) => ({ key: name, label: `${name} (${cnt})` })),
+    ];
+    wrap.innerHTML = "";
+    for (const it of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `mob-group-pill ${mobState.group === it.key ? "active" : ""}`;
+      btn.textContent = it.label;
+      btn.addEventListener("click", () => {
+        if (mobState.group === it.key) return;
+        mobState.group = it.key;
+        renderMobileLiveFeed();
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  function renderMobileLiveFeed() {
+    const feed = $("#mob-cam-feed");
+    if (!feed) return;
+    renderMobileGroupPills();
+
+    const colsBtn = $("#mob-cols-btn");
+    if (colsBtn) colsBtn.textContent = mobState.cols === 1 ? "⊞" : "▬";
+    feed.classList.toggle("cols-1", mobState.cols === 1);
+    feed.classList.toggle("cols-2", mobState.cols === 2);
+
+    const pauseBtn = $("#mob-live-pause-all");
+    if (pauseBtn) {
+      pauseBtn.textContent = mobState.pausedAll ? "▶" : "⏸";
+      pauseBtn.classList.toggle("active", mobState.pausedAll);
+    }
+
+    const filtered = getMobileFilteredCameras();
+    const keepIds = new Set(filtered.map((c) => c.id));
+
+    for (const cid of Array.from(mobState.cards.keys())) {
+      if (!keepIds.has(cid)) destroyMobileCard(cid);
+    }
+
+    const emptyOld = feed.querySelector(".mob-feed-empty");
+    if (filtered.length === 0) {
+      if (!emptyOld) {
+        const em = document.createElement("div");
+        em.className = "mob-feed-empty muted";
+        em.textContent = window.CctvI18n.t("Камеры не найдены", "No cameras found");
+        feed.appendChild(em);
+      }
+      updateMobileLiveCounter();
+      return;
+    }
+    if (emptyOld) emptyOld.remove();
+
+    const obs = ensureMobileFeedObserver();
+    const showGroupSub = mobState.group === "all";
+
+    filtered.forEach((cam, idx) => {
+      const existing = mobState.cards.get(cam.id);
+      if (existing) {
+        existing.cam = cam;
+        existing.nameEl.textContent = cam.name;
+        if (existing.subEl) {
+          existing.subEl.textContent = cam.recorder_name || "";
+          existing.subEl.classList.toggle("hidden", !showGroupSub);
+        }
+        if (existing.clockEl) {
+          const wantClock = Boolean(cam.show_clock);
+          existing.clockEl.classList.toggle("hidden", !wantClock);
+          if (wantClock) {
+            existing.clockEl.textContent = fmtLiveOsdNow();
+            ensureLiveOsdClockTicker();
+          }
+        }
+        if (feed.children[idx] !== existing.card) {
+          feed.insertBefore(existing.card, feed.children[idx] || null);
+        }
+        return;
+      }
+
+      const card = document.createElement("article");
+      card.className = "mob-cam-card";
+      card.dataset.camId = cam.id;
+
+      const hasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
+      const showClk = Boolean(cam.show_clock);
+      if (showClk) ensureLiveOsdClockTicker();
+      const qTxt = cam.has_sub ? "SD" : "HD";
+
+      card.innerHTML = `
+        <video autoplay muted playsinline></video>
+        <div class="cam-osd-clock${showClk ? "" : " hidden"}">${showClk ? fmtLiveOsdNow() : ""}</div>
+        <div class="mob-card-overlay">${mobState.pausedAll ? window.CctvI18n.t("Пауза", "Paused") : window.CctvI18n.t("Подключение...", "Connecting...")}</div>
+        <div class="mob-card-meta">
+          <div class="mob-card-title-wrap">
+            <span class="status-dot ${mobState.pausedAll ? "" : "connecting"}"></span>
+            <div class="mob-card-texts">
+              <span class="mob-card-name">${esc(cam.name)}</span>
+              <span class="mob-card-sub${showGroupSub ? "" : " hidden"}">${esc(cam.recorder_name || "")}</span>
+            </div>
+          </div>
+          <div class="mob-card-badges">
+            <span class="mob-card-q">${qTxt}</span>
+            ${hasArch ? `<button type="button" class="mob-card-arch-btn" title="${esc(window.CctvI18n.t("Архив камеры", "Camera archive"))}">🕒</button>` : ""}
+          </div>
+        </div>
+      `;
+
+      const video = card.querySelector("video");
+      const dot = card.querySelector(".status-dot");
+      const overlay = card.querySelector(".mob-card-overlay");
+      const clockEl = card.querySelector(".cam-osd-clock");
+      const nameEl = card.querySelector(".mob-card-name");
+      const subEl = card.querySelector(".mob-card-sub");
+      const qBadge = card.querySelector(".mob-card-q");
+      const archBtn = card.querySelector(".mob-card-arch-btn");
+
+      const updateStatus = (status, text) => {
+        const dotSt = status === "suspended" || status === "paused" ? "connecting" : status;
+        dot.className = `status-dot ${dotSt}`;
+        const hasPoster = Boolean(video.poster);
+        if (status === "online") {
+          overlay.classList.add("hidden");
+          overlay.classList.remove("lite-badge");
+        } else if ((status === "paused" || status === "suspended" || status === "connecting") && hasPoster) {
+          overlay.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
+          overlay.classList.add("lite-badge");
+          overlay.classList.remove("hidden");
+        } else {
+          overlay.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
+          overlay.classList.remove("lite-badge", "hidden");
+        }
+        updateMobileLiveCounter();
+      };
+
+      if (archBtn) {
+        archBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          switchMainView("archive", cam.id);
+        });
+      }
+
+      card.addEventListener("click", () => {
+        openMobileFocusViewer(cam.id);
+      });
+
+      mobState.cards.set(cam.id, { card, video, dot, overlay, clockEl, nameEl, subEl, qBadge, cam, updateStatus });
+
+      if (feed.children[idx] !== card) {
+        feed.insertBefore(card, feed.children[idx] || null);
+      }
+      if (obs) obs.observe(card);
+    });
+
+    updateMobileLiveCounter();
+  }
+
+  // Mobile feed header controls
+  const mobSearchToggle = $("#mob-search-toggle");
+  const mobSearchInput = $("#mob-cam-search");
+  if (mobSearchToggle && mobSearchInput) {
+    mobSearchToggle.addEventListener("click", () => {
+      const opening = mobSearchInput.classList.contains("hidden");
+      mobSearchInput.classList.toggle("hidden", !opening);
+      mobSearchToggle.classList.toggle("active", opening);
+      if (opening) {
+        mobSearchInput.focus();
+      } else if (mobState.search) {
+        mobState.search = "";
+        mobSearchInput.value = "";
+        renderMobileLiveFeed();
+      }
+    });
+    mobSearchInput.addEventListener("input", (e) => {
+      mobState.search = e.target.value || "";
+      renderMobileLiveFeed();
+    });
+  }
+
+  const mobColsBtn = $("#mob-cols-btn");
+  if (mobColsBtn) {
+    mobColsBtn.addEventListener("click", () => {
+      mobState.cols = mobState.cols === 1 ? 2 : 1;
+      try { localStorage.setItem("cctv_mob_cols", String(mobState.cols)); } catch {}
+      renderMobileLiveFeed();
+    });
+  }
+
+  const mobPauseAllBtn = $("#mob-live-pause-all");
+  if (mobPauseAllBtn) {
+    mobPauseAllBtn.addEventListener("click", () => {
+      mobState.pausedAll = !mobState.pausedAll;
+      if (mobState.pausedAll) {
+        for (const p of mobState.players.values()) p.pauseLive();
+      } else {
+        for (const p of mobState.players.values()) p.resumeLive();
+        // Also kick observer for cards that never started yet
+        if (mobState.observer) {
+          mobState.observer.disconnect();
+          mobState.observer = null;
+        }
+        const obs = ensureMobileFeedObserver();
+        if (obs) {
+          for (const entry of mobState.cards.values()) obs.observe(entry.card);
+        }
+      }
+      renderMobileLiveFeed();
+    });
+  }
+
+  function applyMobFocusTransform() {
+    const v = $("#mob-focus-video");
+    const stage = $("#mob-focus-stage");
+    const resetBtn = $("#mob-focus-zoom-reset");
+    if (!v || !stage) return;
+    if (mobFocus.zoom <= 1.02) {
+      mobFocus.zoom = 1;
+      mobFocus.panX = 0;
+      mobFocus.panY = 0;
+      v.style.transform = "";
+      if (resetBtn) resetBtn.classList.add("hidden");
+    } else {
+      const maxX = (stage.clientWidth * (mobFocus.zoom - 1)) / (2 * mobFocus.zoom);
+      const maxY = (stage.clientHeight * (mobFocus.zoom - 1)) / (2 * mobFocus.zoom);
+      mobFocus.panX = Math.max(-maxX, Math.min(maxX, mobFocus.panX));
+      mobFocus.panY = Math.max(-maxY, Math.min(maxY, mobFocus.panY));
+      v.style.transform = `scale(${mobFocus.zoom.toFixed(2)}) translate(${mobFocus.panX.toFixed(1)}px, ${mobFocus.panY.toFixed(1)}px)`;
+      if (resetBtn) {
+        resetBtn.textContent = `${mobFocus.zoom.toFixed(1)}× ✕`;
+        resetBtn.classList.remove("hidden");
+      }
+    }
+  }
+
+  function wireMobileFocusViewerOnce() {
+    if (mobFocus.controlsWired) return;
+    mobFocus.controlsWired = true;
+
+    const overlay = $("#mob-focus-overlay");
+    const stage = $("#mob-focus-stage");
+    const video = $("#mob-focus-video");
+    const qBtn = $("#mob-focus-q");
+    const pauseBtn = $("#mob-focus-pause");
+    const muteBtn = $("#mob-focus-mute");
+    const snapBtn = $("#mob-focus-snap");
+    const reloadBtn = $("#mob-focus-reload");
+    const fsBtn = $("#mob-focus-fs");
+    const closeBtn = $("#mob-focus-close");
+    const archBtn = $("#mob-focus-arch");
+    const zoomReset = $("#mob-focus-zoom-reset");
+    if (!overlay || !stage || !video) return;
+
+    const bumpChromeAutoHide = () => {
+      overlay.classList.remove("controls-hidden");
+      clearTimeout(mobFocus.hideTimer);
+      mobFocus.hideTimer = setTimeout(() => {
+        if (!mobFocus.open) return;
+        const isLandscapeOrFs =
+          document.fullscreenElement === overlay ||
+          window.innerWidth > window.innerHeight;
+        if (isLandscapeOrFs) overlay.classList.add("controls-hidden");
+      }, 4200);
+    };
+
+    closeBtn.addEventListener("click", () => closeMobileFocusViewer());
+    archBtn.addEventListener("click", () => {
+      const cid = mobFocus.camId;
+      closeMobileFocusViewer();
+      if (cid) switchMainView("archive", cid);
+    });
+    zoomReset.addEventListener("click", (e) => {
+      e.stopPropagation();
+      mobFocus.zoom = 1;
+      applyMobFocusTransform();
+    });
+
+    qBtn.addEventListener("click", () => {
+      const cam = state.cameraMap.get(mobFocus.camId);
+      if (!cam || !cam.has_sub || !canUseHd()) return;
+      mobFocus.quality = mobFocus.quality === "sub" ? "main" : "sub";
+      qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
+      qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+      if (mobFocus.player) mobFocus.player.setQuality(mobFocus.quality);
+      bumpChromeAutoHide();
+    });
+
+    pauseBtn.addEventListener("click", () => {
+      if (!mobFocus.player) return;
+      if (mobFocus.player.pausedByUser) {
+        mobFocus.player.resumeLive();
+        pauseBtn.textContent = "⏸";
+        pauseBtn.classList.remove("active");
+      } else {
+        mobFocus.player.pauseLive();
+        pauseBtn.textContent = "▶";
+        pauseBtn.classList.add("active");
+      }
+      bumpChromeAutoHide();
+    });
+
+    muteBtn.addEventListener("click", () => {
+      video.muted = !video.muted;
+      muteBtn.textContent = video.muted ? "🔇" : "🔊";
+      muteBtn.classList.toggle("active", !video.muted);
+      bumpChromeAutoHide();
+    });
+
+    reloadBtn.addEventListener("click", () => {
+      if (mobFocus.player) {
+        mobFocus.player.pausedByUser = false;
+        pauseBtn.textContent = "⏸";
+        pauseBtn.classList.remove("active");
+        mobFocus.player.resume(null, 0);
+        mobFocus.player.start(0);
+      }
+      bumpChromeAutoHide();
+    });
+
+    snapBtn.addEventListener("click", () => {
+      const cam = state.cameraMap.get(mobFocus.camId);
+      if (!video.videoWidth || !video.videoHeight) {
+        showToast(window.CctvI18n.t("Нет активного видео для снимка", "No active video to capture"));
+        return;
+      }
+      const c = document.createElement("canvas");
+      c.width = video.videoWidth;
+      c.height = video.videoHeight;
+      c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+      c.toBlob((blob) => {
+        if (!blob) return;
+        const u = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = u;
+        const safe = String((cam && cam.name) || "cam").replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]+/g, "_");
+        a.download = `${safe}_${Date.now()}.jpg`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(u), 2000);
+        showToast(window.CctvI18n.t("Снимок сохранён", "Snapshot saved"));
+      }, "image/jpeg", 0.92);
+      bumpChromeAutoHide();
+    });
+
+    fsBtn.addEventListener("click", () => {
+      if (document.fullscreenElement === overlay) {
+        document.exitFullscreen().catch(() => {});
+      } else if (overlay.requestFullscreen) {
+        overlay.requestFullscreen().catch(() => {
+          overlay.classList.toggle("is-immersive");
+        });
+      } else {
+        overlay.classList.toggle("is-immersive");
+      }
+      bumpChromeAutoHide();
+    });
+
+    // Touch gestures on stage: swipe left/right to switch camera, 2-finger pinch-to-zoom, 1-finger pan, double-tap zoom
+    let tStartX = 0;
+    let tStartY = 0;
+    let tPinchDist0 = 0;
+    let tPinchZoom0 = 1;
+    let tPanning = false;
+    let tPanStartX = 0;
+    let tPanStartY = 0;
+    let tMoved = false;
+    let lastTapAt = 0;
+
+    stage.addEventListener("touchstart", (e) => {
+      if (e.target.closest("button")) return;
+      tMoved = false;
+      if (e.touches.length === 2) {
+        tPanning = false;
+        tPinchDist0 = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        tPinchZoom0 = mobFocus.zoom;
+      } else if (e.touches.length === 1) {
+        tStartX = e.touches[0].clientX;
+        tStartY = e.touches[0].clientY;
+        if (mobFocus.zoom > 1.02) {
+          tPanning = true;
+          tPanStartX = tStartX - mobFocus.panX * mobFocus.zoom;
+          tPanStartY = tStartY - mobFocus.panY * mobFocus.zoom;
+        }
+      }
+    }, { passive: true });
+
+    stage.addEventListener("touchmove", (e) => {
+      if (e.touches.length === 2 && tPinchDist0 > 10) {
+        e.preventDefault();
+        tMoved = true;
+        const d = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        mobFocus.zoom = Math.max(1, Math.min(5, tPinchZoom0 * (d / tPinchDist0)));
+        applyMobFocusTransform();
+      } else if (e.touches.length === 1) {
+        const dx = e.touches[0].clientX - tStartX;
+        const dy = e.touches[0].clientY - tStartY;
+        if (Math.hypot(dx, dy) > 8) tMoved = true;
+        if (tPanning && mobFocus.zoom > 1.02) {
+          e.preventDefault();
+          mobFocus.panX = (e.touches[0].clientX - tPanStartX) / mobFocus.zoom;
+          mobFocus.panY = (e.touches[0].clientY - tPanStartY) / mobFocus.zoom;
+          applyMobFocusTransform();
+        }
+      }
+    }, { passive: false });
+
+    stage.addEventListener("touchend", (e) => {
+      tPinchDist0 = 0;
+      tPanning = false;
+      if (e.changedTouches.length === 1 && mobFocus.zoom <= 1.02) {
+        const dx = e.changedTouches[0].clientX - tStartX;
+        const dy = e.changedTouches[0].clientY - tStartY;
+        if (Math.abs(dx) > 58 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          stepMobileFocusCamera(dx < 0 ? 1 : -1);
+          return;
+        }
+      }
+      if (!tMoved) {
+        const now = Date.now();
+        if (now - lastTapAt < 280) {
+          lastTapAt = 0;
+          mobFocus.zoom = mobFocus.zoom > 1.2 ? 1 : 2.2;
+          mobFocus.panX = 0;
+          mobFocus.panY = 0;
+          applyMobFocusTransform();
+        } else {
+          lastTapAt = now;
+          if (overlay.classList.contains("controls-hidden")) {
+            bumpChromeAutoHide();
+          } else {
+            overlay.classList.add("controls-hidden");
+          }
+        }
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (!mobFocus.open) return;
+      if (e.key === "Escape") closeMobileFocusViewer();
+      else if (e.key === "ArrowRight") stepMobileFocusCamera(1);
+      else if (e.key === "ArrowLeft") stepMobileFocusCamera(-1);
+    });
+  }
+
+  function stepMobileFocusCamera(delta) {
+    const list = getMobileFilteredCameras();
+    if (list.length <= 1) return;
+    const idx = list.findIndex((c) => c.id === mobFocus.camId);
+    const nextIdx = idx === -1 ? 0 : (idx + delta + list.length) % list.length;
+    openMobileFocusViewer(list[nextIdx].id);
+  }
+
+  function renderMobileFocusStrip(list, activeId) {
+    const strip = $("#mob-focus-strip");
+    if (!strip) return;
+    strip.innerHTML = "";
+    if (list.length <= 1) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    let activeBtn = null;
+    for (const c of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `mob-focus-chip ${c.id === activeId ? "active" : ""}`;
+      btn.textContent = c.name;
+      btn.addEventListener("click", () => {
+        if (c.id !== mobFocus.camId) openMobileFocusViewer(c.id);
+      });
+      strip.appendChild(btn);
+      if (c.id === activeId) activeBtn = btn;
+    }
+    if (activeBtn) {
+      try { activeBtn.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" }); } catch {}
+    }
+  }
+
+  function openMobileFocusViewer(camId) {
+    wireMobileFocusViewerOnce();
+    const cam = state.cameraMap.get(camId);
+    const overlay = $("#mob-focus-overlay");
+    const video = $("#mob-focus-video");
+    const statusEl = $("#mob-focus-status");
+    const dotEl = $("#mob-focus-dot");
+    const clockEl = $("#mob-focus-clock");
+    const qBtn = $("#mob-focus-q");
+    const pauseBtn = $("#mob-focus-pause");
+    const muteBtn = $("#mob-focus-mute");
+    const archBtn = $("#mob-focus-arch");
+    if (!cam || !overlay || !video) return;
+
+    if (mobFocus.player) {
+      mobFocus.player.destroy();
+      mobFocus.player = null;
+    }
+
+    const list = getMobileFilteredCameras();
+    const idx = list.findIndex((c) => c.id === cam.id);
+
+    mobFocus.open = true;
+    mobFocus.camId = cam.id;
+    mobFocus.zoom = 1;
+    mobFocus.panX = 0;
+    mobFocus.panY = 0;
+    applyMobFocusTransform();
+
+    // Default to SD if substream exists (instant open on mobile), with 1-tap HD toggle right in dock
+    const canSwitchQ = Boolean(cam.has_sub && canUseHd());
+    mobFocus.quality = cam.has_sub ? "sub" : "main";
+    if (qBtn) {
+      qBtn.classList.toggle("hidden", !canSwitchQ);
+      qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
+      qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+    }
+    if (pauseBtn) {
+      pauseBtn.textContent = "⏸";
+      pauseBtn.classList.remove("active");
+    }
+    video.muted = true;
+    if (muteBtn) {
+      muteBtn.textContent = "🔇";
+      muteBtn.classList.remove("active");
+    }
+
+    $("#mob-focus-title").textContent = cam.name;
+    $("#mob-focus-pos").textContent = idx >= 0 && list.length > 1 ? `${idx + 1} / ${list.length}` : "";
+
+    const hasArch = canUseArchive() && cam.can_archive && (cam.archive_support === "full" || cam.archive_support === "partial");
+    if (archBtn) archBtn.classList.toggle("hidden", !hasArch);
+
+    if (clockEl) {
+      const showClk = Boolean(cam.show_clock);
+      clockEl.classList.toggle("hidden", !showClk);
+      if (showClk) {
+        clockEl.textContent = fmtLiveOsdNow();
+        ensureLiveOsdClockTicker();
+      }
+    }
+
+    renderMobileFocusStrip(list, cam.id);
+
+    const swipeHint = $("#mob-focus-swipe-hint");
+    if (swipeHint) {
+      if (!mobFocus.swipeHintShown && list.length > 1) {
+        mobFocus.swipeHintShown = true;
+        swipeHint.classList.add("show");
+        setTimeout(() => swipeHint.classList.remove("show"), 2600);
+      } else {
+        swipeHint.classList.remove("show");
+      }
+    }
+
+    overlay.classList.remove("hidden", "controls-hidden", "is-immersive");
+    overlay.setAttribute("aria-hidden", "false");
+    const mobNav = $("#mobile-bottom-nav");
+    if (mobNav) mobNav.classList.add("mob-nav-hidden");
+
+    // Seed frozen poster from existing feed card if available so open feels instant with zero black flash!
+    const feedCard = mobState.cards.get(cam.id);
+    if (feedCard && feedCard.video && feedCard.video.videoWidth > 0) {
+      try {
+        const c = document.createElement("canvas");
+        c.width = Math.min(640, feedCard.video.videoWidth);
+        c.height = Math.round(c.width * (feedCard.video.videoHeight / feedCard.video.videoWidth));
+        c.getContext("2d").drawImage(feedCard.video, 0, 0, c.width, c.height);
+        video.poster = c.toDataURL("image/jpeg", 0.72);
+      } catch {}
+    } else {
+      video.removeAttribute("poster");
+    }
+
+    const onFocusStatus = (status, text) => {
+      const dotSt = status === "suspended" || status === "paused" ? "connecting" : status;
+      if (dotEl) dotEl.className = `status-dot ${dotSt}`;
+      if (!statusEl) return;
+      if (status === "online") {
+        statusEl.classList.add("hidden");
+      } else {
+        statusEl.textContent = text || window.CctvI18n.t("Подключение...", "Connecting...");
+        statusEl.classList.remove("hidden");
+      }
+    };
+
+    const player = new window.CCTVPlayer(video, cam.id, mobFocus.quality, onFocusStatus);
+    mobFocus.player = player;
+    player.start(0);
+  }
+
+  function closeMobileFocusViewer() {
+    const overlay = $("#mob-focus-overlay");
+    clearTimeout(mobFocus.hideTimer);
+    mobFocus.hideTimer = null;
+    if (document.fullscreenElement === overlay) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (mobFocus.player) {
+      mobFocus.player.destroy();
+      mobFocus.player = null;
+    }
+    mobFocus.open = false;
+    mobFocus.camId = null;
+    if (overlay) {
+      overlay.classList.add("hidden");
+      overlay.classList.remove("controls-hidden", "is-immersive");
+      overlay.setAttribute("aria-hidden", "true");
+    }
+    const mobNav = $("#mobile-bottom-nav");
+    if (mobNav) mobNav.classList.remove("mob-nav-hidden");
+  }
+
+  // Seamless desktop <-> mobile switch if viewport crosses 760px (never close active focus viewer on phone rotation!)
+  const handleViewportModeChange = () => {
+    if (!state.user || state.activeView !== "live") return;
+    if (mobFocus.open) return;
+    if (isMobileLiveMode()) {
+      // Tear down desktop VMS grid players and mount Frigate mobile feed
+      for (const slotIdx of Array.from(state.cellMap.keys())) destroySlot(slotIdx);
+      renderMobileLiveFeed();
+    } else {
+      closeMobileFocusViewer();
+      destroyMobileLiveFeed();
+      updateGridBar();
+      renderSidebar();
+      renderGrid();
+    }
+  };
+  if (typeof mobileMediaQuery.addEventListener === "function") {
+    mobileMediaQuery.addEventListener("change", handleViewportModeChange);
+  } else if (typeof mobileMediaQuery.addListener === "function") {
+    mobileMediaQuery.addListener(handleViewportModeChange);
   }
 
   // ---------- Saved Views (Layout Presets) ----------
@@ -1484,6 +2326,10 @@
   }
 
   function renderAllLive() {
+    if (isMobileLiveMode()) {
+      renderMobileLiveFeed();
+      return;
+    }
     updateGridBar();
     renderSidebar();
     renderGrid();

@@ -2556,6 +2556,239 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   font-size: 13px;
 }
 
+/* Desktop defaults for Frigate-style mobile components (hidden on desktop > 760px) */
+.mob-live-shell,
+.mob-bottom-nav {
+  display: none;
+}
+.archive-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Frigate Immersive Single-Camera Focus Viewer (works in both Portrait & Landscape phone orientations!) */
+.mob-focus-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1250;
+  background: #000;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.mob-focus-overlay.hidden {
+  display: none !important;
+}
+.mob-focus-top {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
+  background: linear-gradient(to bottom, rgba(7, 9, 14, 0.94), rgba(7, 9, 14, 0.65));
+  z-index: 5;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.mob-focus-icon-btn {
+  width: 38px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(24, 29, 42, 0.85);
+  color: #fff;
+  font-size: 19px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.mob-focus-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.mob-focus-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mob-focus-pos {
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.mob-focus-arch-btn {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 99px;
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.22);
+  color: #bfdbfe;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.mob-focus-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #000;
+  touch-action: none;
+}
+.mob-focus-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+  transform-origin: center center;
+}
+.mob-focus-status {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 6px 14px;
+  border-radius: 99px;
+  background: rgba(15, 19, 28, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  pointer-events: none;
+  z-index: 4;
+}
+.mob-focus-zoom-pill {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 6;
+  padding: 4px 10px;
+  font-weight: 700;
+}
+.mob-focus-swipe-hint {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: rgba(15, 19, 28, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease;
+  white-space: nowrap;
+}
+.mob-focus-swipe-hint.show {
+  opacity: 1;
+}
+.mob-focus-controls {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  background: rgba(10, 12, 18, 0.94);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  z-index: 5;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.mob-dock-btn {
+  min-width: 44px;
+  height: 40px;
+  padding: 0 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(24, 29, 42, 0.9);
+  color: #f1f5f9;
+  font-size: 15px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.mob-dock-btn.is-hd,
+.mob-dock-btn.active {
+  background: var(--primary);
+  border-color: rgba(147, 197, 253, 0.7);
+  color: #fff;
+}
+.mob-focus-strip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 10px 10px;
+  background: rgba(10, 12, 18, 0.94);
+}
+.mob-focus-strip::-webkit-scrollbar {
+  display: none;
+}
+.mob-focus-chip {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border-radius: 99px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(24, 29, 42, 0.85);
+  color: #cbd5e1;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mob-focus-chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+.mob-focus-overlay.is-immersive .mob-focus-strip,
+.mob-focus-overlay:fullscreen .mob-focus-strip {
+  display: none;
+}
+.mob-focus-overlay.is-immersive .mob-focus-top,
+.mob-focus-overlay:fullscreen .mob-focus-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+.mob-focus-overlay.is-immersive .mob-focus-controls,
+.mob-focus-overlay:fullscreen .mob-focus-controls {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: linear-gradient(to top, rgba(7, 9, 14, 0.9), transparent);
+  border-top: none;
+}
+.mob-focus-overlay.controls-hidden .mob-focus-top,
+.mob-focus-overlay.controls-hidden .mob-focus-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* Touch devices: show camera hover controls when a cell is tapped/selected */
 @media (hover: none) {
   .grid-cell.selected .cell-hover-bar {
@@ -2565,60 +2798,49 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   }
 }
 
-/* ===== Comprehensive Mobile & Tablet Experience (Live, Archive, Admin) ===== */
-@media (max-width: 760px) {
+/* ===== Frigate-Style Mobile Experience (Live, Focus Viewer, Archive, Admin) ===== */
+@media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   /* Prevent iOS Safari zoom on input focus */
   input[type="text"],
   input[type="password"],
   input[type="number"],
   input[type="date"],
   input[type="time"],
+  input[type="search"],
   select,
   textarea {
     font-size: 16px;
   }
 
-  /* Clean 2-row Topbar: Row 1 = Brand + Gauges + Logout; Row 2 = Full-width Nav Tabs */
+  /* Slim 1-row Topbar (navigation moves cleanly to thumb-friendly bottom bar like Frigate!) */
   .topbar {
-    height: auto;
+    height: 44px;
     min-height: 44px;
-    padding: 6px 10px;
-    gap: 6px;
-    flex-wrap: wrap;
+    padding: 0 10px;
+    gap: 8px;
+    flex-wrap: nowrap;
   }
   .topbar-left {
-    display: contents;
+    display: flex;
+    align-items: center;
+    min-width: 0;
   }
   .brand {
-    order: 1;
     font-size: 14px;
     gap: 6px !important;
+    white-space: nowrap;
   }
+  .topbar .nav-tabs,
   #app-version-badge,
   #live-clock,
   #current-user-label {
-    display: none;
+    display: none !important;
   }
   .topbar-right {
-    order: 2;
     margin-left: auto;
     min-width: 0;
     flex-wrap: nowrap;
     gap: 6px;
-  }
-  .nav-tabs {
-    order: 3;
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
-    gap: 6px;
-  }
-  .nav-btn {
-    padding: 8px 6px;
-    font-size: 13px;
-    font-weight: 600;
-    text-align: center;
-    min-height: 36px;
   }
 
   .srv-gauges-bar {
@@ -2627,11 +2849,11 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
     height: 28px;
   }
   .srv-ring {
-    width: 23px;
-    height: 23px;
+    width: 22px;
+    height: 22px;
   }
   .srv-gauge-val {
-    width: 23px;
+    width: 22px;
     font-size: 7.5px;
   }
   .srv-gauge-lbl {
@@ -2642,17 +2864,324 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
     font-size: 9px;
   }
 
-  /* Slide-over Camera Drawer for Live & Archive (gives full screen to video!) */
-  .mobile-drawer-bar {
+  /* Fixed Frigate-Style Bottom Tab Navigation */
+  .mob-bottom-nav {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-around;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+    background: rgba(15, 17, 23, 0.94);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    z-index: 880;
+  }
+  .mob-bottom-nav.hidden,
+  .mob-bottom-nav.mob-nav-hidden {
+    display: none !important;
+  }
+  .mob-nav-item {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 4px 6px;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  .mob-nav-item svg {
+    width: 20px;
+    height: 20px;
+  }
+  .mob-nav-item.active {
+    color: #60a5fa;
+    background: rgba(59, 130, 246, 0.14);
+  }
+
+  /* Hide Desktop VMS Matrix Chrome on Mobile -> Show Frigate 16:9 Mobile Feed */
+  #mobile-live-bar,
+  #camera-grid,
+  .grid-bar {
+    display: none !important;
+  }
+  .mob-live-shell {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    background: #090b10;
+  }
+  .mob-live-header {
+    flex-shrink: 0;
+    background: rgba(15, 17, 23, 0.96);
+    border-bottom: 1px solid var(--border);
+    padding: 6px 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .mob-group-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 1px;
+  }
+  .mob-group-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .mob-group-pill {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .mob-group-pill.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+    font-weight: 600;
+  }
+  .mob-live-subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 8px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    min-height: 32px;
+  }
+  .mob-subbar-left,
+  .mob-subbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .mob-subbar-left {
+    flex: 1;
+  }
+  .mob-pill-btn {
+    min-width: 34px;
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
     flex-shrink: 0;
   }
+  .mob-pill-btn.active {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: var(--primary);
+    color: #93c5fd;
+  }
+  .mob-search-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px !important;
+    margin: 0 !important;
+    padding: 4px 10px !important;
+    border-radius: 8px !important;
+    font-size: 15px !important;
+  }
+  .mob-live-counter {
+    font-size: 12px;
+    font-weight: 600;
+    color: #4ade80;
+    white-space: nowrap;
+  }
+  .mob-live-counter.is-paused {
+    color: var(--muted);
+  }
+
+  /* Scrollable True 16:9 Frigate Camera Cards */
+  .mob-cam-feed {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    display: grid;
+    align-content: start;
+    padding: 8px 8px calc(74px + env(safe-area-inset-bottom, 0px));
+  }
+  .mob-cam-feed.cols-1 {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .mob-cam-feed.cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .mob-feed-empty {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding: 42px 16px;
+    font-size: 14px;
+  }
+  .mob-cam-card {
+    position: relative;
+    width: 100%;
+    height: 0;
+    padding-top: 56.25%;
+    background: #000;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .mob-cam-card:active {
+    transform: scale(0.992);
+  }
+  .mob-cam-card video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    background: #000;
+  }
+  .mob-card-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(5, 7, 11, 0.65);
+    color: #cbd5e1;
+    font-size: 12px;
+    text-align: center;
+    padding: 10px;
+    pointer-events: none;
+    z-index: 3;
+  }
+  .mob-card-overlay.lite-badge {
+    inset: 8px auto auto 8px;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 10.5px;
+    background: rgba(15, 19, 28, 0.8);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .mob-card-meta {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 18px 9px 7px;
+    background: linear-gradient(to top, rgba(4, 6, 10, 0.92), rgba(4, 6, 10, 0.42) 65%, transparent);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 6px;
+    z-index: 4;
+    pointer-events: none;
+  }
+  .mob-card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .mob-card-texts {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .mob-card-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #f8fafc;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mob-card-sub {
+    font-size: 10.5px;
+    color: rgba(203, 213, 225, 0.85);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mob-card-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    pointer-events: auto;
+  }
+  .mob-card-q {
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #e2e8f0;
+  }
+  .mob-card-arch-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(15, 23, 42, 0.82);
+    color: #f8fafc;
+    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .mob-cam-feed.cols-2 .mob-cam-card {
+    border-radius: 9px;
+  }
+  .mob-cam-feed.cols-2 .mob-card-meta {
+    padding: 12px 6px 5px;
+  }
+  .mob-cam-feed.cols-2 .mob-card-name {
+    font-size: 11px;
+  }
+  .mob-cam-feed.cols-2 .mob-card-sub,
+  .mob-cam-feed.cols-2 .mob-card-q {
+    display: none;
+  }
+  .mob-cam-feed.cols-2 .mob-card-arch-btn {
+    width: 24px;
+    height: 24px;
+    font-size: 11px;
+  }
+
+  /* Slide-over Camera Drawer (used in Archive on Mobile) */
   .mobile-only-btn,
   .mobile-sidebar-close {
     display: inline-flex;
@@ -2690,121 +3219,114 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   #archive-cam-sidebar.mobile-open {
     transform: translateX(0);
   }
-  #live-cam-sidebar .sidebar-cam-item,
   #archive-cam-sidebar .arch-cam-item {
     min-height: 40px;
     padding: 8px 10px;
   }
-  #live-cam-sidebar .sidebar-bottom {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    padding: 10px;
-  }
-  #live-cam-sidebar .sidebar-bottom .btn {
-    min-height: 36px;
-  }
 
-  /* Live Grid Bottom Bar */
-  .grid-bar {
-    height: auto;
-    padding: 6px 8px;
-    gap: 6px;
-    flex-wrap: wrap;
-    justify-content: space-between;
-  }
-  .grid-bar-left,
-  .grid-bar-center,
-  .grid-bar-right {
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-  .grid-bar-left > .muted,
-  #active-streams-count {
-    display: none;
-  }
-  #grid-selector button[data-size="4"],
-  #grid-selector button[data-size="5"],
-  #grid-selector button[data-size="6"] {
-    display: none;
-  }
-  .grid-bar .btn.small,
-  .grid-bar .bar-select {
-    min-height: 34px;
-    font-size: 12.5px;
-  }
-  .hover-btn {
-    min-width: 34px;
-    min-height: 30px;
-  }
-  .cell-footer {
-    flex-wrap: wrap;
-    height: auto;
-    min-height: 28px;
-    padding: 4px 6px;
-    gap: 4px;
-  }
-  .cell-title-group {
-    flex: 1 1 100%;
-    min-width: 0;
-  }
-  .cell-controls {
-    width: 100%;
-    justify-content: space-between;
-    gap: 3px;
-  }
-  .cam-ctrl-btn {
-    flex: 1 1 auto;
-    min-width: 24px;
-    min-height: 26px;
-    padding: 2px 4px;
-    font-size: 11px;
-  }
-
-  /* Archive Mobile Polish */
+  /* Frigate-Style Sticky Mobile Archive (Video Pinned at Top, Timeline & Events Immediately Below!) */
   .archive-layout {
     flex-direction: column;
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .archive-stage {
+    position: sticky;
+    top: 0;
+    z-index: 25;
+    flex: none;
+    background: var(--bg);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48);
   }
   .archive-stage-header {
-    padding: 8px 10px;
+    padding: 6px 8px;
     gap: 6px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+  }
+  .archive-cam-meta {
+    flex: 1;
+    min-width: 0;
+  }
+  .archive-cam-title {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #archive-cam-badge {
+    display: none !important;
+  }
+  .archive-clock-pill {
+    display: none;
+  }
+  .arch-cal-pill-btn {
+    padding: 4px 8px !important;
+    font-size: 12px !important;
+    white-space: nowrap;
   }
   .archive-video-wrap {
-    min-height: 220px;
-    max-height: 44vh;
+    flex: none;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    min-height: 0;
+    max-height: 36dvh;
+    touch-action: none;
   }
   .archive-controls-bar {
-    padding: 8px;
-    gap: 8px;
-    flex-direction: column;
-    align-items: stretch;
+    padding: 6px 8px;
+    gap: 6px;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    align-items: center;
+  }
+  .archive-controls-bar::-webkit-scrollbar {
+    display: none;
   }
   .arch-ctrl-group {
-    justify-content: center;
-    flex-wrap: wrap;
-    gap: 5px;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+    gap: 4px;
   }
   .arch-ctrl-group .btn.small {
-    min-height: 36px;
-    padding: 5px 10px;
+    min-height: 32px;
+    padding: 4px 7px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  #arch-jump-time {
+    min-width: 114px;
+    font-size: 13px !important;
+  }
+  #arch-btn-back30,
+  #arch-btn-fwd30 {
+    display: none;
   }
   .archive-rail {
     width: 100%;
     height: auto;
-    min-height: 440px;
+    min-height: 0;
+    flex: 1;
     border-left: none;
     border-top: 1px solid var(--border);
+    padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  }
+  .arch-calendar-card {
+    display: none;
+  }
+  .arch-calendar-card.mob-cal-open {
+    display: block;
   }
   .arch-timeline-scroll {
     min-height: 280px;
-    max-height: 380px;
+    max-height: none;
   }
 
   /* ===== Admin Panel & Settings Mobile Overhaul ===== */
   .view-section {
-    padding: 10px 10px 28px;
+    padding: 10px 10px calc(78px + env(safe-area-inset-bottom, 0px));
   }
   .personal-settings-card {
     padding: 12px;
@@ -3092,7 +3614,33 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   .toast {
     left: 12px;
     right: 12px;
-    bottom: 16px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
     text-align: center;
+  }
+}
+
+/* Landscape phone mode inside Single-Camera Focus Viewer: edge-to-edge video! */
+@media (orientation: landscape) and (max-height: 540px) {
+  .mob-focus-overlay .mob-focus-strip {
+    display: none !important;
+  }
+  .mob-focus-overlay .mob-focus-top {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    padding-top: 6px;
+  }
+  .mob-focus-overlay .mob-focus-controls {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background: linear-gradient(to top, rgba(7, 9, 14, 0.9), transparent);
+    border-top: none;
+    padding-bottom: 8px;
+  }
+  .mob-focus-overlay .mob-focus-swipe-hint {
+    bottom: 64px;
   }
 }

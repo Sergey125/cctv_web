@@ -9,7 +9,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=39" />
+  <link rel="stylesheet" href="/static/style.css?v=41" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -164,6 +164,26 @@
           <button type="button" class="btn small" id="btn-mobile-live-cams">&#9776; Камеры</button>
           <span id="mobile-active-count" class="small-text muted">Активно: 0</span>
         </div>
+
+        <!-- Frigate-Style Mobile Live Feed (visible on phones <= 760px) -->
+        <div id="mobile-live-shell" class="mob-live-shell">
+          <div class="mob-live-header" id="mob-live-header">
+            <div class="mob-group-pills" id="mob-group-pills"></div>
+            <div class="mob-live-subbar">
+              <div class="mob-subbar-left">
+                <button type="button" class="mob-pill-btn" id="mob-search-toggle" title="Поиск камеры">🔍</button>
+                <input type="search" id="mob-cam-search" class="mob-search-input hidden" placeholder="Поиск камеры..." autocomplete="off" />
+                <span id="mob-live-count" class="mob-live-counter">● 0</span>
+              </div>
+              <div class="mob-subbar-right">
+                <button type="button" class="mob-pill-btn" id="mob-cols-btn" title="1 или 2 колонки">⊞</button>
+                <button type="button" class="mob-pill-btn" id="mob-live-pause-all" title="Пауза / Старт всех камер">⏸</button>
+              </div>
+            </div>
+          </div>
+          <div id="mob-cam-feed" class="mob-cam-feed cols-1"></div>
+        </div>
+
         <div id="camera-grid" class="monitor-grid"></div>
 
         <div class="grid-bar">
@@ -231,7 +251,10 @@
             <span id="archive-cam-title" class="archive-cam-title">Выберите камеру слева</span>
             <span id="archive-cam-badge" class="badge gray hidden"></span>
           </div>
-          <div class="archive-clock-pill" id="archive-current-ts">--.--.---- --:--:--</div>
+          <div class="archive-header-right">
+            <button type="button" class="btn small mobile-only-btn arch-cal-pill-btn" id="arch-mobile-cal-toggle" title="Открыть календарь">📅 <span id="arch-mobile-cal-label">--.--</span></button>
+            <div class="archive-clock-pill" id="archive-current-ts">--.--.---- --:--:--</div>
+          </div>
         </div>
 
         <div class="archive-video-wrap" id="archive-video-wrap">
@@ -544,6 +567,54 @@
     </main>
   </div>
 
+  <!-- Mobile Frigate-Style Bottom Tab Navigation -->
+  <nav id="mobile-bottom-nav" class="mob-bottom-nav hidden" aria-label="Навигация">
+    <button type="button" class="mob-nav-item active" data-view="live">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+      <span>Камеры</span>
+    </button>
+    <button type="button" class="mob-nav-item hidden" id="mob-nav-archive-btn" data-view="archive">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+      <span>Архив</span>
+    </button>
+    <button type="button" class="mob-nav-item" data-view="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>Настройки</span>
+    </button>
+  </nav>
+
+  <!-- Mobile Frigate-Style Single Camera Immersive Live Viewer -->
+  <div id="mob-focus-overlay" class="mob-focus-overlay hidden" aria-hidden="true">
+    <div class="mob-focus-top">
+      <button type="button" class="mob-focus-icon-btn" id="mob-focus-close" aria-label="Назад">&#8592;</button>
+      <div class="mob-focus-title-wrap">
+        <span class="status-dot connecting" id="mob-focus-dot"></span>
+        <span id="mob-focus-title" class="mob-focus-title"></span>
+        <span id="mob-focus-pos" class="mob-focus-pos"></span>
+      </div>
+      <button type="button" class="mob-focus-arch-btn hidden" id="mob-focus-arch" title="Архив камеры">🕒 Архив</button>
+    </div>
+
+    <div class="mob-focus-stage" id="mob-focus-stage">
+      <video id="mob-focus-video" autoplay muted playsinline></video>
+      <div id="mob-focus-clock" class="cam-osd-clock hidden"></div>
+      <div id="mob-focus-status" class="mob-focus-status hidden"></div>
+      <button type="button" class="hover-btn mob-focus-zoom-pill hidden" id="mob-focus-zoom-reset">1×</button>
+      <div class="mob-focus-swipe-hint" id="mob-focus-swipe-hint">← Свайп для смены камеры →</div>
+    </div>
+
+    <div class="mob-focus-controls" id="mob-focus-controls">
+      <button type="button" class="mob-dock-btn hidden" id="mob-focus-q" title="Переключить SD/HD">SD</button>
+      <button type="button" class="mob-dock-btn" id="mob-focus-pause" title="Пауза / Продолжить">⏸</button>
+      <button type="button" class="mob-dock-btn" id="mob-focus-mute" title="Звук">🔇</button>
+      <button type="button" class="mob-dock-btn" id="mob-focus-snap" title="Снимок кадра (JPG)">📷</button>
+      <button type="button" class="mob-dock-btn" id="mob-focus-reload" title="Переподключить">↻</button>
+      <button type="button" class="mob-dock-btn" id="mob-focus-fs" title="Полный экран">⛶</button>
+    </div>
+
+    <div class="mob-focus-strip" id="mob-focus-strip"></div>
+  </div>
+
   <!-- Mobile Sidebar Drawer Backdrop -->
   <div id="mobile-sidebar-backdrop" class="mobile-sidebar-backdrop hidden"></div>
 
@@ -561,9 +632,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=11"></script>
-  <script src="/static/player.js?v=30"></script>
-  <script src="/static/archive.js?v=43"></script>
-  <script src="/static/app.js?v=50"></script>
+  <script src="/static/i18n.js?v=12"></script>
+  <script src="/static/player.js?v=31"></script>
+  <script src="/static/archive.js?v=44"></script>
+  <script src="/static/app.js?v=52"></script>
 </body>
 </html>
