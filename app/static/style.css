@@ -596,57 +596,65 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
 
 .cam-osd-clock {
   position: absolute;
-  top: 3px;
-  right: 4px;
+  top: 4px;
+  right: 6px;
   z-index: 6;
   pointer-events: none;
   user-select: none;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.28);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   border: none;
-  color: rgba(255, 255, 255, 0.88);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.25;
-  letter-spacing: 0.01em;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
   font-variant-numeric: tabular-nums;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95), 0 0 3px rgba(0, 0, 0, 0.85);
-  white-space: nowrap;
+  white-space: pre;
+}
+.cam-osd-clock .osd-seg {
+  color: #ffffff;
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.96),
+    0 0 3px rgba(0, 0, 0, 0.92),
+    1px 0 1px rgba(0, 0, 0, 0.85),
+    -1px 0 1px rgba(0, 0, 0, 0.85);
+  transition: color 0.25s ease, text-shadow 0.25s ease;
+}
+.cam-osd-clock .osd-seg.osd-dark {
+  color: #090d14;
+  text-shadow:
+    0 0 2px rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(255, 255, 255, 0.9),
+    1px 0 1px rgba(255, 255, 255, 0.85),
+    -1px 0 1px rgba(255, 255, 255, 0.85);
 }
 .monitor-grid[data-grid-size="3"] .cam-osd-clock {
-  font-size: 9.5px;
-  padding: 0 4px;
-  top: 2px;
-  right: 3px;
+  font-size: 10px;
+  top: 3px;
+  right: 4px;
 }
 .monitor-grid[data-grid-size="4"] .cam-osd-clock,
 .monitor-grid[data-grid-size="5"] .cam-osd-clock,
 .monitor-grid[data-grid-size="6"] .cam-osd-clock {
-  font-size: 8.5px;
-  padding: 0 3px;
+  font-size: 9px;
   top: 2px;
-  right: 3px;
-  background: rgba(0, 0, 0, 0.22);
+  right: 4px;
 }
 .cell-video-wrap:fullscreen .cam-osd-clock,
 .cell-video-wrap.is-pseudo-fs .cam-osd-clock,
 .archive-video-wrap:fullscreen .cam-osd-clock,
 .archive-video-wrap.is-pseudo-fs .cam-osd-clock {
   top: 10px;
-  right: 12px;
-  padding: 2px 8px;
-  font-size: 13px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.36);
+  right: 14px;
+  font-size: 14px;
 }
 @media (max-width: 760px) {
   .cam-osd-clock {
     top: 3px;
-    right: 4px;
-    padding: 0 4px;
-    font-size: 9px;
+    right: 5px;
+    font-size: 9.5px;
   }
 }
 

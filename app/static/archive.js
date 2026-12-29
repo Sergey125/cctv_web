@@ -241,9 +241,15 @@
       if (parts.length === 3) calMobLbl.textContent = `${parts[2]}.${parts[1]}`;
     }
     if (osd) {
-      if (showOsd) {
-        osd.textContent = fullStr;
+      const vid = $("#archive-video");
+      const hasVideo = Boolean(vid && vid.videoWidth > 0 && vid.readyState >= 2);
+      if (showOsd && hasVideo) {
         osd.classList.remove("hidden");
+        if (window.CctvOsd && typeof window.CctvOsd.update === "function") {
+          window.CctvOsd.update(osd, fullStr, true);
+        } else {
+          osd.textContent = fullStr;
+        }
       } else {
         osd.classList.add("hidden");
       }

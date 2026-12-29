@@ -534,6 +534,12 @@ class CCTVPlayer {
       this.lastProgressAt = Date.now();
       this.stallKicked = false;
       this.clearPoster();
+      if (window.CctvOsd && this.video && this.video.parentElement) {
+        const clk = this.video.parentElement.querySelector(".cam-osd-clock");
+        if (clk && !clk.classList.contains("hidden")) {
+          window.CctvOsd.sampleAndAdapt(clk);
+        }
+      }
       if (this._onFirstPlay) {
         this.video.removeEventListener("playing", this._onFirstPlay);
         this._onFirstPlay = null;
@@ -832,3 +838,168 @@ class CCTVPlayer {
 }
 
 window.CCTVPlayer = CCTVPlayer;
+
+/**
+ * Hardware-NVR-style adaptive OSD clock renderer:
+ * - Zero background box (transparent floating digits that never obscure the image)
+ * - Samples the actual video / Eco-snapshot pixels directly behind each timestamp segment
+ *   (accounting for object-fit: contain/cover letterboxing & digital zoom) using a single
+ *   reusable 40x6 offscreen canvas (~0.03 ms per tile)
+ * - Switches each segment independently between crisp white (on dark scenes) and crisp black
+ *   (on bright walls/snow/sky) with hysteresis to prevent flickering
+ */
+window.CctvOsd = (() => {
+  const W = 40;
+  const H = 6;
+  const SEG_SLICES = [
+    [0, 5],   // DD.MM
+    [5, 10],  // .YYYY
+    [10, 13], //  HH
+    [13, 16], // :MM
+    [16, 19], // :SS
+  ];
+  const COL_RANGES = [
+    [0, 11],
+    [11, 21],
+    [21, 27],
+    [27, 34],
+    [34, 40],
+  ];
+  let canvas = null;
+  let ctx = null;
+
+  function ensureCanvas() {
+    if (!canvas) {
+      canvas = document.createElement("canvas");
+      canvas.width = W;
+      canvas.height = H;
+      ctx = canvas.getContext("2d", { willReadFrequently: true });
+    }
+    return ctx;
+  }
+
+  function ensureSegments(clockEl) {
+    let segs = clockEl._osdSegs;
+    if (segs && segs.length === SEG_SLICES.length && segs[0].parentNode === clockEl) {
+      return segs;
+    }
+    clockEl.textContent = "";
+    segs = [];
+    for (let i = 0; i < SEG_SLICES.length; i++) {
+      const sp = document.createElement("span");
+      sp.className = "osd-seg";
+      clockEl.appendChild(sp);
+      segs.push(sp);
+    }
+    clockEl._osdSegs = segs;
+    return segs;
+  }
+
+  function findActiveMedia(clockEl) {
+    const parent = clockEl && clockEl.parentElement;
+    if (!parent) return null;
+    const eco = parent.querySelector(".eco-snap-img:not(.hidden)");
+    if (eco && eco.naturalWidth > 0 && eco.naturalHeight > 0) {
+      return { el: eco, vw: eco.naturalWidth, vh: eco.naturalHeight };
+    }
+    const vid = parent.querySelector("video");
+    if (vid && vid.videoWidth > 0 && vid.videoHeight > 0 && vid.readyState >= 2) {
+      return { el: vid, vw: vid.videoWidth, vh: vid.videoHeight };
+    }
+    return null;
+  }
+
+  function sampleAndAdapt(clockEl) {
+    if (!clockEl || clockEl.classList.contains("hidden") || document.hidden) return;
+    const media = findActiveMedia(clockEl);
+    if (!media) return;
+    const clockRect = clockEl.getBoundingClientRect();
+    if (clockRect.width < 8 || clockRect.height < 4) return;
+    const srcRect = media.el.getBoundingClientRect();
+    if (srcRect.width < 8 || srcRect.height < 8) return;
+
+    const c2d = ensureCanvas();
+    if (!c2d) return;
+
+    const isCover = getComputedStyle(media.el).objectFit === "cover";
+    const scale = isCover
+      ? Math.max(srcRect.width / media.vw, srcRect.height / media.vh)
+      : Math.min(srcRect.width / media.vw, srcRect.height / media.vh);
+    if (!(scale > 0)) return;
+
+    const drawW = media.vw * scale;
+    const drawH = media.vh * scale;
+    const mediaLeft = srcRect.left + (srcRect.width - drawW) / 2;
+    const mediaTop = srcRect.top + (srcRect.height - drawH) / 2;
+    const mediaRight = mediaLeft + drawW;
+    const mediaBottom = mediaTop + drawH;
+
+    const ix1 = Math.max(clockRect.left, mediaLeft);
+    const iy1 = Math.max(clockRect.top, mediaTop);
+    const ix2 = Math.min(clockRect.right, mediaRight);
+    const iy2 = Math.min(clockRect.bottom, mediaBottom);
+
+    try {
+      // Letterbox / outside-video pixels default to black (luma=0 -> white text)
+      c2d.fillStyle = "#000000";
+      c2d.fillRect(0, 0, W, H);
+      if (ix2 > ix1 + 0.5 && iy2 > iy1 + 0.5) {
+        const sx = (ix1 - mediaLeft) / scale;
+        const sy = (iy1 - mediaTop) / scale;
+        const sw = (ix2 - ix1) / scale;
+        const sh = (iy2 - iy1) / scale;
+        const dx = ((ix1 - clockRect.left) / clockRect.width) * W;
+        const dy = ((iy1 - clockRect.top) / clockRect.height) * H;
+        const dw = ((ix2 - ix1) / clockRect.width) * W;
+        const dh = ((iy2 - iy1) / clockRect.height) * H;
+        c2d.drawImage(media.el, sx, sy, sw, sh, dx, dy, dw, dh);
+      }
+      const data = c2d.getImageData(0, 0, W, H).data;
+      const segs = ensureSegments(clockEl);
+      for (let s = 0; s < segs.length; s++) {
+        const [c0, c1] = COL_RANGES[s];
+        let sum = 0;
+        let cnt = 0;
+        for (let y = 0; y < H; y++) {
+          const rowOff = y * W;
+          for (let x = c0; x < c1; x++) {
+            const p = (rowOff + x) * 4;
+            sum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+            cnt++;
+          }
+        }
+        const avgL = cnt > 0 ? sum / cnt : 0;
+        const sp = segs[s];
+        const prev = sp.dataset.osdTone;
+        let dark;
+        if (prev === "dark") {
+          dark = avgL >= 118;
+        } else if (prev === "light") {
+          dark = avgL > 142;
+        } else {
+          dark = avgL > 130;
+        }
+        sp.dataset.osdTone = dark ? "dark" : "light";
+        sp.classList.toggle("osd-dark", dark);
+      }
+    } catch {
+      // Ignore tainted canvas / transient decode errors
+    }
+  }
+
+  function update(clockEl, stampText, adaptNow = true) {
+    if (!clockEl) return;
+    const str = String(stampText || "");
+    const segs = ensureSegments(clockEl);
+    for (let i = 0; i < SEG_SLICES.length; i++) {
+      const [a, b] = SEG_SLICES[i];
+      const part = i === SEG_SLICES.length - 1 ? str.slice(a) : str.slice(a, b);
+      if (segs[i].textContent !== part) segs[i].textContent = part;
+    }
+    if (adaptNow && !clockEl.classList.contains("hidden")) {
+      sampleAndAdapt(clockEl);
+    }
+  }
+
+  return { update, sampleAndAdapt };
+})();

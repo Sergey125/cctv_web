@@ -1291,25 +1291,35 @@
     const p = (n) => String(n).padStart(2, "0");
     return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
+  function renderLiveOsdClock(clockEl, stamp) {
+    if (!clockEl) return;
+    const text = stamp || fmtLiveOsdNow();
+    if (window.CctvOsd && typeof window.CctvOsd.update === "function") {
+      window.CctvOsd.update(clockEl, text, true);
+    } else {
+      clockEl.textContent = text;
+    }
+  }
+
   function tickLiveOsdClocks() {
     if (document.hidden || state.activeView !== "live") return;
     let stamp = null;
     for (const entry of state.cellMap.values()) {
       if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
         if (!stamp) stamp = fmtLiveOsdNow();
-        entry.clockEl.textContent = stamp;
+        renderLiveOsdClock(entry.clockEl, stamp);
       }
     }
     for (const entry of mobState.cards.values()) {
       if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
         if (!stamp) stamp = fmtLiveOsdNow();
-        entry.clockEl.textContent = stamp;
+        renderLiveOsdClock(entry.clockEl, stamp);
       }
     }
     const focusClk = $("#mob-focus-clock");
     if (focusClk && !focusClk.classList.contains("hidden")) {
       if (!stamp) stamp = fmtLiveOsdNow();
-      focusClk.textContent = stamp;
+      renderLiveOsdClock(focusClk, stamp);
     }
   }
   function ensureLiveOsdClockTicker() {
@@ -1547,7 +1557,7 @@
           const wantClock = Boolean(cam.show_clock) && isOnlineNow;
           existing.clockEl.classList.toggle("hidden", !wantClock);
           if (wantClock) {
-            existing.clockEl.textContent = fmtLiveOsdNow();
+            renderLiveOsdClock(existing.clockEl);
             ensureLiveOsdClockTicker();
           }
         }
@@ -1602,7 +1612,7 @@
           const showClkNow = Boolean(curCam.show_clock) && status === "online";
           clockEl.classList.toggle("hidden", !showClkNow);
           if (showClkNow) {
-            clockEl.textContent = fmtLiveOsdNow();
+            renderLiveOsdClock(clockEl);
             ensureLiveOsdClockTicker();
           }
         }
@@ -2957,7 +2967,7 @@
           const wantClock = Boolean(cam.show_clock) && isOnlineNow;
           existing.clockEl.classList.toggle("hidden", !wantClock);
           if (wantClock) {
-            existing.clockEl.textContent = fmtLiveOsdNow();
+            renderLiveOsdClock(existing.clockEl);
             ensureLiveOsdClockTicker();
           }
         }
@@ -3368,7 +3378,7 @@
           const showClkNow = Boolean(latestCam.show_clock) && status === "online";
           clockEl.classList.toggle("hidden", !showClkNow);
           if (showClkNow) {
-            clockEl.textContent = fmtLiveOsdNow();
+            renderLiveOsdClock(clockEl);
             ensureLiveOsdClockTicker();
           }
         }
