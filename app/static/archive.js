@@ -2333,8 +2333,8 @@
       advanceAfterClipEnd();
     });
 
-    // Game-engine background optimization for Archive: pause decode immediately when tab hides,
-    // and release NVR/ffmpeg stream after 5s in background; auto-resume on return.
+    // Archive tab visibility: pause playback while tab is hidden (so you don't miss footage),
+    // but keep the stream warm for instant resume when returning to the tab.
     document.addEventListener("visibilitychange", () => {
       const viewArch = $("#view-archive");
       const isArchiveVisible = Boolean(viewArch && !viewArch.classList.contains("hidden"));
@@ -2346,28 +2346,16 @@
           arch.bgResumeWasPlaying = wasPlaying;
           arch.bgResumeSec = arch.currentSec !== null ? Math.floor(arch.currentSec) : arch.playStartSec;
           if (wasPlaying) video.pause();
-          clearBgArchiveTimer();
-          arch.bgPauseTimer = setTimeout(() => {
-            arch.bgPauseTimer = null;
-            if (!document.hidden || arch.bgResumeSec === null) return;
-            stopVideo(true);
-            setOverlay(window.CctvI18n.t("Архив приостановлен в фоне", "Archive paused in background"));
-          }, 5000);
         }
-      } else {
-        clearBgArchiveTimer();
-        if (arch.bgResumeSec !== null) {
-          const resumeSec = arch.bgResumeSec;
-          const shouldPlay = arch.bgResumeWasPlaying;
-          arch.bgResumeSec = null;
-          arch.bgResumeWasPlaying = false;
-          if (arch.playStartSec !== null && video.src) {
-            if (shouldPlay) video.play().catch(() => {});
-          } else if (shouldPlay && arch.selectedCamId) {
-            playFromSecond(resumeSec, false);
-          } else if (arch.selectedCamId) {
-            setOverlay(window.CctvI18n.t("Пауза — нажмите ▶ для продолжения", "Paused — press ▶ to continue"));
-          }
+      } else if (arch.bgResumeSec !== null) {
+        const resumeSec = arch.bgResumeSec;
+        const shouldPlay = arch.bgResumeWasPlaying;
+        arch.bgResumeSec = null;
+        arch.bgResumeWasPlaying = false;
+        if (arch.playStartSec !== null && video.src) {
+          if (shouldPlay) video.play().catch(() => {});
+        } else if (shouldPlay && arch.selectedCamId) {
+          playFromSecond(resumeSec, false);
         }
       }
     });

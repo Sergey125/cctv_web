@@ -1060,74 +1060,19 @@
     }
   });
 
-  // Game-engine lightweight background mode:
-  // 3 seconds after the browser tab is hidden, live streams suspend (0% NVR/go2rtc/GPU load)
-  // while keeping each camera's frozen last frame preview; cameras with active PC recording stay live.
+  // Keep live streams running warm in the background (player.js continuously trims old buffer >10s
+  // to keep RAM flat) so restoring a minimized browser / switching back is ALWAYS instant (0ms)!
   document.addEventListener("visibilitychange", () => {
-    if (!state.user) return;
-    if (document.hidden) {
-      const hasAnyPlayers = state.players.size > 0 || mobState.players.size > 0 || Boolean(mobFocus.player);
-      if (state.activeView !== "live" || !hasAnyPlayers) return;
-      if (state.bgPauseTimer) clearTimeout(state.bgPauseTimer);
-      state.bgPauseTimer = setTimeout(() => {
-        state.bgPauseTimer = null;
-        if (!document.hidden || state.activeView !== "live") return;
-        let suspendedAny = false;
-        for (const [slotIdx, player] of state.players.entries()) {
-          if (state.recorders.has(slotIdx)) continue;
-          player.suspend("bg");
-          suspendedAny = true;
-        }
-        for (const player of mobState.players.values()) {
-          player.suspend("bg");
-          suspendedAny = true;
-        }
-        if (mobFocus.player) {
-          mobFocus.player.suspend("bg");
-          suspendedAny = true;
-        }
-        if (suspendedAny) {
-          state.bgSuspended = true;
-          state.bgPausedTour = state.tourRunning;
-          if (state.tourRunning) stopTour();
-        }
-      }, 3000);
-    } else {
-      if (state.bgPauseTimer) {
-        clearTimeout(state.bgPauseTimer);
-        state.bgPauseTimer = null;
+    if (!state.user || document.hidden) return;
+    if (state.activeView === "live") {
+      for (const player of state.players.values()) {
+        if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(true);
       }
-      if (state.bgSuspended && state.activeView === "live") {
-        const resumeTour = state.bgPausedTour;
-        state.bgSuspended = false;
-        state.bgPausedTour = false;
-        let stagger = 0;
-        for (const [slotIdx, player] of state.players.entries()) {
-          if (player.suspendReasons && player.suspendReasons.has("bg")) {
-            player.resume("bg", stagger++ * 65);
-          }
-        }
-        for (const player of mobState.players.values()) {
-          if (player.suspendReasons && player.suspendReasons.has("bg")) {
-            player.resume("bg", stagger++ * 65);
-          }
-        }
-        if (mobFocus.player && mobFocus.player.suspendReasons && mobFocus.player.suspendReasons.has("bg")) {
-          mobFocus.player.resume("bg", 0);
-        }
-        if (resumeTour) startTour();
-      } else if (state.activeView === "live") {
-        // Quick tab/app switch before 3s suspend fired: nudge active players so mobile browsers
-        // don't leave streams silently paused or frozen
-        for (const player of state.players.values()) {
-          if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(false);
-        }
-        for (const player of mobState.players.values()) {
-          if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(false);
-        }
-        if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
-          mobFocus.player.nudgeOnVisible(false);
-        }
+      for (const player of mobState.players.values()) {
+        if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(true);
+      }
+      if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
+        mobFocus.player.nudgeOnVisible(true);
       }
     }
   });
@@ -3911,7 +3856,7 @@
           ${rec.archive_note ? `<div style="font-size:12px;color:${archSup === "full" ? "#67e8f9" : archSup === "partial" ? "#fcd34d" : "var(--muted)"}">${window.CctvI18n.t("Архив:", "Archive:")} ${esc(rec.archive_note)}</div>` : ""}
         </div>
         <div class="rec-actions">
-          <button class="btn small primary btn-auto">${window.CctvI18n.t("Автопоиск каналов", "Discover channels")}</button>
+          <button class="btn small primary btn-auto" title="${esc(window.CctvI18n.t("Проверить живые каналы на регистраторе, добавить новые и при желании удалить нерабочие", "Scan active channels on the recorder, add new ones, and optionally remove dead ones"))}">${window.CctvI18n.t("Обновить каналы", "Sync channels")}</button>
           ${rec.vendor_preset === "devline" ? `<button class="btn small btn-pull-names" title="${window.CctvI18n.t("Подтянуть актуальные названия камер напрямую с Линии", "Fetch current camera names directly from DevLine")}">${window.CctvI18n.t("Имена с Линии", "Names from DevLine")}</button>` : ""}
           <button class="btn small btn-probe-arch" title="${window.CctvI18n.t("Опросить регистратор на поддержку просмотра архива", "Check whether the recorder supports archive playback")}">${window.CctvI18n.t("Проверить архив", "Check archive")}</button>
           <button class="btn small btn-gen">${window.CctvI18n.t("Вручную (1..N)", "Manual (1..N)")}</button>
@@ -3937,23 +3882,7 @@
         }
       };
 
-      card.querySelector(".btn-auto").onclick = async (e) => {
-        const btn = e.currentTarget;
-        const orig = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = window.CctvI18n.t("Поиск...", "Searching...");
-        try {
-          const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, { method: "POST" });
-          const renNote = res.renamed ? `${window.CctvI18n.t(", обновлено имён:", ", names updated:")} ${res.renamed}` : "";
-          showToast(`${window.CctvI18n.t("Найдено каналов:", "Channels found:")} ${res.detected_channels.length} ${window.CctvI18n.t("(новых:", "(new:")} ${res.created}${renNote})`);
-          loadAdminData();
-        } catch (err) {
-          alert(window.CctvI18n.error(err.message));
-        } finally {
-          btn.disabled = false;
-          btn.textContent = orig;
-        }
-      };
+      card.querySelector(".btn-auto").onclick = () => openSyncChannelsModal(rec);
       const pullNamesBtn = card.querySelector(".btn-pull-names");
       if (pullNamesBtn) {
         pullNamesBtn.onclick = async (e) => {
@@ -4293,6 +4222,233 @@
             alert(window.CctvI18n.error(err.message));
           }
         };
+      }
+    );
+  }
+
+  function openSyncChannelsModal(rec) {
+    const isDevLine = rec.vendor_preset === "devline";
+    const maxChInit = Math.max(32, Number(rec.camera_count || 0) > 32 ? 64 : 32);
+
+    openModal(
+      `${window.CctvI18n.t("Обновление каналов —", "Sync channels —")} ${rec.name}`,
+      `
+      <div id="sync-ch-box">
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
+          <label class="perm-item" style="margin:0">
+            <input type="checkbox" id="sync-verify-rtsp" checked />
+            <span>${window.CctvI18n.t("Проверять живой RTSP-поток (отсеивать 404 / отключённые камеры)", "Verify live RTSP stream (detect 404 / offline cameras)")}</span>
+          </label>
+          ${
+            isDevLine
+              ? `<label class="perm-item" style="margin:0">
+                   <input type="checkbox" id="sync-refresh-names" />
+                   <span>${window.CctvI18n.t("Обновить общие названия камер с сервера Линия", "Update shared camera names from DevLine")}</span>
+                 </label>`
+              : ""
+          }
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px">
+            <span class="small-text muted">${window.CctvI18n.t("Проверять каналов до:", "Scan up to channel:")}</span>
+            <select id="sync-max-ch" class="bar-select" style="width:auto">
+              <option value="16" ${maxChInit === 16 ? "selected" : ""}>16</option>
+              <option value="32" ${maxChInit === 32 ? "selected" : ""}>32</option>
+              <option value="64" ${maxChInit === 64 ? "selected" : ""}>64</option>
+            </select>
+            <button type="button" class="btn small" id="btn-sync-rescan" style="margin-left:auto">↻ ${window.CctvI18n.t("Пересканировать", "Rescan")}</button>
+          </div>
+        </div>
+
+        <div id="sync-preview-area" style="min-height:110px">
+          <div class="muted small-text" style="padding:20px;text-align:center">${window.CctvI18n.t("Опрос регистратора и проверка RTSP-потоков...", "Scanning recorder and checking RTSP streams...")}</div>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
+          <button type="button" class="btn primary" id="btn-sync-apply" disabled>${window.CctvI18n.t("Применить", "Apply")}</button>
+        </div>
+      </div>
+      `,
+      (body) => {
+        body.querySelector("#cancel-modal").onclick = closeModal;
+        const verifyCb = body.querySelector("#sync-verify-rtsp");
+        const namesCb = body.querySelector("#sync-refresh-names");
+        const maxSel = body.querySelector("#sync-max-ch");
+        const rescanBtn = body.querySelector("#btn-sync-rescan");
+        const applyBtn = body.querySelector("#btn-sync-apply");
+        const previewEl = body.querySelector("#sync-preview-area");
+
+        let lastPreview = null;
+
+        const updateApplyLabel = () => {
+          if (!lastPreview) {
+            applyBtn.disabled = true;
+            applyBtn.textContent = window.CctvI18n.t("Применить", "Apply");
+            return;
+          }
+          const delCbs = Array.from(previewEl.querySelectorAll(".sync-del-cb:checked"));
+          const delCnt = delCbs.length;
+          const addCnt = (lastPreview.to_add || []).length;
+          const parts = [];
+          if (addCnt > 0) parts.push(`+${addCnt}`);
+          if (delCnt > 0) parts.push(`-${delCnt}`);
+          applyBtn.disabled = false;
+          applyBtn.classList.toggle("danger", delCnt > 0);
+          applyBtn.classList.toggle("primary", delCnt === 0);
+          applyBtn.textContent =
+            parts.length > 0
+              ? `${window.CctvI18n.t("Применить", "Apply")} (${parts.join(" / ")})`
+              : window.CctvI18n.t("Обновить потоки", "Refresh streams");
+        };
+
+        const runScan = async () => {
+          lastPreview = null;
+          applyBtn.disabled = true;
+          rescanBtn.disabled = true;
+          previewEl.innerHTML = `<div class="muted small-text" style="padding:20px;text-align:center">${window.CctvI18n.t("Опрос регистратора и проверка RTSP-потоков...", "Scanning recorder and checking RTSP streams...")}</div>`;
+          try {
+            const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, {
+              method: "POST",
+              body: JSON.stringify({
+                max_channels: Number(maxSel.value) || 32,
+                refresh_names: Boolean(namesCb && namesCb.checked),
+                verify_rtsp: Boolean(verifyCb && verifyCb.checked),
+                dry_run: true,
+                prune_missing: false,
+              }),
+            });
+            lastPreview = res;
+            const toAdd = res.to_add || [];
+            const toUpd = res.to_update || [];
+            const toRem = res.to_remove || [];
+            const offFound = res.offline_found || [];
+            const renCnt = toUpd.filter((u) => u.will_rename).length;
+
+            let html = `
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+                <span class="badge green">${window.CctvI18n.t("Рабочих:", "Working:")} ${res.detected_channels.length}</span>
+                <span class="badge blue">${window.CctvI18n.t("Новых:", "New:")} ${toAdd.length}</span>
+                <span class="badge gray">${window.CctvI18n.t("Обновится:", "Updated:")} ${toUpd.length}${renCnt ? ` (${window.CctvI18n.t("переим.:", "renamed:")} ${renCnt})` : ""}</span>
+                ${toRem.length > 0 ? `<span class="badge amber">${window.CctvI18n.t("Не отвечают:", "Offline/missing:")} ${toRem.length}</span>` : ""}
+              </div>
+            `;
+
+            if (toAdd.length > 0) {
+              html += `
+                <div style="margin-bottom:10px;border:1px solid var(--border);border-radius:8px;overflow:hidden">
+                  <div style="padding:6px 10px;font-size:12px;font-weight:600;background:rgba(59,130,246,0.12);color:#93c5fd">${window.CctvI18n.t("Будут добавлены новые каналы:", "New channels to add:")}</div>
+                  <div style="max-height:120px;overflow-y:auto;padding:6px 10px;font-size:12.5px">
+                    ${toAdd.map((a) => `<div>+ <b>${esc(a.name)}</b> <span class="muted">(#${a.channel})</span></div>`).join("")}
+                  </div>
+                </div>
+              `;
+            }
+
+            if (toRem.length > 0) {
+              html += `
+                <div style="margin-bottom:10px;border:1px solid rgba(239,68,68,0.4);border-radius:8px;overflow:hidden;background:rgba(239,68,68,0.06)">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;background:rgba(239,68,68,0.14)">
+                    <span style="font-size:12px;font-weight:600;color:#fca5a5">🗑 ${window.CctvI18n.t("Не отвечают / отсутствуют — отметьте для удаления:", "Offline / missing — check to delete:")}</span>
+                    <button type="button" class="btn small" id="btn-sync-toggle-del-all" style="padding:2px 8px;font-size:11px">${window.CctvI18n.t("Выбрать все", "Select all")}</button>
+                  </div>
+                  <div style="max-height:160px;overflow-y:auto">
+                    ${toRem
+                      .map(
+                        (r) => `
+                        <label class="perm-item" style="margin:0;padding:6px 10px;border-top:1px solid rgba(255,255,255,0.05)">
+                          <input type="checkbox" class="sync-del-cb" value="${r.id}" />
+                          <span style="flex:1"><b>${esc(r.name)}</b> <span class="muted">(#${r.channel})</span></span>
+                          <span class="small-text" style="color:#fca5a5">${esc(r.reason)}</span>
+                        </label>`
+                      )
+                      .join("")}
+                  </div>
+                </div>
+              `;
+            } else {
+              html += `<div class="muted small-text" style="padding:4px 2px">${window.CctvI18n.t("Все существующие камеры этого регистратора отвечают и работают.", "All existing cameras on this recorder are responding.")}</div>`;
+            }
+
+            if (offFound.length > 0) {
+              html += `
+                <div class="muted small-text" style="margin-top:8px">
+                  ${window.CctvI18n.t("Пропущено неактивных каналов на сервере:", "Skipped offline channels on server:")}
+                  ${offFound.map((o) => `${esc(o.name)} (#${o.channel}, ${esc(o.reason)})`).join(", ")}
+                </div>
+              `;
+            }
+
+            previewEl.innerHTML = html;
+            const delCbs = Array.from(previewEl.querySelectorAll(".sync-del-cb"));
+            delCbs.forEach((cb) => cb.addEventListener("change", updateApplyLabel));
+            const toggleAllDel = previewEl.querySelector("#btn-sync-toggle-del-all");
+            if (toggleAllDel) {
+              toggleAllDel.onclick = () => {
+                const allChecked = delCbs.every((c) => c.checked);
+                delCbs.forEach((c) => (c.checked = !allChecked));
+                toggleAllDel.textContent = allChecked
+                  ? window.CctvI18n.t("Выбрать все", "Select all")
+                  : window.CctvI18n.t("Снять все", "Clear all");
+                updateApplyLabel();
+              };
+            }
+            updateApplyLabel();
+          } catch (err) {
+            previewEl.innerHTML = `<div class="error-msg">${esc(window.CctvI18n.error(err.message))}</div>`;
+            updateApplyLabel();
+          } finally {
+            rescanBtn.disabled = false;
+          }
+        };
+
+        rescanBtn.onclick = runScan;
+        verifyCb.onchange = runScan;
+        if (namesCb) namesCb.onchange = runScan;
+        maxSel.onchange = runScan;
+
+        applyBtn.onclick = async () => {
+          if (!lastPreview) return;
+          const delIds = Array.from(previewEl.querySelectorAll(".sync-del-cb:checked")).map((cb) => Number(cb.value));
+          if (
+            delIds.length > 0 &&
+            !confirm(
+              `${window.CctvI18n.t("Удалить выбранные неработающие камеры (", "Delete selected offline cameras (")}${delIds.length}${window.CctvI18n.t(" шт.) из системы и go2rtc?", ") from the system and go2rtc?")}`
+            )
+          ) {
+            return;
+          }
+          applyBtn.disabled = true;
+          rescanBtn.disabled = true;
+          applyBtn.textContent = window.CctvI18n.t("Применение...", "Applying...");
+          try {
+            const res = await api(`/api/admin/recorders/${rec.id}/auto-detect`, {
+              method: "POST",
+              body: JSON.stringify({
+                max_channels: Number(maxSel.value) || 32,
+                refresh_names: Boolean(namesCb && namesCb.checked),
+                verify_rtsp: Boolean(verifyCb && verifyCb.checked),
+                dry_run: false,
+                prune_missing: delIds.length > 0,
+                delete_camera_ids: delIds,
+              }),
+            });
+            const parts = [
+              `${window.CctvI18n.t("Рабочих:", "Working:")} ${res.detected_channels.length}`,
+            ];
+            if (res.created) parts.push(`${window.CctvI18n.t("добавлено:", "added:")} ${res.created}`);
+            if (res.renamed) parts.push(`${window.CctvI18n.t("переименовано:", "renamed:")} ${res.renamed}`);
+            if (res.deleted) parts.push(`${window.CctvI18n.t("удалено:", "deleted:")} ${res.deleted}`);
+            showToast(parts.join(" • "));
+            closeModal();
+            await Promise.all([loadAdminData(), loadCameras()]);
+            if (state.activeView === "live") renderAllLive();
+          } catch (err) {
+            alert(window.CctvI18n.error(err.message));
+            updateApplyLabel();
+            rescanBtn.disabled = false;
+          }
+        };
+
+        runScan();
       }
     );
   }

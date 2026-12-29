@@ -441,12 +441,23 @@ class CCTVPlayer {
   trimBuffer() {
     if (!this.sb || this.sb.updating || !this.video.buffered || this.video.buffered.length === 0) return;
 
+    const end = this.video.buffered.end(this.video.buffered.length - 1);
+    const start = this.video.buffered.start(0);
+
+    // While tab is briefly hidden (warm-keep window <60s) or paused, keep SourceBuffer lean so it
+    // never overflows quota and snaps instantaneously to live on tab restore!
+    if (document.hidden || this.video.paused) {
+      if (end - start > 10) {
+        try {
+          this.sb.remove(start, end - 3);
+        } catch {}
+      }
+      return;
+    }
+
     // Jump across dropped-frame MSE gaps before checking live edge
     this._jumpBufferGap(false);
 
-    if (this.video.paused) return;
-    const end = this.video.buffered.end(this.video.buffered.length - 1);
-    const start = this.video.buffered.start(0);
     const lag = end - this.video.currentTime;
 
     // Smooth playbackRate catch-up instead of frequent hard seeks!

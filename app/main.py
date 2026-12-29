@@ -660,6 +660,15 @@ class RecorderIn(BaseModel):
     show_clock: Optional[bool] = None
 
 
+class AutoDetectRequest(BaseModel):
+    max_channels: int = Field(default=32, ge=1, le=64)
+    refresh_names: bool = False
+    verify_rtsp: bool = True
+    dry_run: bool = False
+    prune_missing: bool = False
+    delete_camera_ids: Optional[List[int]] = None
+
+
 class GenerateChannelsRequest(BaseModel):
     count: int = Field(ge=1, le=64)
     start_channel: int = Field(default=1, ge=1, le=64)
@@ -2737,27 +2746,75 @@ def _probe_rtsp_describe(rtsp_url: str, username: str, password: str, timeout: f
         return 0, ""
 
 
+def _rtsp_status_reason(code: int) -> str:
+    if code == 404:
+        return "RTSP 404 (поток не найден / отключён)"
+    if code == 401:
+        return "RTSP 401 (ошибка авторизации)"
+    if code == 551:
+        return "RTSP 551 (пустой канал)"
+    if code == 0:
+        return "Нет ответа по RTSP (таймаут)"
+    return f"RTSP {code}"
+
+
 @app.post("/api/admin/recorders/{recorder_id}/auto-detect")
 async def auto_detect_channels(
     recorder_id: int,
+    request: Request,
     max_channels: int = Query(default=32, ge=1, le=64),
     refresh_names: bool = Query(default=False),
-    _=Depends(require_admin),
+    verify_rtsp: bool = Query(default=True),
+    dry_run: bool = Query(default=False),
+    prune_missing: bool = Query(default=False),
+    body: Optional[AutoDetectRequest] = None,
+    current_admin=Depends(require_admin),
 ):
+    if body is not None:
+        max_channels = body.max_channels
+        refresh_names = body.refresh_names
+        verify_rtsp = body.verify_rtsp
+        dry_run = body.dry_run
+        prune_missing = body.prune_missing
+        explicit_delete_ids = set(body.delete_camera_ids) if body.delete_camera_ids is not None else None
+    else:
+        explicit_delete_ids = None
+
     with get_db() as conn:
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
         if not rec:
             raise HTTPException(status_code=404, detail="Регистратор не найден")
         rec_dict = dict(rec)
+        existing_rows = conn.execute(
+            "SELECT id, channel, name, enabled FROM cameras WHERE recorder_id = ? ORDER BY channel, id",
+            (recorder_id,),
+        ).fetchall()
 
+    existing_by_ch: Dict[int, Dict[str, Any]] = {int(r["channel"]): dict(r) for r in existing_rows}
     rec_pass = decrypt_secret(rec_dict["password"])
     detected: List[int] = []
+    probe_codes: Dict[int, int] = {}
+    offline_found: List[Dict[str, Any]] = []
     seen_bases = set()
     auth_failed = False
-    consecutive_misses = 0
 
-    # For DevLine, pull active channels and real camera names directly from HTTP API (:9786/cameras)
+    async def _probe_ch(ch: int) -> Tuple[int, str]:
+        url = build_rtsp_url(
+            rec_dict["vendor_preset"],
+            rec_dict["host"],
+            rec_dict["rtsp_port"],
+            rec_dict["username"],
+            rec_pass,
+            ch,
+            "main",
+            rec_dict["custom_main_tpl"],
+            rec_dict["custom_sub_tpl"],
+        )
+        return await asyncio.to_thread(_probe_rtsp_describe, url, rec_dict["username"], rec_pass)
+
+    # 1. For DevLine, pull channel list & names from HTTP API (:9786/cameras) and optionally verify each live RTSP stream
     devline_names: Dict[int, str] = {}
+    devline_api_channels: List[int] = []
     if rec_dict["vendor_preset"] == "devline":
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
@@ -2767,17 +2824,15 @@ async def auto_detect_channels(
                     headers={"Accept": "application/json"},
                 )
                 if r.status_code == 200:
-                    api_channels = []
                     for item in r.json():
                         if isinstance(item, dict) and item.get("uri"):
                             m = re.search(r"/cameras/(\d+)$", str(item["uri"]))
                             if m:
                                 ch_num = int(m.group(1)) + 1
-                                api_channels.append(ch_num)
+                                devline_api_channels.append(ch_num)
                                 if item.get("name"):
                                     devline_names[ch_num] = str(item["name"])
-                    if api_channels:
-                        detected = sorted(set(api_channels))
+                    devline_api_channels = sorted(set(devline_api_channels))
                 elif r.status_code == 401:
                     logger.warning("DevLine /cameras auth failed (401) for %s", rec_dict["host"])
                     if refresh_names:
@@ -2807,23 +2862,45 @@ async def auto_detect_channels(
                 detail="Линия HTTP API не вернул список имён камер",
             )
 
-    if not detected:
+        if devline_api_channels:
+            if verify_rtsp:
+                sem = asyncio.Semaphore(6)
+
+                async def _check_devline_ch(ch: int):
+                    async with sem:
+                        c, _ = await _probe_ch(ch)
+                        return ch, c
+
+                probe_res = await asyncio.gather(*(_check_devline_ch(ch) for ch in devline_api_channels))
+                for ch, code in probe_res:
+                    probe_codes[ch] = code
+                    if code == 200:
+                        detected.append(ch)
+                    elif code == 401:
+                        auth_failed = True
+                    else:
+                        offline_found.append(
+                            {
+                                "channel": ch,
+                                "name": devline_names.get(ch, f"Канал {ch}"),
+                                "status_code": code,
+                                "reason": _rtsp_status_reason(code),
+                            }
+                        )
+                detected.sort()
+            else:
+                detected = list(devline_api_channels)
+                for ch in detected:
+                    probe_codes[ch] = 200
+
+    # 2. Universal RTSP scan for all other recorders (or DevLine fallback if :9786 wasn't reachable)
+    if not detected and not auth_failed and not devline_api_channels:
+        consecutive_misses = 0
         for ch in range(1, max_channels + 1):
-            url = build_rtsp_url(
-                rec_dict["vendor_preset"],
-                rec_dict["host"],
-                rec_dict["rtsp_port"],
-                rec_dict["username"],
-                rec_pass,
-                ch,
-                "main",
-                rec_dict["custom_main_tpl"],
-                rec_dict["custom_sub_tpl"],
-            )
-            code, cbase = await asyncio.to_thread(_probe_rtsp_describe, url, rec_dict["username"], rec_pass)
+            code, cbase = await _probe_ch(ch)
+            probe_codes[ch] = code
             if code == 200:
-                # Guard against NVRs that ignore channel number and return the same Content-Base for every path
-                # (AltCam legitimately returns Content-Base /0 for stream 0 on each channel, and 551 for empty channels)
+                # Guard against NVRs that ignore channel number and return identical Content-Base
                 if rec_dict["vendor_preset"] != "altcam":
                     if cbase and cbase in seen_bases:
                         break
@@ -2844,6 +2921,22 @@ async def auto_detect_channels(
                 if ch >= 4 and consecutive_misses >= 4:
                     break
 
+    # Always explicitly verify any existing DB channels that weren't probed yet (e.g. high channel numbers past a gap)
+    unprobed_existing = [ch for ch in existing_by_ch.keys() if ch not in probe_codes]
+    if unprobed_existing and not auth_failed:
+        sem_ex = asyncio.Semaphore(6)
+
+        async def _check_existing_ch(ch: int):
+            async with sem_ex:
+                c, _ = await _probe_ch(ch)
+                return ch, c
+
+        for ch, code in await asyncio.gather(*(_check_existing_ch(ch) for ch in unprobed_existing)):
+            probe_codes[ch] = code
+            if code == 200 and ch not in detected:
+                detected.append(ch)
+        detected.sort()
+
     if auth_failed:
         raise HTTPException(
             status_code=400,
@@ -2853,17 +2946,69 @@ async def auto_detect_channels(
     if not detected:
         raise HTTPException(
             status_code=404,
-            detail="Активные каналы не найдены. Попробуйте выбрать другой шаблон RTSP в настройках регистратора.",
+            detail="Активные каналы не найдены. Проверьте доступность регистратора или выберите другой шаблон RTSP.",
         )
 
-    created = 0
-    renamed = 0
+    detected_set = set(detected)
     _default_name_re = re.compile(r"^(канал|камера|channel|camera)\s*\d+$", re.I)
-    with get_db() as conn:
-        existing_map = {
-            r["channel"]: (r["id"], r["name"] or "")
-            for r in conn.execute("SELECT id, channel, name FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
+
+    to_add: List[Dict[str, Any]] = []
+    to_update: List[Dict[str, Any]] = []
+    to_remove: List[Dict[str, Any]] = []
+
+    for ch in detected:
+        if ch in existing_by_ch:
+            ex = existing_by_ch[ch]
+            cur_name = ex["name"] or ""
+            nvr_name = (devline_names.get(ch) or "").strip()
+            will_rename = bool(
+                nvr_name
+                and nvr_name != cur_name
+                and (refresh_names or _default_name_re.match(cur_name.strip()))
+            )
+            to_update.append(
+                {
+                    "id": ex["id"],
+                    "channel": ch,
+                    "name": cur_name,
+                    "new_name": nvr_name if will_rename else cur_name,
+                    "will_rename": will_rename,
+                }
+            )
+        else:
+            to_add.append({"channel": ch, "name": devline_names.get(ch, f"Канал {ch}")})
+
+    for ch, ex in sorted(existing_by_ch.items()):
+        if ch not in detected_set:
+            code = probe_codes.get(ch, 404)
+            to_remove.append(
+                {
+                    "id": ex["id"],
+                    "channel": ch,
+                    "name": ex["name"] or f"Канал {ch}",
+                    "status_code": code,
+                    "reason": _rtsp_status_reason(code),
+                }
+            )
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "detected_channels": detected,
+            "to_add": to_add,
+            "to_update": to_update,
+            "to_remove": to_remove,
+            "offline_found": [o for o in offline_found if o["channel"] not in existing_by_ch],
         }
+
+    created = 0
+    updated = 0
+    renamed = 0
+    deleted = 0
+    removable_ids = {item["id"] for item in to_remove}
+
+    with get_db() as conn:
         for ch in detected:
             main_u = _validate_camera_stream_url(
                 build_rtsp_url(
@@ -2893,8 +3038,9 @@ async def auto_detect_channels(
                 ),
                 allow_empty=True,
             )
-            if ch in existing_map:
-                cam_id, cur_name = existing_map[ch]
+            if ch in existing_by_ch:
+                cam_id = existing_by_ch[ch]["id"]
+                cur_name = existing_by_ch[ch]["name"] or ""
                 nvr_name = (devline_names.get(ch) or "").strip()
                 should_rename = bool(
                     nvr_name
@@ -2913,6 +3059,7 @@ async def auto_detect_channels(
                         "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
                         (encrypt_secret(main_u), encrypt_secret(sub_u), cam_id),
                     )
+                updated += 1
                 continue
             cname = devline_names.get(ch, f"Канал {ch}")
             conn.execute(
@@ -2924,8 +3071,38 @@ async def auto_detect_channels(
             )
             created += 1
 
+        # Safe pruning: ONLY delete verified-missing/dead channels belonging to this recorder
+        if prune_missing and removable_ids:
+            ids_to_del = (
+                removable_ids.intersection(explicit_delete_ids)
+                if explicit_delete_ids is not None
+                else removable_ids
+            )
+            for cid in ids_to_del:
+                cur = conn.execute(
+                    "DELETE FROM cameras WHERE id = ? AND recorder_id = ?",
+                    (int(cid), recorder_id),
+                )
+                deleted += int(cur.rowcount or 0)
+
     await sync_all_streams()
-    return {"ok": True, "detected_channels": detected, "created": created, "renamed": renamed}
+    record_audit_event(
+        "recorder_sync_channels",
+        user_id=current_admin["id"],
+        username=current_admin["username"],
+        ip=_client_ip_for_rate_limit(request),
+        target=f"rec#{recorder_id} ({rec_dict['name']})",
+        detail=f"detected={len(detected)} created={created} updated={updated} renamed={renamed} deleted={deleted}",
+    )
+    return {
+        "ok": True,
+        "detected_channels": detected,
+        "created": created,
+        "updated": updated,
+        "renamed": renamed,
+        "deleted": deleted,
+        "missing_count": len(to_remove),
+    }
 
 
 # ---------- Admin: Cameras ----------
