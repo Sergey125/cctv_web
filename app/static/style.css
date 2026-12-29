@@ -533,46 +533,131 @@ video.staging-video {
   cursor: grabbing;
 }
 
-/* Hover toolbar at the bottom of video stream */
-.cell-hover-bar {
+/* Compact transparent corner title (top-left, opposite adaptive OSD clock) */
+.cell-corner-title {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  padding: 6px 8px;
-  background: linear-gradient(to top, rgba(7, 9, 14, 0.92), rgba(7, 9, 14, 0.55) 75%, transparent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  opacity: 0;
-  transform: translateY(4px);
-  transition: opacity 0.16s ease, transform 0.16s ease;
-  pointer-events: none;
-  z-index: 5;
-}
-.cell-video-wrap:hover .cell-hover-bar,
-.cell-hover-bar.always-show {
-  opacity: 1;
-  transform: translateY(0);
-  pointer-events: auto;
-}
-.hover-btn {
-  background: rgba(24, 29, 42, 0.88);
-  color: #e6e9f2;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 5px;
-  padding: 3px 7px;
-  font-size: 12px;
-  cursor: pointer;
-  line-height: 1.3;
+  top: 5px;
+  left: 7px;
+  z-index: 6;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
+  max-width: 56%;
+  pointer-events: none;
+  user-select: none;
+}
+.cell-corner-title .cell-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #f8fafc;
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.96),
+    0 0 4px rgba(0, 0, 0, 0.88);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.monitor-grid[data-grid-size="4"] .cell-corner-title .cell-title,
+.monitor-grid[data-grid-size="5"] .cell-corner-title .cell-title,
+.monitor-grid[data-grid-size="6"] .cell-corner-title .cell-title {
+  font-size: 10px;
+}
+.cell-video-wrap:fullscreen .cell-corner-title,
+.cell-video-wrap.is-pseudo-fs .cell-corner-title {
+  top: 10px;
+  left: 14px;
+  max-width: 65%;
+}
+.cell-video-wrap:fullscreen .cell-corner-title .cell-title,
+.cell-video-wrap.is-pseudo-fs .cell-corner-title .cell-title {
+  font-size: 14px;
+}
+.cell-video-wrap:fullscreen .rec-badge,
+.cell-video-wrap.is-pseudo-fs .rec-badge {
+  top: 34px;
+  left: 14px;
+}
+
+/* Unified single-line floating hover pill (delayed entrance so moving across grid never flashes) */
+.cell-hover-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 7px;
+  width: fit-content;
+  max-width: calc(100% - 10px);
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(11, 14, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
   gap: 3px;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, 6px);
+  transition: opacity 0.15s ease 0s, transform 0.15s ease 0s, visibility 0s linear 0.15s;
+  pointer-events: none;
+  z-index: 7;
+}
+.cell-video-wrap:hover .cell-hover-bar {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+  transition: opacity 0.22s ease 0.4s, transform 0.22s ease 0.4s, visibility 0s linear 0.4s;
+  pointer-events: auto;
+}
+.cell-hover-bar.always-show {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+  transition: opacity 0.16s ease 0s, transform 0.16s ease 0s, visibility 0s linear 0s;
+  pointer-events: auto;
+}
+@media (hover: none) and (pointer: coarse) {
+  .grid-cell.selected .cell-hover-bar {
+    opacity: 1;
+    visibility: visible;
+    transform: translate(-50%, 0);
+    transition: opacity 0.16s ease 0s, transform 0.16s ease 0s, visibility 0s linear 0s;
+    pointer-events: auto;
+  }
+}
+.hover-btn {
+  background: transparent;
+  color: #e6e9f2;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.hover-btn svg {
+  width: 13px;
+  height: 13px;
+  display: block;
 }
 .hover-btn:hover {
   background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(59, 130, 246, 0.9);
+  border-color: rgba(147, 197, 253, 0.45);
+  color: #fff;
+}
+.hover-btn.danger-hover:hover {
+  background: rgba(220, 38, 38, 0.9);
+  border-color: rgba(248, 113, 113, 0.55);
   color: #fff;
 }
 .hover-btn.active-rec {
@@ -582,13 +667,40 @@ video.staging-video {
 }
 .hover-btn.active-state {
   background: var(--primary);
-  border-color: var(--primary);
+  border-color: rgba(147, 197, 253, 0.55);
   color: #fff;
+}
+
+/* Auto-compact single line on dense 4x4..6x6 grids (full toolset reappears in fullscreen) */
+.monitor-grid[data-grid-size="4"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .btn-h-rec,
+.monitor-grid[data-grid-size="5"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .btn-h-rec,
+.monitor-grid[data-grid-size="5"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .btn-h-snap,
+.monitor-grid[data-grid-size="6"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .btn-h-rec,
+.monitor-grid[data-grid-size="6"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .btn-h-snap {
+  display: none;
+}
+.monitor-grid[data-grid-size="5"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .cell-hover-bar,
+.monitor-grid[data-grid-size="6"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .cell-hover-bar {
+  bottom: 4px;
+  padding: 2px 4px;
+  gap: 1px;
+}
+.monitor-grid[data-grid-size="5"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .hover-btn,
+.monitor-grid[data-grid-size="6"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .hover-btn {
+  min-width: 21px;
+  height: 21px;
+  padding: 0 3px;
+  font-size: 9.5px;
+}
+.monitor-grid[data-grid-size="5"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .hover-btn svg,
+.monitor-grid[data-grid-size="6"] .cell-video-wrap:not(.is-pseudo-fs):not(:fullscreen) .hover-btn svg {
+  width: 11px;
+  height: 11px;
 }
 
 .rec-badge {
   position: absolute;
-  top: 7px;
+  top: 24px;
   left: 7px;
   background: rgba(220, 38, 38, 0.9);
   color: #fff;
@@ -2622,9 +2734,9 @@ video.staging-video {
 /* Fullscreen Quality Button, Exit Button & Pseudo-Fullscreen (Desktop, Android & iPhone) */
 .hover-q-btn {
   font-weight: 700;
-  font-size: 11px;
+  font-size: 10.5px;
   letter-spacing: 0.3px;
-  min-width: 34px;
+  min-width: 30px;
 }
 .hover-q-btn.is-hd {
   background: rgba(59, 130, 246, 0.85);
@@ -2642,6 +2754,12 @@ video.staging-video {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.cell-video-wrap:fullscreen .btn-fs,
+.cell-video-wrap.is-pseudo-fs .btn-fs,
+.cell-video-wrap:fullscreen .btn-remove,
+.cell-video-wrap.is-pseudo-fs .btn-remove {
+  display: none;
 }
 .cell-video-wrap:fullscreen .btn-h-osfs {
   background: rgba(59, 130, 246, 0.82);
@@ -2661,18 +2779,31 @@ video.staging-video {
 }
 .cell-video-wrap:fullscreen .cell-hover-bar,
 .cell-video-wrap.is-pseudo-fs .cell-hover-bar {
-  padding: 12px 14px;
-  gap: 8px;
+  bottom: 16px;
+  padding: 6px 10px;
+  gap: 6px;
+}
+.cell-video-wrap:fullscreen:hover .cell-hover-bar,
+.cell-video-wrap.is-pseudo-fs:hover .cell-hover-bar {
+  transition: opacity 0.18s ease 0.18s, transform 0.18s ease 0.18s, visibility 0s linear 0.18s;
 }
 .cell-video-wrap:fullscreen .hover-btn,
 .cell-video-wrap.is-pseudo-fs .hover-btn {
-  min-width: 40px;
-  min-height: 36px;
-  font-size: 13px;
+  min-width: 36px;
+  height: 34px;
+  padding: 0 8px;
+  font-size: 12.5px;
+}
+.cell-video-wrap:fullscreen .hover-btn svg,
+.cell-video-wrap.is-pseudo-fs .hover-btn svg {
+  width: 16px;
+  height: 16px;
 }
 .cell-video-wrap.fs-controls-visible .cell-hover-bar {
   opacity: 1 !important;
-  transform: translateY(0) !important;
+  visibility: visible !important;
+  transform: translate(-50%, 0) !important;
+  transition: opacity 0.16s ease 0s, transform 0.16s ease 0s, visibility 0s linear 0s !important;
   pointer-events: auto !important;
 }
 

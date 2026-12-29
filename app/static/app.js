@@ -1123,6 +1123,29 @@
     }
   }
 
+  const CELL_ICONS = {
+    play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+    muted: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>',
+    sound: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
+    snap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+    rec: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="6"/></svg>',
+    recStop: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    expand: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>',
+    monitor: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  };
+
+  function setCellPauseBtnState(btn, isPausedOrStopped) {
+    if (!btn) return;
+    btn.innerHTML = isPausedOrStopped ? CELL_ICONS.play : CELL_ICONS.pause;
+    btn.classList.toggle("active-state", Boolean(isPausedOrStopped));
+    btn.title = isPausedOrStopped
+      ? window.CctvI18n.t("Запустить / Продолжить поток", "Start / Resume stream")
+      : window.CctvI18n.t("Пауза (0% трафика)", "Pause (0% bandwidth)");
+  }
+
   function applyBandwidthModeToAllPlayers() {
     syncBandwidthUiControls();
     let stagger = 0;
@@ -1133,13 +1156,10 @@
       const wantEco = shouldUseEcoForDesktopSlot(slotIdx);
       const wantQ = getEffectiveDesktopQuality(slotIdx, cam, slot);
       const entry = state.cellMap.get(slotIdx);
-      if (entry) {
+      if (entry && entry.hoverQBtn) {
         const lbl = wantQ === "sub" ? "SD" : "HD";
-        if (entry.qBtn) entry.qBtn.textContent = lbl;
-        if (entry.hoverQBtn) {
-          entry.hoverQBtn.textContent = lbl;
-          entry.hoverQBtn.classList.toggle("is-hd", wantQ === "main");
-        }
+        entry.hoverQBtn.textContent = lbl;
+        entry.hoverQBtn.classList.toggle("is-hd", wantQ === "main");
       }
       if (player.ecoMode !== wantEco) {
         // Update quality before switching eco/live so we never double-reconnect
@@ -2840,15 +2860,11 @@
         const entry = state.cellMap.get(idx);
         if (entry) {
           const lbl = effectiveQ === "sub" ? "SD" : "HD";
-          if (entry.qBtn) entry.qBtn.textContent = lbl;
           if (entry.hoverQBtn) {
             entry.hoverQBtn.textContent = lbl;
             entry.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
           }
-          if (entry.pauseBtn) {
-            entry.pauseBtn.innerHTML = "&#9208;";
-            entry.pauseBtn.classList.remove("active-state");
-          }
+          setCellPauseBtnState(entry.pauseBtn, false);
         }
         renderSidebar();
         return;
@@ -3185,7 +3201,6 @@
             ensureLiveOsdClockTicker();
           }
         }
-        if (existing.qBtn) existing.qBtn.textContent = qLabel;
         if (existing.hoverQBtn) {
           existing.hoverQBtn.textContent = qLabel;
           existing.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
@@ -3198,16 +3213,9 @@
             existing.overlay.textContent = window.CctvI18n.t("Подключение...", "Connecting...");
             existing.overlay.classList.remove("hidden");
           }
-          if (existing.psBtn) {
-            existing.psBtn.innerHTML = "&#9632;";
-            existing.psBtn.title = window.CctvI18n.t("Остановить поток", "Stop stream");
-          }
-          if (existing.pauseBtn) {
-            existing.pauseBtn.innerHTML = "&#9208;";
-            existing.pauseBtn.classList.remove("active-state");
-          }
+          setCellPauseBtnState(existing.pauseBtn, false);
           if (existing.muteBtn) {
-            existing.muteBtn.innerHTML = "&#128263;";
+            existing.muteBtn.innerHTML = CELL_ICONS.muted;
             existing.muteBtn.classList.remove("active-state");
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
@@ -3222,10 +3230,7 @@
           if (activePlayer.ecoMode !== wantEco) {
             activePlayer.setEcoMode(wantEco, 0);
           }
-          if (existing.psBtn) {
-            existing.psBtn.innerHTML = "&#9632;";
-            existing.psBtn.title = window.CctvI18n.t("Остановить поток", "Stop stream");
-          }
+          setCellPauseBtnState(existing.pauseBtn, Boolean(activePlayer.pausedByUser));
         } else if (!isPlaying && activePlayer) {
           const rec = state.recorders.get(slotIdx);
           if (rec) {
@@ -3240,19 +3245,9 @@
             existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
             existing.overlay.classList.remove("hidden", "lite-badge");
           }
-          if (existing.psBtn) {
-            existing.psBtn.innerHTML = "&#9654;";
-            existing.psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream");
-          }
-          if (existing.pauseBtn) {
-            existing.pauseBtn.innerHTML = "&#9208;";
-            existing.pauseBtn.classList.remove("active-state");
-          }
+          setCellPauseBtnState(existing.pauseBtn, true);
         } else {
-          if (existing.psBtn) {
-            existing.psBtn.innerHTML = "&#9654;";
-            existing.psBtn.title = window.CctvI18n.t("Запустить поток", "Start stream");
-          }
+          setCellPauseBtnState(existing.pauseBtn, true);
         }
 
         if (grid.children[i] !== existing.cell) {
@@ -3284,43 +3279,28 @@
       cell.innerHTML = `
         <div class="cell-video-wrap">
           <video autoplay muted playsinline></video>
+          <div class="cell-corner-title">
+            <span class="status-dot ${isPlaying ? "connecting" : ""}"></span>
+            <span class="cell-title" title="${esc(cam.recorder_name)} — ${esc(cam.name)}">${esc(cam.name)}</span>
+          </div>
           <div class="rec-badge hidden">REC 00:00</div>
           <div class="cam-osd-clock hidden"></div>
           <div class="cell-overlay">${isPlaying ? window.CctvI18n.t("Подключение...", "Connecting...") : window.CctvI18n.t("Поток остановлен", "Stream stopped")}</div>
           <div class="cell-hover-bar">
-            <button class="hover-btn btn-h-pause" title="${window.CctvI18n.t("Пауза / Продолжить", "Pause / Resume")}">&#9208;</button>
-            ${cam.has_sub && canUseHd() ? `<button class="hover-btn hover-q-btn btn-h-q ${effectiveQ === "main" ? "is-hd" : ""}" title="${window.CctvI18n.t("Переключить SD/HD", "Switch SD/HD")}">${qLabel}</button>` : ""}
-            <button class="hover-btn btn-h-snap" title="${window.CctvI18n.t("Снимок кадра (JPG)", "Take snapshot (JPG)")}">&#128247;</button>
-            <button class="hover-btn btn-h-rec" title="${window.CctvI18n.t("Записать видео на ПК", "Record video to this computer")}">&#9210;</button>
-            <button class="hover-btn btn-h-mute" title="${window.CctvI18n.t("Включить / выключить звук", "Toggle audio")}">&#128263;</button>
-            <button class="hover-btn btn-h-zoom hidden" title="${window.CctvI18n.t("Сбросить цифровой зум (1×)", "Reset digital zoom (1×)")}">1×</button>
-            ${canFullscreen() ? `<button class="hover-btn btn-h-osfs" title="${window.CctvI18n.t("Во весь экран монитора", "Native monitor fullscreen")}">&#x26F6;</button>` : ""}
-            ${canFullscreen() ? `<button class="hover-btn btn-h-fs" title="${window.CctvI18n.t("Свернуть обратно в сетку (Esc)", "Return to grid (Esc)")}">&times;</button>` : ""}
-          </div>
-        </div>
-        <div class="cell-footer">
-          <div class="cell-title-group">
-            <span class="status-dot ${isPlaying ? "connecting" : ""}"></span>
-            <span class="cell-title" title="${esc(cam.recorder_name)} — ${esc(cam.name)}">${esc(cam.name)}</span>
-          </div>
-          <div class="cell-controls">
-            <button class="cam-ctrl-btn btn-play-stop" title="${isPlaying ? window.CctvI18n.t("Остановить поток", "Stop stream") : window.CctvI18n.t("Запустить поток", "Start stream")}">${isPlaying ? "&#9632;" : "&#9654;"}</button>
-            ${cam.has_sub && canUseHd() ? `<button class="cam-ctrl-btn btn-q" title="${window.CctvI18n.t("Переключить SD/HD", "Switch SD/HD")}">${qLabel}</button>` : ""}
-            ${cellHasArch ? `<button class="cam-ctrl-btn btn-cell-arch" title="${window.CctvI18n.t("Архив камеры", "Camera archive")}">&#128339;</button>` : ""}
-            <button class="cam-ctrl-btn btn-reload" title="${window.CctvI18n.t("Переподключить", "Reconnect")}">&#x21bb;</button>
-            ${canFullscreen() ? `<button class="cam-ctrl-btn btn-fs" title="${window.CctvI18n.t("Полный экран", "Full screen")}">&#x26F6;</button>` : ""}
-            ${canReorder() ? `<button class="cam-ctrl-btn danger-mini btn-remove" title="${window.CctvI18n.t("Убрать из ячейки", "Remove from cell")}">&times;</button>` : ""}
+            <button type="button" class="hover-btn btn-h-pause ${isPlaying ? "" : "active-state"}" title="${isPlaying ? window.CctvI18n.t("Пауза (0% трафика)", "Pause (0% bandwidth)") : window.CctvI18n.t("Запустить / Продолжить поток", "Start / Resume stream")}">${isPlaying ? CELL_ICONS.pause : CELL_ICONS.play}</button>
+            ${cam.has_sub && canUseHd() ? `<button type="button" class="hover-btn hover-q-btn btn-h-q ${effectiveQ === "main" ? "is-hd" : ""}" title="${window.CctvI18n.t("Переключить SD/HD", "Switch SD/HD")}">${qLabel}</button>` : ""}
+            <button type="button" class="hover-btn btn-h-mute" title="${window.CctvI18n.t("Включить / выключить звук", "Toggle audio")}">${CELL_ICONS.muted}</button>
+            <button type="button" class="hover-btn btn-h-snap" title="${window.CctvI18n.t("Снимок кадра (JPG)", "Take snapshot (JPG)")}">${CELL_ICONS.snap}</button>
+            <button type="button" class="hover-btn btn-h-rec" title="${window.CctvI18n.t("Записать видео на ПК", "Record video to this computer")}">${CELL_ICONS.rec}</button>
+            ${cellHasArch ? `<button type="button" class="hover-btn btn-cell-arch" title="${window.CctvI18n.t("Архив камеры", "Camera archive")}">${CELL_ICONS.archive}</button>` : ""}
+            <button type="button" class="hover-btn btn-h-zoom hidden" title="${window.CctvI18n.t("Сбросить цифровой зум (1×)", "Reset digital zoom (1×)")}">1×</button>
+            ${canFullscreen() ? `<button type="button" class="hover-btn btn-fs" title="${window.CctvI18n.t("Полный экран", "Full screen")}">${CELL_ICONS.expand}</button>` : ""}
+            ${canFullscreen() ? `<button type="button" class="hover-btn btn-h-osfs" title="${window.CctvI18n.t("Во весь экран монитора", "Native monitor fullscreen")}">${CELL_ICONS.monitor}</button>` : ""}
+            ${canFullscreen() ? `<button type="button" class="hover-btn btn-h-fs" title="${window.CctvI18n.t("Свернуть обратно в сетку (Esc)", "Return to grid (Esc)")}">${CELL_ICONS.close}</button>` : ""}
+            ${canReorder() ? `<button type="button" class="hover-btn danger-hover btn-remove" title="${window.CctvI18n.t("Убрать из ячейки", "Remove from cell")}">${CELL_ICONS.close}</button>` : ""}
           </div>
         </div>
       `;
-
-      const cellArchBtn = cell.querySelector(".btn-cell-arch");
-      if (cellArchBtn) {
-        cellArchBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          switchMainView("archive", cam.id);
-        });
-      }
 
       const videoWrap = cell.querySelector(".cell-video-wrap");
       let video = cell.querySelector("video");
@@ -3329,6 +3309,21 @@
       const recBadge = cell.querySelector(".rec-badge");
       const clockEl = cell.querySelector(".cam-osd-clock");
       const hoverBar = cell.querySelector(".cell-hover-bar");
+
+      const cellArchBtn = cell.querySelector(".btn-cell-arch");
+      if (cellArchBtn) {
+        cellArchBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (document.fullscreenElement === videoWrap) {
+            document.exitFullscreen().catch(() => {});
+          }
+          if (videoWrap.classList.contains("is-pseudo-fs")) {
+            videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
+            syncLiveFullscreenState();
+          }
+          switchMainView("archive", cam.id);
+        });
+      }
 
       // --- Digital Zoom (mouse wheel) & Pan (drag when zoomed) ---
       let zoom = 1;
@@ -3410,33 +3405,41 @@
         applyTransform();
       });
 
-      // --- Pause / Resume (true zero-bandwidth pause when not recording) ---
+      // --- Unified Play / Pause (0% bandwidth pause; starts stream if stopped; reconnects on error) ---
       const pauseBtn = cell.querySelector(".btn-h-pause");
       pauseBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        const curSlot = state.slots[slotIdx];
+        if (!curSlot) return;
         const activePlayer = state.players.get(slotIdx);
-        if (!activePlayer && !video.src && !video.srcObject) return;
-        const isPaused = activePlayer ? Boolean(activePlayer.pausedByUser || video.paused) : video.paused;
+        if (!curSlot.playing || !activePlayer) {
+          curSlot.playing = true;
+          setCellPauseBtnState(pauseBtn, false);
+          renderAllLive();
+          return;
+        }
+        if (state.camStatuses.get(cam.id) === "error") {
+          activePlayer.pausedByUser = false;
+          setCellPauseBtnState(pauseBtn, false);
+          activePlayer.resume(null, 0);
+          activePlayer.start(0);
+          return;
+        }
+        const isPaused = Boolean(activePlayer.pausedByUser || video.paused);
         if (isPaused) {
-          if (activePlayer && typeof activePlayer.resumeLive === "function") {
+          if (typeof activePlayer.resumeLive === "function") {
             activePlayer.resumeLive();
           } else {
-            if (video.buffered && video.buffered.length > 0) {
-              const end = video.buffered.end(video.buffered.length - 1);
-              video.currentTime = Math.max(0, end - 0.2);
-            }
             video.play().catch(() => {});
           }
-          pauseBtn.innerHTML = "&#9208;";
-          pauseBtn.classList.remove("active-state");
+          setCellPauseBtnState(pauseBtn, false);
         } else {
-          if (activePlayer && typeof activePlayer.pauseLive === "function" && !state.recorders.has(slotIdx)) {
+          if (typeof activePlayer.pauseLive === "function" && !state.recorders.has(slotIdx)) {
             activePlayer.pauseLive();
           } else {
             video.pause();
           }
-          pauseBtn.innerHTML = "&#9654;";
-          pauseBtn.classList.add("active-state");
+          setCellPauseBtnState(pauseBtn, true);
         }
       });
 
@@ -3521,7 +3524,7 @@
             state.recorders.delete(slotIdx);
             recBadge.classList.add("hidden");
             recBtn.classList.remove("active-rec");
-            recBtn.innerHTML = "&#9210;";
+            recBtn.innerHTML = CELL_ICONS.rec;
             hoverBar.classList.remove("always-show");
             if (chunks.length > 0) {
               const ext = chosenMime.includes("mp4") ? "mp4" : "webm";
@@ -3547,7 +3550,7 @@
           recBadge.textContent = "REC 00:00";
           recBadge.classList.remove("hidden");
           recBtn.classList.add("active-rec");
-          recBtn.innerHTML = "&#9209;";
+          recBtn.innerHTML = CELL_ICONS.recStop;
           hoverBar.classList.add("always-show");
 
           state.recorders.set(slotIdx, {
@@ -3578,7 +3581,7 @@
         } else {
           video.muted = !wantAudio;
         }
-        muteBtn.innerHTML = wantAudio ? "&#128266;" : "&#128263;";
+        muteBtn.innerHTML = wantAudio ? CELL_ICONS.sound : CELL_ICONS.muted;
         muteBtn.classList.toggle("active-state", wantAudio);
       });
 
@@ -3613,8 +3616,6 @@
         }
       };
 
-      const psBtn = cell.querySelector(".btn-play-stop");
-      const qBtn = cell.querySelector(".btn-q");
       const hoverQBtn = cell.querySelector(".btn-h-q");
       const hoverFsBtn = cell.querySelector(".btn-h-fs");
       const hoverOsFsBtn = cell.querySelector(".btn-h-osfs");
@@ -3626,15 +3627,11 @@
           if (entry) entry.video = newVid;
         };
         pl.onSwitching = (active, reverted) => {
-          if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
           if (hoverQBtn) hoverQBtn.classList.toggle("is-switching", Boolean(active));
-          if (reverted) {
+          if (reverted && hoverQBtn) {
             const lbl = pl.quality === "sub" ? "SD" : "HD";
-            if (qBtn) qBtn.textContent = lbl;
-            if (hoverQBtn) {
-              hoverQBtn.textContent = lbl;
-              hoverQBtn.classList.toggle("is-hd", pl.quality === "main");
-            }
+            hoverQBtn.textContent = lbl;
+            hoverQBtn.classList.toggle("is-hd", pl.quality === "main");
           }
         };
       };
@@ -3649,8 +3646,6 @@
         dot,
         overlay,
         clockEl,
-        psBtn,
-        qBtn,
         hoverQBtn,
         pauseBtn,
         muteBtn,
@@ -3669,15 +3664,6 @@
         player.start(startStaggerIdx++ * 65);
       }
 
-      psBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const curSlot = state.slots[slotIdx];
-        if (!curSlot) return;
-        curSlot.playing = !curSlot.playing;
-        if (!curSlot.playing) state.camStatuses.set(cam.id, "stopped");
-        renderAllLive();
-      });
-
       const handleQualityToggle = (e) => {
         e.stopPropagation();
         const curSlot = state.slots[slotIdx];
@@ -3693,7 +3679,6 @@
           saveLayout();
         }
         const lbl = nextQ === "sub" ? "SD" : "HD";
-        if (qBtn) qBtn.textContent = lbl;
         if (hoverQBtn) {
           hoverQBtn.textContent = lbl;
           hoverQBtn.classList.toggle("is-hd", nextQ === "main");
@@ -3702,25 +3687,7 @@
         renderSidebar();
       };
 
-      if (qBtn) qBtn.addEventListener("click", handleQualityToggle);
       if (hoverQBtn) hoverQBtn.addEventListener("click", handleQualityToggle);
-
-      cell.querySelector(".btn-reload").addEventListener("click", (e) => {
-        e.stopPropagation();
-        const curSlot = state.slots[slotIdx];
-        if (!curSlot) return;
-        const curPlayer = state.players.get(slotIdx);
-        if (!curSlot.playing) {
-          curSlot.playing = true;
-          renderAllLive();
-        } else if (curPlayer) {
-          curPlayer.pausedByUser = false;
-          pauseBtn.innerHTML = "&#9208;";
-          pauseBtn.classList.remove("active-state");
-          curPlayer.resume(null, 0);
-          curPlayer.start(0);
-        }
-      });
 
       let fsTapTimer = null;
 
