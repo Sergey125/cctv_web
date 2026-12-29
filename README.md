@@ -4,7 +4,7 @@
   <p><strong>Лёгкий и защищённый веб-сервер видеонаблюдения (VMS) для объединения регистраторов и IP-камер в одном окне браузера</strong></p>
 
   <p>
-    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.3.5-3b82f6?style=flat-square" alt="Version 1.3.5" /></a>
+    <a href="https://github.com/Sergey125/cctv_web/releases"><img src="https://img.shields.io/badge/version-1.3.6-3b82f6?style=flat-square" alt="Version 1.3.6" /></a>
     <a href="https://github.com/Sergey125/cctv_web/pkgs/container/cctv_web"><img src="https://img.shields.io/badge/GHCR-docker%20image-2496ed?style=flat-square&logo=docker&logoColor=white" alt="Docker Image" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/HTTPS%2FWSS-TLS%201.2%2F1.3-16a34a?style=flat-square" alt="HTTPS/WSS TLS" />
@@ -31,7 +31,7 @@
 
 ### Скриншоты интерфейса
 
-> *На скриншотах показан реальный интерфейс CCTV Web v1.3.5 с синтетическими демонстрационными кадрами.*
+> *На скриншотах показан реальный интерфейс CCTV Web v1.3.6 с синтетическими демонстрационными кадрами.*
 
 **Живой мониторинг (сетка 2×2, дерево регистраторов, SD/HD, сохранённые виды):**
 
@@ -102,7 +102,7 @@
   * **3 галочки на каждую камеру («Просмотр», «Архив», «Скачивание»)** + групповые переключатели на регистратор и на все камеры;
   * назначаемое право **«Журнал безопасности (Аудит)»** — даёт пользователю доступ «только чтение» к статусу защиты, онлайну пользователей, активным устройствам и журналу событий без админ-прав;
   * **контроль активных устройств и сессий:** видно все входы пользователя (устройство, браузер, ОС, IP-адрес, статус Онлайн, число активных потоков, время входа) с возможностью **выйти именно на конкретном устройстве** (его потоки и сессия закрываются мгновенно `< 0.1 с`, остальные устройства продолжают работать), плюс кнопка **«Выгнать»** со всех устройств сразу, индивидуальное время жизни сессии, защита общей сетки, переименование камер (*запрещено / личное / общее*), двуязычный интерфейс **RU / EN** и встроенная проверка обновлений.
-* **Максимальная безопасность из коробки (v1.3.5):**
+* **Максимальная безопасность из коробки (v1.3.6):**
   * **всё общение клиент ↔ сервер зашифровано по HTTPS + WSS (TLS 1.2/1.3)** с автогенерацией ECDSA P-256 сертификата (двойной режим на порту `:8080` + выделенный порт `:8443`, `307`-редирект с HTTP и блокировка открытых HTTP POST/WS);
   * `Secure` + `HttpOnly` + `SameSite=Lax` + HMAC-SHA256 cookie с уникальным `jti`, `HSTS`, `Content-Security-Policy` (`script-src 'self'`), `X-Frame-Options: DENY`, защита от CSRF, CSWSH (`Origin`), chunked-обхода лимита тела (`413`) и DNS/числового SSRF, скрытые `/docs` и `Server`, блокировка `exec:` в `go2rtc`;
   * пароли пользователей — `PBKDF2-HMAC-SHA256` (120 000 итераций), секреты регистраторов — `Fernet` AES+HMAC, бэкапы с выбором защиты паролем (PBKDF2 + Fernet) и прогресс-баром восстановления;
@@ -293,7 +293,7 @@ server {
 
 * **Direct NVR Archive & Recorder Events (Frigate-style UI):** calendar, interactive `24h / 6h / 2h` vertical timeline, **Timeline | Events** tab driven natively by recorder events (**Motion / Alarm / Smart**) with disk-cached thumbnails (no server AI overhead), automatic empty-gap skipping, buffering stall watchdog, speed (`0.5×–4×`), and lossless **single-file MP4 or batch multi-camera ZIP/MP4 export** with selectable video quality (**Original/HD, 720p, SD/480p, 360p**) for **Tantos / Qualvision (`:34567`)**, **AltCam / Longse**, **DevLine / Линия**, **Hikvision (ISAPI)**, and **Dahua (CGI)**.
 * **Frigate-Style Mobile UI & High-Concurrency Live Streaming:** `1×1`–`6×6` desktop grid, Frigate-style mobile feed (`16:9` cards, bottom tabs, swipe + pinch-to-zoom focus viewer, iOS Safari `ManagedMediaSource`), zero-reconnect fullscreen `SD/HD` toggle, per-recorder/camera corner date/time OSD, universal live `RTSP 200 OK` channel sync, container CPU/RAM/network gauges, and high-concurrency backend supporting up to **600 concurrent live WebSocket streams**.
-* **Hardened Security & Per-Device Session Control (v1.3.5):** built-in **HTTPS + WSS (TLS 1.2/1.3)** with auto-generated ECDSA P-256 certificates (dual-mode on `:8080` + dedicated `:8443`, automatic `307` HTTP→HTTPS redirect, blocked plaintext POST/WS), strict CSP (`script-src 'self'`), HSTS, `Secure`/`HttpOnly`/`SameSite=Lax` cookies with unique `jti`, CSRF/CSWSH & DNS/numeric SSRF guards, chunked `413` body-limit protection, non-root container (`uid=1000`, `CapEff=0`), **Security Audit Log**, **Active Devices & Per-Device Remote Logout** (see browser, OS, IP, online state, and live stream count per device and revoke any single device in `< 0.1s`), and a read-only **Security Officer (Audit)** RBAC role.
+* **Hardened Security & Per-Device Session Control (v1.3.6):** built-in **HTTPS + WSS (TLS 1.2/1.3)** with auto-generated ECDSA P-256 certificates (dual-mode on `:8080` + dedicated `:8443`, automatic `307` HTTP→HTTPS redirect, blocked plaintext POST/WS), strict CSP (`script-src 'self'`), HSTS, `Secure`/`HttpOnly`/`SameSite=Lax` cookies with unique `jti`, CSRF/CSWSH & DNS/numeric SSRF guards, chunked `413` body-limit protection, non-root container (`uid=1000`, `CapEff=0`), **Security Audit Log**, **Active Devices & Per-Device Remote Logout** (see browser, OS, IP, online state, and live stream count per device and revoke any single device in `< 0.1s`), and a read-only **Security Officer (Audit)** RBAC role.
 * **Granular RBAC & Bilingual UI:** per-camera **View / Archive / Download** checkboxes, online user presence & last-login tracking, per-user session TTL override, camera groups, and **Russian / English** interface switcher.
 
 ### Quick start (Docker Compose)

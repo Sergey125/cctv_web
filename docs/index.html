@@ -12,14 +12,14 @@
   <meta property="og:site_name" content="CCTV Web" />
   <meta property="og:locale" content="ru_RU" />
   <meta property="og:locale:alternate" content="en_US" />
-  <meta property="og:title" content="CCTV Web v1.3.5 — Бесплатный self-hosted веб-клиент видеонаблюдения (VMS) и архив NVR в браузере" />
+  <meta property="og:title" content="CCTV Web v1.3.6 — Бесплатный self-hosted веб-клиент видеонаблюдения (VMS) и архив NVR в браузере" />
   <meta property="og:description" content="Объединение видеорегистраторов Tantos, Линия (DevLine), AltCam, Hikvision, Dahua, XM и IP-камер в одном HTTPS/WSS веб-интерфейсе с мобильной версией в стиле Frigate, прямым архивом, событиями, ролями и контролем устройств." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://sergey125.github.io/cctv_web/" />
   <meta property="og:image" content="https://sergey125.github.io/cctv_web/screenshot-live.png" />
-  <meta property="og:image:alt" content="CCTV Web v1.3.5 — Веб-интерфейс видеонаблюдения и прямого архива NVR" />
+  <meta property="og:image:alt" content="CCTV Web v1.3.6 — Веб-интерфейс видеонаблюдения и прямого архива NVR" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="CCTV Web v1.3.5 — Self-Hosted Web VMS &amp; Direct NVR Archive" />
+  <meta name="twitter:title" content="CCTV Web v1.3.6 — Self-Hosted Web VMS &amp; Direct NVR Archive" />
   <meta name="twitter:description" content="Free Docker web viewer for IP cameras &amp; NVRs (Tantos, DevLine, AltCam, Hikvision, Dahua) with Frigate-style mobile UI, direct NVR archive, built-in HTTPS/WSS &amp; RBAC." />
   <meta name="twitter:image" content="https://sergey125.github.io/cctv_web/screenshot-live.png" />
   <link rel="canonical" href="https://sergey125.github.io/cctv_web/" />
@@ -31,7 +31,7 @@
         "@type": "SoftwareApplication",
         "name": "CCTV Web",
         "alternateName": ["CCTV Web VMS", "go2rtc Web UI & NVR Archive Viewer"],
-        "softwareVersion": "1.3.5",
+        "softwareVersion": "1.3.6",
         "applicationCategory": "SecurityApplication",
         "applicationSubCategory": "Video Surveillance / Web VMS / NVR Client",
         "operatingSystem": "Linux, Docker, Raspberry Pi (amd64, arm64), Windows, macOS, Android, iOS",
@@ -148,18 +148,18 @@
 <body>
   <div class="wrap">
     <header>
-      <h1>CCTV Web <span style="font-size:1.1rem;color:var(--cyan);font-weight:600">v1.3.5</span></h1>
+      <h1>CCTV Web <span style="font-size:1.1rem;color:var(--cyan);font-weight:600">v1.3.6</span></h1>
       <p>Бесплатный, лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS / NVR-клиент) на <strong>FastAPI</strong>, <strong>go2rtc</strong> и <strong>Docker</strong>. Объединяет регистраторы <strong>Tantos (Qualvision)</strong>, <strong>Линия (DevLine)</strong>, <strong>AltCam (Longse)</strong>, <strong>Hikvision</strong>, <strong>Dahua</strong>, <strong>XM / XMEye</strong> и IP-камеры в одном окне браузера и на смартфоне — без ActiveX, без записи видео на сервер, со встроенным HTTPS/WSS, прямым архивом и контролем устройств.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/Sergey125/cctv_web">Открыть на GitHub</a>
-        <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы (v1.3.5)</a>
+        <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы (v1.3.6)</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web#способы-развёртывания">Быстрый старт (Docker)</a>
         <a class="btn" href="#faq">Частые вопросы (FAQ)</a>
         <a class="btn" href="#english-quick-start" lang="en">English Overview</a>
       </div>
     </header>
 
-    <h2>Ключевые возможности CCTV Web v1.3.5</h2>
+    <h2>Ключевые возможности CCTV Web v1.3.6</h2>
     <div class="grid">
       <div class="card">
         <h3>Мобильная версия в стиле Frigate NVR</h3>
@@ -193,7 +193,7 @@
       <span class="pill">TRASSIR / ActiveCam / Reolink / TP-Link / Axis / Wisenet / Tiandy / Novicam</span>
     </div>
 
-    <h2>Скриншоты интерфейса (v1.3.5)</h2>
+    <h2>Скриншоты интерфейса (v1.3.6)</h2>
     <div class="shots">
       <figure>
         <img src="screenshot-live.png" alt="CCTV Web v1.3.5 — Веб-мониторинг IP-камер 2x2 с деревом регистраторов и переключением SD/HD" loading="lazy" />
@@ -249,7 +249,7 @@ docker compose up -d</pre>
 
     <section id="english-quick-start" lang="en" aria-labelledby="english-start-heading">
       <h2 id="english-start-heading">English Overview &amp; Quick Start (Self-Hosted Web VMS / NVR Client)</h2>
-      <p><strong>CCTV Web v1.3.5</strong> is an open-source, lightweight, hardened self-hosted web VMS &amp; multi-vendor NVR client built with <strong>FastAPI</strong>, <strong>go2rtc</strong>, and <strong>Docker</strong>. It replaces legacy ActiveX/IE recorder plugins for <strong>Tantos/Qualvision</strong>, <strong>DevLine (Линия)</strong>, <strong>AltCam/Longse</strong>, <strong>Hikvision</strong>, <strong>Dahua</strong>, <strong>XM/XMEye</strong>, and generic RTSP IP cameras — with <strong>zero server-side recording</strong>, built-in <strong>HTTPS/WSS (TLS 1.2/1.3)</strong>, Frigate-style mobile UI &amp; direct NVR archive/events playback, lossless single-file MP4 export, high-concurrency scaling (up to 600 live streams), per-device session management with instant remote logout, server resource gauges, and granular RBAC.</p>
+      <p><strong>CCTV Web v1.3.6</strong> is an open-source, lightweight, hardened self-hosted web VMS &amp; multi-vendor NVR client built with <strong>FastAPI</strong>, <strong>go2rtc</strong>, and <strong>Docker</strong>. It replaces legacy ActiveX/IE recorder plugins for <strong>Tantos/Qualvision</strong>, <strong>DevLine (Линия)</strong>, <strong>AltCam/Longse</strong>, <strong>Hikvision</strong>, <strong>Dahua</strong>, <strong>XM/XMEye</strong>, and generic RTSP IP cameras — with <strong>zero server-side recording</strong>, built-in <strong>HTTPS/WSS (TLS 1.2/1.3)</strong>, Frigate-style mobile UI &amp; direct NVR archive/events playback, lossless single-file MP4 export, high-concurrency scaling (up to 600 live streams), per-device session management with instant remote logout, server resource gauges, and granular RBAC.</p>
       <div style="overflow-x:auto"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Minimum (up to 10 cameras)</th><th scope="col">Recommended (10–30 cameras)</th><th scope="col">Large setup (30–64 cameras)</th></tr></thead><tbody><tr><th scope="row">CPU</th><td>1–2 cores (x86-64 / ARM64)</td><td>2–4 cores</td><td>4+ cores</td></tr><tr><th scope="row">RAM</th><td>512 MB (~60 MB idle)</td><td>1–2 GB</td><td>2–4 GB</td></tr><tr><th scope="row">Storage</th><td>~1 GB for images &amp; SQLite</td><td>2–4 GB</td><td>5+ GB</td></tr><tr><th scope="row">Network</th><td>100 Mbps LAN</td><td>1 Gbps LAN</td><td>1 Gbps LAN</td></tr></tbody></table></div>
       <pre><code>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
