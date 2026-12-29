@@ -497,10 +497,13 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   overflow: hidden;
 }
 .cell-video-wrap video {
+  position: relative;
+  z-index: 2;
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
+  background: #000;
   transform-origin: center center;
   transition: transform 0.06s linear;
 }
@@ -509,9 +512,10 @@ video.staging-video {
   inset: 0 !important;
   width: 100% !important;
   height: 100% !important;
-  opacity: 0 !important;
+  opacity: 1 !important;
   pointer-events: none !important;
-  z-index: 0 !important;
+  z-index: 1 !important;
+  background: #000 !important;
 }
 .btn-q.is-switching,
 .hover-q-btn.is-switching,
@@ -711,7 +715,7 @@ video.staging-video {
   text-align: center;
   padding: 8px;
   pointer-events: none;
-  z-index: 3;
+  z-index: 4;
 }
 .cell-overlay.lite-badge {
   inset: auto 8px 8px auto;
@@ -810,7 +814,7 @@ video.staging-video {
   object-fit: contain;
   background: #000;
   pointer-events: none;
-  z-index: 1;
+  z-index: 3;
 }
 .eco-snap-img.hidden {
   display: none !important;
@@ -1832,7 +1836,7 @@ video.staging-video {
   height: 1px;
   border-top: 1px dashed rgba(103, 232, 249, 0.75);
   pointer-events: none;
-  z-index: 3;
+  z-index: 4;
 }
 .arch-tl-hover-tag {
   position: absolute;
@@ -2801,6 +2805,8 @@ video.staging-video {
   touch-action: none;
 }
 .mob-focus-stage video {
+  position: relative;
+  z-index: 2;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -3217,6 +3223,7 @@ video.staging-video {
   .mob-cam-card video {
     position: absolute;
     inset: 0;
+    z-index: 2;
     width: 100%;
     height: 100%;
     object-fit: contain;
@@ -3235,7 +3242,7 @@ video.staging-video {
     text-align: center;
     padding: 10px;
     pointer-events: none;
-    z-index: 3;
+    z-index: 4;
   }
   .mob-card-overlay.lite-badge {
     inset: 8px auto auto 8px;

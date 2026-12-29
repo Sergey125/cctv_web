@@ -12,6 +12,7 @@ class CCTVPlayer {
     this.video = videoEl;
     this.cameraId = cameraId;
     this.quality = quality || "sub";
+    this.activeQuality = this.quality;
     this.onStatus = onStatus || (() => {});
     this.ws = null;
     this.ms = null;
@@ -22,6 +23,7 @@ class CCTVPlayer {
     this.suspendReasons = new Set();
     this.pausedByUser = false;
     this.audioEnabled = false;
+    this.activeAudio = false;
     this.ecoMode = false;
     this.ecoIntervalMs = 1500;
     this.ecoTimer = null;
@@ -326,6 +328,7 @@ class CCTVPlayer {
           st.video.removeEventListener("playing", st.onReady);
           st.video.removeEventListener("loadeddata", st.onReady);
           st.video.removeEventListener("canplay", st.onReady);
+          st.video.removeEventListener("timeupdate", st.onReady);
         }
         st.video.pause();
         st.video.removeAttribute("src");
@@ -353,6 +356,7 @@ class CCTVPlayer {
       newVideo.removeEventListener("playing", st.onReady);
       newVideo.removeEventListener("loadeddata", st.onReady);
       newVideo.removeEventListener("canplay", st.onReady);
+      newVideo.removeEventListener("timeupdate", st.onReady);
       st.onReady = null;
     }
 
@@ -383,6 +387,8 @@ class CCTVPlayer {
 
     // Promote staging transport & MSE state to primary BEFORE closing old stream (0ms cut, zero black frame!)
     this.video = newVideo;
+    this.activeQuality = this.quality;
+    this.activeAudio = this.audioEnabled;
     this.ws = st.ws;
     this.ms = st.ms;
     this.sb = st.sb;
@@ -398,6 +404,7 @@ class CCTVPlayer {
     this.lastVideoFrames = -1;
     this.lastTrimAt = 0;
     this.stallKicked = false;
+    if (newVideo.paused) this._tryAutoPlay();
 
     const committedMs = st.ms;
     this._onVideoError = () => {
@@ -445,7 +452,7 @@ class CCTVPlayer {
     this.flushQueue();
   }
 
-  _connectSeamless(prevQuality, prevAudio) {
+  _connectSeamless(prevQuality, prevAudio, fallbackDirectOnFail = false) {
     this._cancelStaging(false);
     const MS = window.MediaSource || window.ManagedMediaSource;
     const parent = this.video && this.video.parentElement;
@@ -457,14 +464,15 @@ class CCTVPlayer {
 
     const stVideo = document.createElement("video");
     stVideo.autoplay = true;
-    stVideo.muted = true; // Always muted while staging invisibly (zero double-audio echo)
+    stVideo.muted = true; // Always muted while staging behind primary video (zero double-audio echo)
     stVideo.playsInline = true;
     stVideo.className = ((this.video.className || "").replace(/\bstaging-video\b/g, "").trim() + " staging-video").trim();
     stVideo.style.transform = this.video.style.transform || "";
     if (MS === window.ManagedMediaSource) {
       stVideo.disableRemotePlayback = true;
     }
-    this.video.insertAdjacentElement("afterend", stVideo);
+    // Insert behind opaque primary <video> with opacity: 1 so Chrome/Yandex NEVER pause hidden-video decoding!
+    this.video.insertAdjacentElement("beforebegin", stVideo);
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${location.host}/api/ws/${this.cameraId}?quality=${encodeURIComponent(this.quality)}`;
@@ -481,6 +489,7 @@ class CCTVPlayer {
       queueBytes: 0,
       prevQuality,
       prevAudio,
+      fallbackDirectOnFail: Boolean(fallbackDirectOnFail),
       onReady: null,
       timeoutTimer: null,
     };
@@ -489,7 +498,15 @@ class CCTVPlayer {
 
     const abortStaging = () => {
       if (this._staging !== st) return;
-      // Keep the already-playing stream alive! Revert requested flags so UI stays honest.
+      if (st.fallbackDirectOnFail) {
+        // Explicit user SD<->HD / audio switch: if NVR refused concurrent sub+main on same channel,
+        // fall back cleanly to direct break-before-make switch so user click ALWAYS succeeds!
+        this._cancelStaging(false);
+        this.captureFrozenFrame();
+        this._connect();
+        return;
+      }
+      // Automatic background upgrade failed: keep already-playing stream uninterrupted and stop blinking!
       if (this.ws && this.sb && this.video && this.video.readyState >= 2) {
         this.quality = st.prevQuality;
         this.audioEnabled = st.prevAudio;
@@ -502,7 +519,7 @@ class CCTVPlayer {
       }
     };
 
-    st.timeoutTimer = setTimeout(abortStaging, 12000);
+    st.timeoutTimer = setTimeout(abortStaging, 10000);
 
     const stFlush = () => {
       if (this._staging !== st) return;
@@ -533,14 +550,22 @@ class CCTVPlayer {
 
     st.onReady = () => {
       if (this._staging !== st) return;
-      if (stVideo.paused) stVideo.play().catch(() => {});
-      if (!stVideo.paused && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+      if (stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
         this._commitStaging(st);
+        return;
+      }
+      if (stVideo.paused) {
+        stVideo.play().then(() => {
+          if (this._staging === st && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+            this._commitStaging(st);
+          }
+        }).catch(() => {});
       }
     };
     stVideo.addEventListener("playing", st.onReady);
     stVideo.addEventListener("loadeddata", st.onReady);
     stVideo.addEventListener("canplay", st.onReady);
+    stVideo.addEventListener("timeupdate", st.onReady);
 
     stWs.onopen = () => {
       if (this._staging !== st) return;
@@ -583,11 +608,18 @@ class CCTVPlayer {
                     if (stVideo.buffered && stVideo.buffered.length > 0) {
                       const bStart = stVideo.buffered.start(0);
                       const bEnd = stVideo.buffered.end(stVideo.buffered.length - 1);
-                      if (stVideo.currentTime < bStart - 0.05) {
+                      // Strictly align currentTime into buffered range (fixes cold streams starting at tfdt=0.04s!)
+                      if (stVideo.currentTime < bStart) {
                         stVideo.currentTime = Math.max(bStart, bEnd - 0.6);
                       }
-                      if (stVideo.paused) stVideo.play().catch(() => {});
-                      if (!stVideo.paused && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+                      if (stVideo.paused) {
+                        stVideo.play().then(() => {
+                          if (this._staging === st && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+                            this._commitStaging(st);
+                          }
+                        }).catch(() => {});
+                      }
+                      if (stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
                         this._commitStaging(st);
                         return;
                       }
@@ -622,7 +654,7 @@ class CCTVPlayer {
       const chunk = new Uint8Array(ev.data);
       st.queue.push(chunk);
       st.queueBytes += chunk.byteLength;
-      if (st.queue.length > 48 || st.queueBytes > 6 * 1024 * 1024) {
+      if (st.queue.length > 180 || st.queueBytes > 16 * 1024 * 1024) {
         abortStaging();
         return;
       }
@@ -650,13 +682,16 @@ class CCTVPlayer {
       if (this.video) this.video.muted = !want;
       return;
     }
-    const prevAudio = this.audioEnabled;
     this.audioEnabled = want;
     if (this.video) this.video.muted = !want;
+    if (this._staging && this.audioEnabled === this.activeAudio && this.quality === this.activeQuality) {
+      this._cancelStaging(false);
+      return;
+    }
     // Re-negotiate MSE codecs seamlessly while current video keeps playing live!
     if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.ecoMode && this.ws) {
       if (this._canSeamlessSwap()) {
-        this._connectSeamless(this.quality, prevAudio);
+        this._connectSeamless(this.activeQuality, this.activeAudio, true);
       } else {
         this.captureFrozenFrame();
         this._connect();
@@ -736,6 +771,8 @@ class CCTVPlayer {
     if (document.hidden) return;
     this._cancelStaging(false);
     this.cleanupConnection(true);
+    this.activeQuality = this.quality;
+    this.activeAudio = this.audioEnabled;
     const hasVisualCover = Boolean((this.video && this.video.poster) || (this.ecoImgEl && !this.ecoImgEl.classList.contains("hidden")));
     if (hasVisualCover) {
       // Delay "Connecting..." badge when a frozen frame/Eco image is already visible so warm GOP switches (<50ms) never flash
@@ -1028,9 +1065,9 @@ class CCTVPlayer {
     const end = this.video.buffered.end(this.video.buffered.length - 1);
     const start = this.video.buffered.start(0);
 
-    // Warm GOP Hub fast-start: buffered media may begin at non-zero tfdt (e.g. 120.0s).
-    // Jump immediately onto the buffered GOP with a safe 0.60s live cushion so playback never starves!
-    if (!document.hidden && !this.pausedByUser && this.video.currentTime < start - 0.05) {
+    // Warm GOP Hub & cold-start fast-align: ensure currentTime is strictly inside buffered range
+    // (fixes cold streams whose first tfdt is 0.03-0.04s stalling at currentTime=0)
+    if (!document.hidden && !this.pausedByUser && (this.video.currentTime < start - 0.05 || (this.video.readyState < 2 && this.video.currentTime < start))) {
       this.video.currentTime = Math.max(start, end - 0.6);
       this._tryAutoPlay();
       return;
@@ -1189,19 +1226,27 @@ class CCTVPlayer {
     this.reconnectDelay = Math.min(this.reconnectDelay * 1.5, 30000);
   }
 
-  setQuality(quality) {
-    if (this.quality === quality) return;
-    const prevQuality = this.quality;
+  setQuality(quality, manual = false) {
+    if (this.quality === quality && !this._staging) return;
     this.quality = quality;
     if (this.destroyed || this.suspended || this.pausedByUser) return;
     if (this.ecoMode) {
+      this.activeQuality = quality;
       this._startEcoLoop(0);
       return;
     }
+    // If requested quality is already actively playing while a different staging swap is in progress, just cancel staging (0ms!)
+    if (this._staging && quality === this.activeQuality && this.audioEnabled === this.activeAudio) {
+      this._cancelStaging(false);
+      return;
+    }
+    if (quality === this.activeQuality && this.ws && this.sb) {
+      return;
+    }
     // Make-Before-Break: keep the current live stream playing continuously while the new quality
-    // connects & decodes its first frame in a hidden staging <video>, then atomically cut over!
+    // connects & decodes its first frame behind the active video, then atomically cut over!
     if (this._canSeamlessSwap()) {
-      this._connectSeamless(prevQuality, this.audioEnabled);
+      this._connectSeamless(this.activeQuality, this.activeAudio, manual);
       return;
     }
     this.captureFrozenFrame();

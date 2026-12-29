@@ -1905,7 +1905,7 @@
           fc.qBadge.classList.toggle("is-hd", mobFocus.quality === "main");
         }
       }
-      if (mobFocus.player) mobFocus.player.setQuality(mobFocus.quality);
+      if (mobFocus.player) mobFocus.player.setQuality(mobFocus.quality, true);
       bumpChromeAutoHide();
     });
 
@@ -3698,7 +3698,7 @@
           hoverQBtn.textContent = lbl;
           hoverQBtn.classList.toggle("is-hd", nextQ === "main");
         }
-        if (curPlayer) curPlayer.setQuality(nextQ);
+        if (curPlayer) curPlayer.setQuality(nextQ, true);
         renderSidebar();
       };
 
