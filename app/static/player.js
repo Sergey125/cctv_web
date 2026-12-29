@@ -31,6 +31,7 @@ class CCTVPlayer {
     this.ecoFailCount = 0;
     this.reconnectTimer = null;
     this.startDelayTimer = null;
+    this.connectingBadgeTimer = null;
     this.watchdogTimer = null;
     this.reconnectDelay = 2000;
     this.objectUrl = null;
@@ -39,6 +40,7 @@ class CCTVPlayer {
     this.lastVideoTime = -1;
     this.lastVideoFrames = -1;
     this.lastProgressAt = 0;
+    this.lastTrimAt = 0;
     this.stallKicked = false;
     this.lastRecoverAt = 0;
     this._onFirstPlay = null;
@@ -279,7 +281,17 @@ class CCTVPlayer {
     if (document.hidden) return;
     this._stopEcoLoop(true);
     this.cleanupConnection(true);
-    this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
+    if (this.video && this.video.poster) {
+      // Delay "Connecting..." badge when a frozen poster is already visible so warm GOP switches (<50ms) never flash
+      this.connectingBadgeTimer = setTimeout(() => {
+        this.connectingBadgeTimer = null;
+        if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.sb) {
+          this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
+        }
+      }, 320);
+    } else {
+      this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
+    }
 
     const MS = window.MediaSource || window.ManagedMediaSource;
     if (!MS) {
@@ -495,7 +507,7 @@ class CCTVPlayer {
       const lastEnd = b.end(b.length - 1);
 
       if (ct < b.start(0) - 0.05) {
-        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.35);
+        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.6);
         return true;
       }
       for (let i = 0; i < b.length - 1; i++) {
@@ -506,9 +518,9 @@ class CCTVPlayer {
           return true;
         }
       }
-      if (snapToLive && lastEnd - ct > 0.6) {
-        // Keep 0.35s buffer cushion so low-FPS streams (e.g. 8fps DevLine) never starve immediately
-        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.35);
+      if (snapToLive && lastEnd - ct > 1.2) {
+        // Keep 0.60s buffer cushion so low-FPS / bursty streams (e.g. 8fps DevLine) stay silky smooth
+        this.video.currentTime = Math.max(b.start(0), lastEnd - 0.6);
         return true;
       }
     } catch {}
@@ -590,7 +602,10 @@ class CCTVPlayer {
             this._recoverStream("sb_error");
           });
           this.sb = sb;
+          clearTimeout(this.connectingBadgeTimer);
+          this.connectingBadgeTimer = null;
           this.lastProgressAt = Date.now();
+          this.lastTrimAt = 0;
           this.onStatus("online", "");
           this._tryAutoPlay();
           this.flushQueue();
@@ -639,17 +654,23 @@ class CCTVPlayer {
     const start = this.video.buffered.start(0);
 
     // Warm GOP Hub fast-start: buffered media may begin at non-zero tfdt (e.g. 120.0s).
-    // Jump immediately onto the buffered GOP before readyState stalls at currentTime=0!
+    // Jump immediately onto the buffered GOP with a safe 0.60s live cushion so playback never starves!
     if (!document.hidden && !this.pausedByUser && this.video.currentTime < start - 0.05) {
-      this.video.currentTime = Math.max(start, end - 0.35);
+      this.video.currentTime = Math.max(start, end - 0.6);
       this._tryAutoPlay();
+      return;
     }
+
+    // Throttle regular buffer housekeeping to 2 Hz (instead of 25 Hz per camera) to avoid main-thread churn
+    const now = Date.now();
+    if (now - this.lastTrimAt < 500) return;
+    this.lastTrimAt = now;
 
     // While tab is briefly hidden (grace window before background suspend) or paused, keep SourceBuffer lean
     if (document.hidden || this.video.paused) {
-      if (end - start > 10) {
+      if (end - start > 14) {
         try {
-          this.sb.remove(start, end - 3);
+          this.sb.remove(start, end - 5);
         } catch {}
       }
       return;
@@ -660,25 +681,23 @@ class CCTVPlayer {
 
     const lag = end - this.video.currentTime;
 
-    // Smooth playbackRate catch-up instead of frequent hard seeks!
-    // Hard-seeking long-GOP / low-FPS streams (e.g. DevLine 8fps, 5-8s GOP) forces H.264 decoder
-    // flush + full GOP re-decode, causing visible stutters; gentle 1.06x-1.15x speedup keeps
-    // latency low smoothly with a safe 0.35s jitter cushion, only jumping on large >3s drift.
-    if (lag > 3.0) {
+    // Rock-solid 1.0x playback for normal live jitter; only apply ultra-gentle catch-up on real drift
+    // so bursty / low-FPS streams (DevLine, AltCam, Tantos) never oscillate or starve.
+    if (lag > 4.0) {
       this.video.playbackRate = 1.0;
-      this.video.currentTime = Math.max(start, end - 0.35);
-    } else if (lag > 1.6) {
-      if (this.video.playbackRate !== 1.15) this.video.playbackRate = 1.15;
-    } else if (lag > 0.9) {
-      if (this.video.playbackRate !== 1.06) this.video.playbackRate = 1.06;
-    } else if (lag < 0.45) {
+      this.video.currentTime = Math.max(start, end - 0.6);
+    } else if (lag > 2.4) {
+      if (this.video.playbackRate !== 1.08) this.video.playbackRate = 1.08;
+    } else if (lag > 1.5) {
+      if (this.video.playbackRate !== 1.03) this.video.playbackRate = 1.03;
+    } else if (lag < 0.85) {
       if (this.video.playbackRate !== 1.0) this.video.playbackRate = 1.0;
     }
 
-    // Tight memory footprint: keep enough behind playhead (>=2.5s) to stay smooth on long GOPs
-    if (this.video.currentTime - start > 8) {
+    // Keep >=12s behind playhead so SourceBuffer.remove() NEVER cuts into an active 3-10s H.264 GOP
+    if (this.video.currentTime - start > 24) {
       try {
-        this.sb.remove(start, this.video.currentTime - 2.5);
+        this.sb.remove(start, this.video.currentTime - 12);
       } catch {
         // ignore if busy
       }
@@ -812,6 +831,8 @@ class CCTVPlayer {
     this.reconnectTimer = null;
     clearTimeout(this.startDelayTimer);
     this.startDelayTimer = null;
+    clearTimeout(this.connectingBadgeTimer);
+    this.connectingBadgeTimer = null;
     this._stopWatchdog();
     if (this._onFirstPlay) {
       this.video.removeEventListener("playing", this._onFirstPlay);
@@ -883,6 +904,11 @@ window.CctvOsd = (() => {
   ];
   let canvas = null;
   let ctx = null;
+  const SAMPLE_INTERVAL_MS = 4500; // Re-sample brightness at most once per 4.5s per camera
+  const STEP_DELAY_MS = 280;       // Stagger GPU readbacks to at most 1 camera per 280ms (zero stutter!)
+  const pendingQueue = [];
+  const pendingSet = new Set();
+  let drainTimer = null;
 
   function ensureCanvas() {
     if (!canvas) {
@@ -916,17 +942,18 @@ window.CctvOsd = (() => {
     if (!parent) return null;
     const eco = parent.querySelector(".eco-snap-img:not(.hidden)");
     if (eco && eco.naturalWidth > 0 && eco.naturalHeight > 0) {
-      return { el: eco, vw: eco.naturalWidth, vh: eco.naturalHeight };
+      return { el: eco, vw: eco.naturalWidth, vh: eco.naturalHeight, isCover: false };
     }
-    const vid = parent.querySelector("video");
+    const vid = parent.querySelector("video:not(.hidden)");
     if (vid && vid.videoWidth > 0 && vid.videoHeight > 0 && vid.readyState >= 2) {
-      return { el: vid, vw: vid.videoWidth, vh: vid.videoHeight };
+      const isCover = parent.classList.contains("mob-card-media");
+      return { el: vid, vw: vid.videoWidth, vh: vid.videoHeight, isCover };
     }
     return null;
   }
 
-  function sampleAndAdapt(clockEl) {
-    if (!clockEl || clockEl.classList.contains("hidden") || document.hidden) return;
+  function sampleNow(clockEl) {
+    if (!clockEl || !clockEl.isConnected || clockEl.classList.contains("hidden") || document.hidden) return;
     const media = findActiveMedia(clockEl);
     if (!media) return;
     const clockRect = clockEl.getBoundingClientRect();
@@ -937,8 +964,7 @@ window.CctvOsd = (() => {
     const c2d = ensureCanvas();
     if (!c2d) return;
 
-    const isCover = getComputedStyle(media.el).objectFit === "cover";
-    const scale = isCover
+    const scale = media.isCover
       ? Math.max(srcRect.width / media.vw, srcRect.height / media.vh)
       : Math.min(srcRect.width / media.vw, srcRect.height / media.vh);
     if (!(scale > 0)) return;
@@ -998,12 +1024,45 @@ window.CctvOsd = (() => {
         sp.dataset.osdTone = dark ? "dark" : "light";
         sp.classList.toggle("osd-dark", dark);
       }
+      clockEl._osdLastSampleAt = Date.now();
     } catch {
       // Ignore tainted canvas / transient decode errors
     }
   }
 
-  function update(clockEl, stampText, adaptNow = true) {
+  function drainQueue() {
+    drainTimer = null;
+    if (document.hidden || pendingQueue.length === 0) {
+      pendingQueue.length = 0;
+      pendingSet.clear();
+      return;
+    }
+    const el = pendingQueue.shift();
+    pendingSet.delete(el);
+    sampleNow(el);
+    if (pendingQueue.length > 0) {
+      drainTimer = setTimeout(drainQueue, STEP_DELAY_MS);
+    }
+  }
+
+  function sampleAndAdapt(clockEl, immediate = false) {
+    if (!clockEl || clockEl.classList.contains("hidden") || document.hidden) return;
+    if (immediate) {
+      // Defer 1 tick out of hot playback callback, then sample once
+      setTimeout(() => sampleNow(clockEl), 60);
+      return;
+    }
+    const last = clockEl._osdLastSampleAt || 0;
+    if (Date.now() - last < SAMPLE_INTERVAL_MS) return;
+    if (pendingSet.has(clockEl)) return;
+    pendingSet.add(clockEl);
+    pendingQueue.push(clockEl);
+    if (!drainTimer) {
+      drainTimer = setTimeout(drainQueue, 80);
+    }
+  }
+
+  function update(clockEl, stampText, allowSample = true) {
     if (!clockEl) return;
     const str = String(stampText || "");
     const segs = ensureSegments(clockEl);
@@ -1012,8 +1071,8 @@ window.CctvOsd = (() => {
       const part = i === SEG_SLICES.length - 1 ? str.slice(a) : str.slice(a, b);
       if (segs[i].textContent !== part) segs[i].textContent = part;
     }
-    if (adaptNow && !clockEl.classList.contains("hidden")) {
-      sampleAndAdapt(clockEl);
+    if (allowSample && !clockEl.classList.contains("hidden")) {
+      sampleAndAdapt(clockEl, false);
     }
   }
 

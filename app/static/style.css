@@ -2609,14 +2609,22 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   border-color: rgba(147, 197, 253, 0.7);
   color: #fff;
 }
-.btn-h-fs {
+.btn-h-fs,
+.btn-h-osfs {
   display: none;
 }
 .cell-video-wrap:fullscreen .btn-h-fs,
-.cell-video-wrap.is-pseudo-fs .btn-h-fs {
+.cell-video-wrap.is-pseudo-fs .btn-h-fs,
+.cell-video-wrap:fullscreen .btn-h-osfs,
+.cell-video-wrap.is-pseudo-fs .btn-h-osfs {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.cell-video-wrap:fullscreen .btn-h-osfs {
+  background: rgba(59, 130, 246, 0.82);
+  border-color: rgba(147, 197, 253, 0.7);
+  color: #fff;
 }
 .cell-video-wrap.is-pseudo-fs,
 .archive-video-wrap.is-pseudo-fs {
@@ -2781,6 +2789,9 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   display: block;
   background: #000;
   transform-origin: center center;
+}
+.mob-focus-stage video.hidden {
+  display: none;
 }
 .mob-focus-status {
   position: absolute;

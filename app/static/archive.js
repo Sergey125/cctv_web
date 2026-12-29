@@ -245,13 +245,18 @@
       const vid = $("#archive-video");
       const hasVideo = Boolean(vid && vid.videoWidth > 0 && vid.readyState >= 2);
       if (showOsd && hasVideo) {
+        const wasHidden = osd.classList.contains("hidden");
         osd.classList.remove("hidden");
-        if (window.CctvOsd && typeof window.CctvOsd.update === "function") {
-          window.CctvOsd.update(osd, fullStr, true);
-        } else {
-          osd.textContent = fullStr;
+        if (wasHidden || arch._lastOsdStamp !== fullStr) {
+          arch._lastOsdStamp = fullStr;
+          if (window.CctvOsd && typeof window.CctvOsd.update === "function") {
+            window.CctvOsd.update(osd, fullStr, true);
+          } else {
+            osd.textContent = fullStr;
+          }
         }
       } else {
+        arch._lastOsdStamp = null;
         osd.classList.add("hidden");
       }
     }
