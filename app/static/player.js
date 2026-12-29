@@ -22,6 +22,7 @@ class CCTVPlayer {
     this.destroyed = false;
     this.suspendReasons = new Set();
     this.pausedByUser = false;
+    this.backgroundPage = false;
     this.audioEnabled = false;
     this.activeAudio = false;
     this.ecoMode = false;
@@ -160,7 +161,7 @@ class CCTVPlayer {
       if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode || document.hidden) return;
       const ctrl = new AbortController();
       this.ecoAbort = ctrl;
-      let nextDelay = this.ecoIntervalMs;
+      let nextDelay = this.backgroundPage ? Math.max(this.ecoIntervalMs * 2, 3000) : this.ecoIntervalMs;
       try {
         const res = await fetch(
           `/api/snapshot/${this.cameraId}?quality=${encodeURIComponent(this.quality)}&t=${Date.now()}`,
@@ -382,7 +383,7 @@ class CCTVPlayer {
       newVideo.classList.remove("staging-video");
     }
 
-    newVideo.muted = !this.audioEnabled;
+    newVideo.muted = this.backgroundPage || !this.audioEnabled;
     newVideo.playbackRate = 1.0;
 
     // Promote staging transport & MSE state to primary BEFORE closing old stream (0ms cut, zero black frame!)
@@ -443,7 +444,7 @@ class CCTVPlayer {
     if (typeof this.onVideoSwap === "function") {
       try { this.onVideoSwap(newVideo, oldVideo); } catch {}
     }
-    if (window.CctvOsd && newVideo.parentElement) {
+    if (!this.backgroundPage && window.CctvOsd && newVideo.parentElement) {
       const clk = newVideo.parentElement.querySelector(".cam-osd-clock");
       if (clk && !clk.classList.contains("hidden")) {
         window.CctvOsd.sampleAndAdapt(clk, true);
@@ -676,14 +677,32 @@ class CCTVPlayer {
     };
   }
 
+  setBackgroundPage(isBg) {
+    const next = Boolean(isBg);
+    const changed = this.backgroundPage !== next;
+    this.backgroundPage = next;
+    if (this.video) {
+      this.video.muted = this.backgroundPage || !this.audioEnabled;
+    }
+    if (changed && !this.backgroundPage && !this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
+      if (this.ecoMode) {
+        // Refresh Eco snapshot right away when a preloaded page becomes visible
+        if (!this.ecoAbort) this._startEcoLoop(0);
+      } else if (this.video) {
+        if (this.video.paused) this._tryAutoPlay();
+        if (this.sb) this._jumpBufferGap(true);
+      }
+    }
+  }
+
   setAudioEnabled(enabled) {
     const want = Boolean(enabled);
     if (this.audioEnabled === want) {
-      if (this.video) this.video.muted = !want;
+      if (this.video) this.video.muted = this.backgroundPage || !want;
       return;
     }
     this.audioEnabled = want;
-    if (this.video) this.video.muted = !want;
+    if (this.video) this.video.muted = this.backgroundPage || !want;
     if (this._staging && this.audioEnabled === this.activeAudio && this.quality === this.activeQuality) {
       this._cancelStaging(false);
       return;
@@ -955,7 +974,7 @@ class CCTVPlayer {
     }
     this.objectUrl = URL.createObjectURL(ms);
     this.video.src = this.objectUrl;
-    this.video.muted = !this.audioEnabled;
+    this.video.muted = this.backgroundPage || !this.audioEnabled;
     this.video.playsInline = true;
     this.video.playbackRate = 1.0;
 
@@ -974,7 +993,7 @@ class CCTVPlayer {
       this.stallKicked = false;
       this.clearPoster();
       this._stopEcoLoop(true);
-      if (window.CctvOsd && this.video && this.video.parentElement) {
+      if (!this.backgroundPage && window.CctvOsd && this.video && this.video.parentElement) {
         const clk = this.video.parentElement.querySelector(".cam-osd-clock");
         if (clk && !clk.classList.contains("hidden")) {
           window.CctvOsd.sampleAndAdapt(clk, true);

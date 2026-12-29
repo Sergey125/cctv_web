@@ -464,10 +464,35 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
 .monitor-grid {
   flex: 1;
   min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: #07080c;
+}
+.monitor-grid.has-pseudo-fs {
+  overflow: visible;
+}
+
+/* Layered page stack: background preloaded pages stay at opacity: 1 inside the viewport
+   under the opaque active page so Chrome/Yandex keep decoding live frames with 0ms cutover! */
+.monitor-grid-page {
+  position: absolute;
+  inset: 0;
   display: grid;
   gap: 3px;
   padding: 3px;
   background: #07080c;
+  opacity: 1;
+  z-index: 1;
+  pointer-events: none;
+  user-select: none;
+}
+.monitor-grid-page.is-active {
+  z-index: 2;
+  pointer-events: auto;
+  user-select: auto;
+}
+.monitor-grid-page.has-pseudo-fs {
+  z-index: 1500;
 }
 
 .grid-cell {
@@ -2945,6 +2970,16 @@ video.staging-video {
   background: #000;
   transform-origin: center center;
 }
+.mob-focus-stage video.mob-focus-preload-video {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  z-index: 1 !important;
+  opacity: 1 !important;
+  pointer-events: none !important;
+  background: #000 !important;
+}
 .mob-focus-stage video.hidden {
   display: none;
 }
@@ -3002,19 +3037,35 @@ video.staging-video {
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
 .mob-dock-btn {
-  min-width: 44px;
+  min-width: 42px;
   height: 40px;
-  padding: 0 11px;
+  padding: 0 10px;
   border-radius: 11px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(24, 29, 42, 0.9);
   color: #f1f5f9;
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
   cursor: pointer;
+}
+.mob-dock-btn svg,
+.mob-pill-btn svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+.mob-dock-btn.mob-dock-tour-sec {
+  min-width: 38px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(147, 197, 253, 0.5);
+  color: #dbeafe;
 }
 .mob-dock-btn.is-hd,
 .mob-dock-btn.active {

@@ -12,6 +12,8 @@
     players: new Map(), // slotIndex -> CCTVPlayer
     recorders: new Map(), // slotIndex -> { mr, timer, stop }
     cellMap: new Map(), // slotIndex -> { cell, camId, camName, hasSub, video, dot, overlay, psBtn, qBtn, pauseBtn, updateStatus, abort }
+    pageContainers: new Map(), // pageIdx -> HTMLDivElement (.monitor-grid-page)
+    mountedPages: new Set(), // currently mounted page indices (active + background preloaded)
     camStatuses: new Map(), // cameraId -> 'online'|'connecting'|'error'|'stopped'
     collapsedRecorders: new Set(),
     activeView: "live",
@@ -295,19 +297,125 @@
     }
   }
 
+  const PRELOAD_STREAM_BUDGET = 52; // Safely below server MAX_WS_PER_USER=64 (leaves headroom for HD staging & other tabs)
+
+  function lastOccupiedSlotIndex() {
+    for (let i = state.slots.length - 1; i >= 0; i--) {
+      const s = state.slots[i];
+      if (s && state.cameraMap.has(s.cameraId)) return i;
+    }
+    return -1;
+  }
+
   function cellsPerPage() {
     return state.gridSize * state.gridSize;
   }
 
   function totalPages() {
     const perPage = cellsPerPage();
-    const minLen = Math.max(state.slots.length, state.cameras.length, perPage);
+    const lastOccupied = lastOccupiedSlotIndex();
+    const minLen = Math.max(lastOccupied + 1, perPage);
     return Math.max(1, Math.ceil(minLen / perPage));
+  }
+
+  function pageHasCameras(pageIdx) {
+    const perPage = cellsPerPage();
+    const start = pageIdx * perPage;
+    const end = Math.min(state.slots.length, start + perPage);
+    for (let i = start; i < end; i++) {
+      const s = state.slots[i];
+      if (s && state.cameraMap.has(s.cameraId)) return true;
+    }
+    return false;
+  }
+
+  function pagePlayingCount(pageIdx) {
+    const perPage = cellsPerPage();
+    const start = pageIdx * perPage;
+    const end = Math.min(state.slots.length, start + perPage);
+    let cnt = 0;
+    for (let i = start; i < end; i++) {
+      const s = state.slots[i];
+      if (s && s.playing && state.cameraMap.has(s.cameraId)) cnt++;
+    }
+    return cnt;
+  }
+
+  function getTourPages() {
+    const pages = totalPages();
+    const list = [];
+    for (let p = 0; p < pages; p++) {
+      if (pageHasCameras(p)) list.push(p);
+    }
+    return list;
+  }
+
+  function getTourNextPage(fromPage, step = 1) {
+    const list = getTourPages();
+    if (list.length === 0) return 0;
+    const idx = list.indexOf(fromPage);
+    if (idx === -1) return list[0];
+    return list[(idx + step + list.length * 10) % list.length];
+  }
+
+  function getMountedPages() {
+    const total = totalPages();
+    const cur = Math.max(0, Math.min(total - 1, state.page));
+    const result = [cur];
+    if (total <= 1) return result;
+
+    let usedStreams = pagePlayingCount(cur);
+    const seen = new Set([cur]);
+    const candidates = [];
+
+    if (state.tourRunning) {
+      const tourPages = getTourPages();
+      if (tourPages.length > 1) {
+        const pos = tourPages.indexOf(cur);
+        const base = pos === -1 ? 0 : pos;
+        // Tour priority: next page is #1, then prev (instant manual back), then +2 / -2
+        candidates.push(tourPages[(base + 1) % tourPages.length]);
+        candidates.push(tourPages[(base - 1 + tourPages.length) % tourPages.length]);
+        if (tourPages.length > 2) candidates.push(tourPages[(base + 2) % tourPages.length]);
+        if (tourPages.length > 3) candidates.push(tourPages[(base - 2 + tourPages.length) % tourPages.length]);
+      }
+    }
+
+    // Standard page navigation neighbors: next (+1), prev (-1), then +2 / -2 (wrap to 0 only from last page)
+    if (cur + 1 < total) candidates.push(cur + 1);
+    if (cur - 1 >= 0) candidates.push(cur - 1);
+    if (cur + 2 < total) candidates.push(cur + 2);
+    if (cur - 2 >= 0) candidates.push(cur - 2);
+    if (cur === total - 1 && total > 1) candidates.push(0);
+
+    const maxBgPages =
+      state.gridSize === 1 ? 4 :
+      state.gridSize === 2 ? 3 :
+      state.gridSize === 3 ? 3 :
+      2;
+
+    for (const p of candidates) {
+      if (result.length - 1 >= maxBgPages) break;
+      if (p < 0 || p >= total || seen.has(p)) continue;
+      const pStreams = pagePlayingCount(p);
+      if (pStreams === 0) continue; // Empty/stopped pages render in <1ms without preloading
+      // For 3x3 keep a 3rd background page when total stays <= 36 streams (e.g. <=36 cams across 4 pages -> all instant)
+      const budget = (state.gridSize === 3 && result.length >= 3) ? 36 : PRELOAD_STREAM_BUDGET;
+      if (usedStreams + pStreams > budget) continue;
+      seen.add(p);
+      result.push(p);
+      usedStreams += pStreams;
+    }
+
+    return result;
   }
 
   function ensureSlotCapacity() {
     const needed = totalPages() * cellsPerPage();
     while (state.slots.length < needed) state.slots.push(null);
+    while (state.slots.length > needed && state.slots[state.slots.length - 1] === null) {
+      state.slots.pop();
+    }
     if (state.page >= totalPages()) state.page = totalPages() - 1;
     if (state.page < 0) state.page = 0;
   }
@@ -990,10 +1098,13 @@
               player.resume("offscreen", 40);
             }
           } else {
-            if (prevT || isAnyFs() || state.recorders.has(slotIdx)) continue;
+            const cellPage = Math.floor(slotIdx / cellsPerPage());
+            if (prevT || isAnyFs() || state.recorders.has(slotIdx) || state.mountedPages.has(cellPage)) continue;
             const t = setTimeout(() => {
               state.offscreenTimers.delete(slotIdx);
               if (document.hidden || isAnyFs() || state.recorders.has(slotIdx)) return;
+              const pPage = Math.floor(slotIdx / cellsPerPage());
+              if (state.mountedPages.has(pPage)) return;
               const player = state.players.get(slotIdx);
               if (player && !player.pausedByUser) {
                 player.suspend("offscreen");
@@ -1048,10 +1159,15 @@
       if (entry.abort) entry.abort.abort();
     }
     state.cellMap.clear();
+    state.pageContainers.clear();
+    state.mountedPages.clear();
     state.fsSlotIdx = null;
     state.fsAutoHdSlot = null;
     const grid = $("#camera-grid");
-    if (grid) grid.innerHTML = "";
+    if (grid) {
+      grid.classList.remove("has-pseudo-fs");
+      grid.innerHTML = "";
+    }
     closeMobileFocusViewer();
     destroyMobileLiveFeed();
   }
@@ -1225,6 +1341,13 @@
   function syncLiveFullscreenState() {
     const fsEl = document.fullscreenElement || document.querySelector(".cell-video-wrap.is-pseudo-fs");
     const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
+    const fsPageEl = fsEl ? fsEl.closest(".monitor-grid-page") : null;
+    const hasPseudoFs = Boolean(document.querySelector(".cell-video-wrap.is-pseudo-fs"));
+    const grid = $("#camera-grid");
+    if (grid) grid.classList.toggle("has-pseudo-fs", hasPseudoFs);
+    for (const pageEl of state.pageContainers.values()) {
+      pageEl.classList.toggle("has-pseudo-fs", Boolean(hasPseudoFs && pageEl === fsPageEl));
+    }
     const newFsSlot = fsCell ? Number(fsCell.dataset.slotIdx) : null;
     const prevFsSlot = state.fsSlotIdx;
     for (const t of state.offscreenTimers.values()) clearTimeout(t);
@@ -1261,18 +1384,43 @@
 
   function stepDesktopFullscreen(delta) {
     if (state.fsSlotIdx === null || state.activeView !== "live") return;
+    const wasOsFs = Boolean(document.fullscreenElement);
+    const curEntry = state.cellMap.get(state.fsSlotIdx);
+
+    // In 1x1 grid, arrow keys smoothly flip across preloaded pages without leaving fullscreen!
+    if (state.gridSize === 1) {
+      const tourPages = getTourPages();
+      if (tourPages.length <= 1) return;
+      const nextPage = getTourNextPage(state.page, delta);
+      if (nextPage === state.page) return;
+      if (curEntry && curEntry.videoWrap) {
+        curEntry.videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
+      }
+      if (wasOsFs) {
+        document.exitFullscreen().catch(() => {});
+      }
+      switchToPage(nextPage, { keepFullscreen: true, resetTour: true });
+      const nextEntry = state.cellMap.get(nextPage);
+      if (nextEntry && nextEntry.videoWrap) {
+        nextEntry.videoWrap.classList.add("is-pseudo-fs", "fs-controls-visible");
+      }
+      syncLiveFullscreenState();
+      return;
+    }
+
+    const perPage = cellsPerPage();
+    const pageStart = state.page * perPage;
+    const pageEnd = pageStart + perPage;
     const activeSlots = Array.from(state.cellMap.entries())
-      .filter(([, e]) => e && e.camId !== null)
+      .filter(([idx, e]) => idx >= pageStart && idx < pageEnd && e && e.camId !== null)
       .map(([idx]) => idx)
       .sort((a, b) => a - b);
     if (activeSlots.length <= 1) return;
     const curPos = activeSlots.indexOf(state.fsSlotIdx);
     const nextIdx = activeSlots[(curPos + delta + activeSlots.length) % activeSlots.length];
     if (nextIdx === state.fsSlotIdx) return;
-    const curEntry = state.cellMap.get(state.fsSlotIdx);
     const nextEntry = state.cellMap.get(nextIdx);
     if (!nextEntry || !nextEntry.videoWrap) return;
-    const wasOsFs = Boolean(document.fullscreenElement);
     if (curEntry && curEntry.videoWrap) {
       curEntry.videoWrap.classList.remove("is-pseudo-fs", "fs-controls-visible");
     }
@@ -1290,6 +1438,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (state.activeView !== "live" || mobFocus.open) return;
+    const inField = document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
     if (e.key === "Escape") {
       const pfs = document.querySelector(".cell-video-wrap.is-pseudo-fs");
       if (pfs) {
@@ -1297,9 +1446,18 @@
         syncLiveFullscreenState();
       }
     } else if (state.fsSlotIdx !== null && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
-      if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+      if (inField) return;
       e.preventDefault();
       stepDesktopFullscreen(e.key === "ArrowRight" ? 1 : -1);
+    } else if (state.fsSlotIdx === null && !inField && (e.key === "PageDown" || e.key === "PageUp")) {
+      const pages = totalPages();
+      if (pages <= 1) return;
+      e.preventDefault();
+      if (e.key === "PageDown" && state.page < pages - 1) {
+        switchToPage(state.page + 1, { resetTour: true });
+      } else if (e.key === "PageUp" && state.page > 0) {
+        switchToPage(state.page - 1, { resetTour: true });
+      }
     }
   });
 
@@ -1325,6 +1483,9 @@
         if (mobFocus.player) {
           mobFocus.player.suspend("bg");
         }
+        for (const pre of mobFocus.preloadMap.values()) {
+          if (pre && pre.player) pre.player.suspend("bg");
+        }
         updateMobileLiveCounter();
       }, 12000);
       return;
@@ -1336,9 +1497,18 @@
 
     if (state.bgSuspended) {
       state.bgSuspended = false;
-      let idx = 0;
-      for (const player of state.players.values()) {
-        player.resume("bg", idx++ * 20);
+      const perPage = cellsPerPage();
+      const activeStart = state.page * perPage;
+      const activeEnd = activeStart + perPage;
+      let activeIdx = 0;
+      let bgIdx = 0;
+      // Wake active page cameras first (~0.2-0.3s), then preloaded background pages right after
+      for (const [slotIdx, player] of state.players.entries()) {
+        if (slotIdx >= activeStart && slotIdx < activeEnd) {
+          player.resume("bg", activeIdx++ * 20);
+        } else {
+          player.resume("bg", 220 + bgIdx++ * 45);
+        }
       }
       let mIdx = 0;
       for (const player of mobState.players.values()) {
@@ -1346,6 +1516,10 @@
       }
       if (mobFocus.player) {
         mobFocus.player.resume("bg", 0);
+      }
+      let pIdx = 0;
+      for (const pre of mobFocus.preloadMap.values()) {
+        if (pre && pre.player) pre.player.resume("bg", 220 + pIdx++ * 100);
       }
       updateMobileLiveCounter();
     } else {
@@ -1357,6 +1531,9 @@
       }
       if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
         mobFocus.player.nudgeOnVisible(true);
+      }
+      for (const pre of mobFocus.preloadMap.values()) {
+        if (pre && pre.player && typeof pre.player.nudgeOnVisible === "function") pre.player.nudgeOnVisible(true);
       }
     }
   });
@@ -1371,6 +1548,9 @@
     }
     if (mobFocus.player && typeof mobFocus.player.nudgeOnVisible === "function") {
       mobFocus.player.nudgeOnVisible(true);
+    }
+    for (const pre of mobFocus.preloadMap.values()) {
+      if (pre && pre.player && typeof pre.player.nudgeOnVisible === "function") pre.player.nudgeOnVisible(true);
     }
   });
 
@@ -1394,7 +1574,11 @@
   function tickLiveOsdClocks() {
     if (document.hidden || state.activeView !== "live") return;
     let stamp = null;
-    for (const entry of state.cellMap.values()) {
+    const perPage = cellsPerPage();
+    const activeStart = state.page * perPage;
+    const activeEnd = activeStart + perPage;
+    for (const [slotIdx, entry] of state.cellMap.entries()) {
+      if (slotIdx < activeStart || slotIdx >= activeEnd) continue;
       if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
         if (!stamp) stamp = fmtLiveOsdNow();
         renderLiveOsdClock(entry.clockEl, stamp);
@@ -1432,12 +1616,20 @@
     observer: null,
   };
 
+  const MOB_TOUR_INTERVALS = [5, 10, 20, 30, 60];
+  const savedMobTourSec = Number(localStorage.getItem("cctv_mob_tour_sec"));
+
   const mobFocus = {
     open: false,
     camId: null,
     quality: "sub",
     player: null,
-    adopted: null, // { camId, video, parent, nextSibling, origOnStatus, origQuality }
+    videoEl: null,
+    adopted: null, // { camId, video, parent, nextSibling, origOnStatus, origOnVideoSwap, origOnSwitching, player }
+    preloadMap: new Map(), // camId -> { video, player }
+    tourTimer: null,
+    tourRunning: false,
+    tourSec: MOB_TOUR_INTERVALS.includes(savedMobTourSec) ? savedMobTourSec : 10,
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -1448,7 +1640,140 @@
 
   function getActiveMobFocusVideo() {
     if (mobFocus.adopted && mobFocus.adopted.video) return mobFocus.adopted.video;
+    if (mobFocus.videoEl && mobFocus.videoEl.isConnected) return mobFocus.videoEl;
     return $("#mob-focus-video");
+  }
+
+  function destroyMobFocusPreload(camId) {
+    const pre = mobFocus.preloadMap.get(camId);
+    if (!pre) return;
+    mobFocus.preloadMap.delete(camId);
+    try { if (pre.player) pre.player.destroy(); } catch {}
+    try { if (pre.video && pre.video.parentNode) pre.video.remove(); } catch {}
+  }
+
+  function clearMobFocusPreloads() {
+    for (const cid of Array.from(mobFocus.preloadMap.keys())) {
+      destroyMobFocusPreload(cid);
+    }
+  }
+
+  function getMobFocusNeighborIds(list, activeCamId) {
+    if (!Array.isArray(list) || list.length <= 1) return [];
+    const idx = list.findIndex((c) => c.id === activeCamId);
+    if (idx === -1) return [];
+    const nextId = list[(idx + 1) % list.length].id;
+    const prevId = list[(idx - 1 + list.length) % list.length].id;
+    const ids = [];
+    if (nextId !== activeCamId) ids.push(nextId);
+    // Keep both next & prev warm in background (on slow/eco networks keep only next)
+    if (!isSlowConnection() && state.bwMode !== "eco" && prevId !== activeCamId && !ids.includes(prevId)) {
+      ids.push(prevId);
+    }
+    return ids;
+  }
+
+  function syncMobFocusPreloads(list, activeCamId) {
+    const stage = $("#mob-focus-stage");
+    if (!mobFocus.open || !stage || document.hidden || state.bgSuspended) {
+      clearMobFocusPreloads();
+      return;
+    }
+    const wantIds = getMobFocusNeighborIds(list, activeCamId);
+    const wantSet = new Set(wantIds);
+
+    for (const cid of Array.from(mobFocus.preloadMap.keys())) {
+      if (!wantSet.has(cid) || cid === activeCamId) {
+        destroyMobFocusPreload(cid);
+      }
+    }
+
+    let stagger = 0;
+    for (const cid of wantIds) {
+      if (mobFocus.preloadMap.has(cid)) {
+        const pre = mobFocus.preloadMap.get(cid);
+        if (pre && pre.player && typeof pre.player.setBackgroundPage === "function") {
+          pre.player.setBackgroundPage(true);
+        }
+        continue;
+      }
+      // If the neighbor camera is already streaming live in the mobile feed, adopt will reuse it at 0ms -> no duplicate WS!
+      const feedPl = mobState.players.get(cid);
+      if (feedPl && !feedPl.destroyed && !feedPl.suspended && !feedPl.pausedByUser && !feedPl.ecoMode) {
+        continue;
+      }
+      const cam = state.cameraMap.get(cid);
+      if (!cam) continue;
+
+      const v = document.createElement("video");
+      v.autoplay = true;
+      v.muted = true;
+      v.playsInline = true;
+      v.className = "mob-focus-preload-video";
+      stage.insertBefore(v, stage.firstChild);
+
+      const q = cam.has_sub ? "sub" : "main";
+      const entry = { video: v, player: null };
+      const pl = new window.CCTVPlayer(v, cid, q, () => {});
+      pl.setBackgroundPage(true);
+      pl.onVideoSwap = (newVid) => {
+        entry.video = newVid;
+        newVid.classList.add("mob-focus-preload-video");
+      };
+      entry.player = pl;
+      mobFocus.preloadMap.set(cid, entry);
+      pl.start(220 + stagger++ * 120);
+    }
+  }
+
+  function updateMobileTourUi() {
+    const tourBtn = $("#mob-focus-tour");
+    const secBtn = $("#mob-focus-tour-sec");
+    const liveTourBtn = $("#mob-live-tour-btn");
+    const running = Boolean(mobFocus.tourRunning);
+    if (tourBtn) tourBtn.classList.toggle("active", running);
+    if (liveTourBtn) liveTourBtn.classList.toggle("active", running);
+    if (secBtn) {
+      secBtn.textContent = `${mobFocus.tourSec}${window.CctvI18n.t("с", "s")}`;
+      secBtn.classList.toggle("hidden", !running);
+    }
+  }
+
+  function stopMobileTour() {
+    clearInterval(mobFocus.tourTimer);
+    mobFocus.tourTimer = null;
+    mobFocus.tourRunning = false;
+    updateMobileTourUi();
+  }
+
+  function restartMobileTourInterval() {
+    clearInterval(mobFocus.tourTimer);
+    mobFocus.tourTimer = setInterval(() => {
+      if (!mobFocus.open || document.hidden || state.bgSuspended || state.activeView !== "live") return;
+      if (mobFocus.zoom > 1.02) return;
+      if (mobFocus.player && mobFocus.player.pausedByUser) return;
+      const list = getMobileFilteredCameras();
+      if (list.length <= 1) {
+        stopMobileTour();
+        return;
+      }
+      stepMobileFocusCamera(1, false);
+    }, mobFocus.tourSec * 1000);
+  }
+
+  function startMobileTour() {
+    const list = getMobileFilteredCameras();
+    if (list.length <= 1) {
+      showToast(window.CctvI18n.t("Для тура нужно больше 1 камеры", "A tour requires more than 1 camera"));
+      return;
+    }
+    mobFocus.tourRunning = true;
+    updateMobileTourUi();
+    restartMobileTourInterval();
+    if (mobFocus.open && mobFocus.camId) {
+      syncMobFocusPreloads(list, mobFocus.camId);
+    }
+    showToast(`${window.CctvI18n.t("Мобильный тур запущен (каждые", "Mobile tour started (every")} ${mobFocus.tourSec} ${window.CctvI18n.t("сек.)", "sec)")}`);
   }
 
   function releaseAdoptedMobFocusVideo() {
@@ -1565,13 +1890,14 @@
                 player.suspend("offscreen");
                 updateMobileLiveCounter();
               }
-            }, 900);
+            }, 1500);
             mobState.offTimers.set(camId, t);
           }
         }
         updateMobileLiveCounter();
       },
-      { root: feed, rootMargin: "30px 0px", threshold: 0.05 }
+      // Pre-warm 1-2 cards ahead of scroll on normal networks so scrolling reveals live video without black flashes
+      { root: feed, rootMargin: isSlowConnection() || state.bwMode === "eco" ? "40px 0px" : "320px 0px", threshold: 0.05 }
     );
     return mobState.observer;
   }
@@ -1824,6 +2150,25 @@
     });
   }
 
+  const mobLiveTourBtn = $("#mob-live-tour-btn");
+  if (mobLiveTourBtn) {
+    mobLiveTourBtn.addEventListener("click", () => {
+      const list = getMobileFilteredCameras();
+      if (list.length <= 1) {
+        showToast(window.CctvI18n.t("Для тура нужно больше 1 камеры", "A tour requires more than 1 camera"));
+        return;
+      }
+      // Prefer the first currently live camera in feed so opening the mobile tour is 0ms instant!
+      const liveFirst = list.find((c) => {
+        const p = mobState.players.get(c.id);
+        return p && !p.destroyed && !p.suspended && !p.pausedByUser && p.sb;
+      });
+      const startCam = liveFirst || list[0];
+      openMobileFocusViewer(startCam.id);
+      startMobileTour();
+    });
+  }
+
   const mobPauseAllBtn = $("#mob-live-pause-all");
   if (mobPauseAllBtn) {
     mobPauseAllBtn.addEventListener("click", () => {
@@ -1881,7 +2226,8 @@
     const pauseBtn = $("#mob-focus-pause");
     const muteBtn = $("#mob-focus-mute");
     const snapBtn = $("#mob-focus-snap");
-    const reloadBtn = $("#mob-focus-reload");
+    const tourBtn = $("#mob-focus-tour");
+    const tourSecBtn = $("#mob-focus-tour-sec");
     const fsBtn = $("#mob-focus-fs");
     const closeBtn = $("#mob-focus-close");
     const archBtn = $("#mob-focus-arch");
@@ -1933,11 +2279,11 @@
       if (!mobFocus.player) return;
       if (mobFocus.player.pausedByUser) {
         mobFocus.player.resumeLive();
-        pauseBtn.textContent = "⏸";
+        pauseBtn.innerHTML = CELL_ICONS.pause;
         pauseBtn.classList.remove("active");
       } else {
         mobFocus.player.pauseLive();
-        pauseBtn.textContent = "▶";
+        pauseBtn.innerHTML = CELL_ICONS.play;
         pauseBtn.classList.add("active");
       }
       bumpChromeAutoHide();
@@ -1951,21 +2297,34 @@
       } else if (activeVid) {
         activeVid.muted = !wantAudio;
       }
-      muteBtn.textContent = wantAudio ? "🔊" : "🔇";
+      muteBtn.innerHTML = wantAudio ? CELL_ICONS.sound : CELL_ICONS.muted;
       muteBtn.classList.toggle("active", wantAudio);
       bumpChromeAutoHide();
     });
 
-    reloadBtn.addEventListener("click", () => {
-      if (mobFocus.player) {
-        mobFocus.player.pausedByUser = false;
-        pauseBtn.textContent = "⏸";
-        pauseBtn.classList.remove("active");
-        mobFocus.player.resume(null, 0);
-        mobFocus.player.start(0);
-      }
-      bumpChromeAutoHide();
-    });
+    if (tourBtn) {
+      tourBtn.addEventListener("click", () => {
+        if (mobFocus.tourRunning) {
+          stopMobileTour();
+          showToast(window.CctvI18n.t("Тур остановлен", "Tour stopped"));
+        } else {
+          startMobileTour();
+        }
+        bumpChromeAutoHide();
+      });
+    }
+
+    if (tourSecBtn) {
+      tourSecBtn.addEventListener("click", () => {
+        const idx = MOB_TOUR_INTERVALS.indexOf(mobFocus.tourSec);
+        mobFocus.tourSec = MOB_TOUR_INTERVALS[(idx + 1) % MOB_TOUR_INTERVALS.length];
+        try { localStorage.setItem("cctv_mob_tour_sec", String(mobFocus.tourSec)); } catch {}
+        updateMobileTourUi();
+        if (mobFocus.tourRunning) restartMobileTourInterval();
+        showToast(`${window.CctvI18n.t("Интервал тура:", "Tour interval:")} ${mobFocus.tourSec}${window.CctvI18n.t("с", "s")}`);
+        bumpChromeAutoHide();
+      });
+    }
 
     snapBtn.addEventListener("click", () => {
       const cam = state.cameraMap.get(mobFocus.camId);
@@ -2098,12 +2457,15 @@
     });
   }
 
-  function stepMobileFocusCamera(delta) {
+  function stepMobileFocusCamera(delta, isManual = true) {
     const list = getMobileFilteredCameras();
     if (list.length <= 1) return;
     const idx = list.findIndex((c) => c.id === mobFocus.camId);
     const nextIdx = idx === -1 ? 0 : (idx + delta + list.length) % list.length;
     openMobileFocusViewer(list[nextIdx].id);
+    if (isManual && mobFocus.tourRunning) {
+      restartMobileTourInterval();
+    }
   }
 
   function renderMobileFocusStrip(list, activeId) {
@@ -2122,7 +2484,10 @@
       btn.className = `mob-focus-chip ${c.id === activeId ? "active" : ""}`;
       btn.textContent = c.name;
       btn.addEventListener("click", () => {
-        if (c.id !== mobFocus.camId) openMobileFocusViewer(c.id);
+        if (c.id !== mobFocus.camId) {
+          openMobileFocusViewer(c.id);
+          if (mobFocus.tourRunning) restartMobileTourInterval();
+        }
       });
       strip.appendChild(btn);
       if (c.id === activeId) activeBtn = btn;
@@ -2137,7 +2502,7 @@
     const cam = state.cameraMap.get(camId);
     const overlay = $("#mob-focus-overlay");
     const stage = $("#mob-focus-stage");
-    const video = $("#mob-focus-video");
+    const placeholderVideo = $("#mob-focus-video");
     const statusEl = $("#mob-focus-status");
     const dotEl = $("#mob-focus-dot");
     const clockEl = $("#mob-focus-clock");
@@ -2145,18 +2510,52 @@
     const pauseBtn = $("#mob-focus-pause");
     const muteBtn = $("#mob-focus-mute");
     const archBtn = $("#mob-focus-arch");
-    if (!cam || !overlay || !video || !stage) return;
-
-    if (mobFocus.adopted) {
-      releaseAdoptedMobFocusVideo();
-      mobFocus.player = null;
-    } else if (mobFocus.player) {
-      mobFocus.player.destroy();
-      mobFocus.player = null;
-    }
+    if (!cam || !overlay || !placeholderVideo || !stage) return;
 
     const list = getMobileFilteredCameras();
     const idx = list.findIndex((c) => c.id === cam.id);
+    const nextNeighbors = new Set(getMobFocusNeighborIds(list, cam.id));
+
+    // Preserve previous active camera as a background preload if it stays a neighbor (0ms back swipe!)
+    if (mobFocus.adopted) {
+      releaseAdoptedMobFocusVideo();
+      mobFocus.player = null;
+      mobFocus.videoEl = null;
+    } else if (mobFocus.player) {
+      const prevCamId = mobFocus.camId;
+      const prevPlayer = mobFocus.player;
+      const prevVideo = (prevPlayer && prevPlayer.video) || mobFocus.videoEl;
+      mobFocus.player = null;
+      mobFocus.videoEl = null;
+      if (
+        prevCamId !== null &&
+        prevCamId !== cam.id &&
+        nextNeighbors.has(prevCamId) &&
+        !mobFocus.preloadMap.has(prevCamId) &&
+        prevVideo &&
+        prevVideo !== placeholderVideo &&
+        !prevPlayer.destroyed &&
+        !prevPlayer.pausedByUser
+      ) {
+        prevVideo.style.transform = "";
+        prevVideo.classList.remove("mob-focus-active-video");
+        prevVideo.classList.add("mob-focus-preload-video");
+        if (typeof prevPlayer.setBackgroundPage === "function") prevPlayer.setBackgroundPage(true);
+        prevPlayer.onStatus = () => {};
+        prevPlayer.onSwitching = null;
+        const demotedEntry = { video: prevVideo, player: prevPlayer };
+        prevPlayer.onVideoSwap = (newVid) => {
+          demotedEntry.video = newVid;
+          newVid.classList.add("mob-focus-preload-video");
+        };
+        mobFocus.preloadMap.set(prevCamId, demotedEntry);
+      } else {
+        try { prevPlayer.destroy(); } catch {}
+        if (prevVideo && prevVideo !== placeholderVideo && prevVideo.parentNode) {
+          prevVideo.remove();
+        }
+      }
+    }
 
     mobFocus.open = true;
     mobFocus.camId = cam.id;
@@ -2164,10 +2563,20 @@
     mobFocus.panX = 0;
     mobFocus.panY = 0;
 
-    // Default to SD if substream exists (instant open on mobile), with 1-tap HD toggle right in dock
+    // Check 0ms cutover sources: (1) background preloaded video in stage, (2) live adopted video from feed
+    const preloaded = mobFocus.preloadMap.get(cam.id);
+    const canPromotePreload = Boolean(
+      preloaded &&
+      preloaded.video &&
+      preloaded.player &&
+      !preloaded.player.destroyed &&
+      !preloaded.player.suspended
+    );
+
     const feedCard = mobState.cards.get(cam.id);
     const feedPlayer = mobState.players.get(cam.id);
     const canAdoptLive = Boolean(
+      !canPromotePreload &&
       feedCard &&
       feedCard.video &&
       feedPlayer &&
@@ -2180,21 +2589,27 @@
     );
 
     const canSwitchQ = Boolean(cam.has_sub && canUseHd());
-    mobFocus.quality = canAdoptLive ? feedPlayer.quality : (cam.has_sub ? "sub" : "main");
+    mobFocus.quality = canPromotePreload
+      ? preloaded.player.quality
+      : canAdoptLive
+      ? feedPlayer.quality
+      : (cam.has_sub ? "sub" : "main");
     if (qBtn) {
       qBtn.classList.toggle("hidden", !canSwitchQ);
       qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
       qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+      qBtn.classList.remove("is-switching");
     }
     if (pauseBtn) {
-      pauseBtn.textContent = "⏸";
+      pauseBtn.innerHTML = CELL_ICONS.pause;
       pauseBtn.classList.remove("active");
     }
-    video.muted = true;
     if (muteBtn) {
-      muteBtn.textContent = "🔇";
-      muteBtn.classList.remove("active");
+      const hasAudio = canPromotePreload && preloaded.player.audioEnabled;
+      muteBtn.innerHTML = hasAudio ? CELL_ICONS.sound : CELL_ICONS.muted;
+      muteBtn.classList.toggle("active", Boolean(hasAudio));
     }
+    updateMobileTourUi();
 
     $("#mob-focus-title").textContent = cam.name;
     $("#mob-focus-pos").textContent = idx >= 0 && list.length > 1 ? `${idx + 1} / ${list.length}` : "";
@@ -2245,15 +2660,59 @@
       }
     };
 
+    const bindFocusSwitching = (pl) => {
+      pl.onSwitching = (active, reverted) => {
+        if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
+        if (reverted && mobFocus.player === pl) {
+          mobFocus.quality = pl.quality;
+          if (qBtn) {
+            qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
+            qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+          }
+        }
+      };
+    };
+
+    // Path 1: 0ms instant promotion from background preload inside #mob-focus-stage!
+    if (canPromotePreload) {
+      mobFocus.preloadMap.delete(cam.id);
+      const pl = preloaded.player;
+      const vid = (pl && pl.video) || preloaded.video;
+      placeholderVideo.classList.add("hidden");
+      vid.classList.remove("mob-focus-preload-video");
+      vid.classList.add("mob-focus-active-video");
+      mobFocus.videoEl = vid;
+      mobFocus.player = pl;
+      pl.onStatus = onFocusStatus;
+      pl.onVideoSwap = (newVid) => {
+        mobFocus.videoEl = newVid;
+        newVid.classList.remove("mob-focus-preload-video");
+        newVid.classList.add("mob-focus-active-video");
+      };
+      bindFocusSwitching(pl);
+      if (typeof pl.setBackgroundPage === "function") pl.setBackgroundPage(false);
+      applyMobFocusTransform();
+      if (vid.readyState >= 2 || pl.sb) {
+        onFocusStatus("online", "");
+        if (clockEl && !clockEl.classList.contains("hidden") && window.CctvOsd) {
+          window.CctvOsd.sampleAndAdapt(clockEl, true);
+        }
+      } else {
+        onFocusStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
+      }
+      syncMobFocusPreloads(list, cam.id);
+      return;
+    }
+
+    // Path 2: 0ms instant adopt from already-playing mobile feed card!
     if (canAdoptLive) {
-      // ZERO-RECONNECT INSTANT ADOPT: move the already-playing <video> straight into the focus stage!
       const liveVid = feedCard.video;
       const origParent = liveVid.parentNode;
       const origNext = liveVid.nextSibling;
       const origOnStatus = feedPlayer.onStatus;
       const origOnVideoSwap = feedPlayer.onVideoSwap;
       const origOnSwitching = feedPlayer.onSwitching;
-      video.classList.add("hidden");
+      placeholderVideo.classList.add("hidden");
       liveVid.classList.add("mob-focus-adopted-video");
       stage.insertBefore(liveVid, stage.firstChild);
       liveVid.play().catch(() => {});
@@ -2279,35 +2738,34 @@
           mobFocus.adopted.video = newVid;
         }
       };
-      feedPlayer.onSwitching = (active, reverted) => {
-        if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
-        if (reverted && mobFocus.player) {
-          mobFocus.quality = mobFocus.player.quality;
-          if (qBtn) {
-            qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
-            qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
-          }
-        }
-      };
+      bindFocusSwitching(feedPlayer);
       mobFocus.player = feedPlayer;
       applyMobFocusTransform();
       onFocusStatus("online", "");
       if (clockEl && !clockEl.classList.contains("hidden") && window.CctvOsd) {
         window.CctvOsd.sampleAndAdapt(clockEl, true);
       }
+      syncMobFocusPreloads(list, cam.id);
       return;
     }
 
-    video.classList.remove("hidden");
+    // Path 3: Fresh stream on a dedicated <video> (so swiping away can preserve it in preloadMap for 0ms return!)
+    placeholderVideo.classList.add("hidden");
+    const activeVid = document.createElement("video");
+    activeVid.autoplay = true;
+    activeVid.muted = true;
+    activeVid.playsInline = true;
+    activeVid.className = "mob-focus-active-video";
+    stage.insertBefore(activeVid, stage.firstChild);
+    mobFocus.videoEl = activeVid;
     applyMobFocusTransform();
 
-    // In dense 2-col mode (>4 active background cards), pause excess background streams while
-    // focusing a non-adopted camera so playback gets full mobile bandwidth.
+    // Pause excess distant feed cards (>4 active), keeping immediate neighbors warm for instant swipe!
     const activeFeedEntries = Array.from(mobState.players.entries()).filter(
-      ([cid, p]) => cid !== cam.id && !p.destroyed && !p.suspended && !p.pausedByUser
+      ([cid, p]) => cid !== cam.id && !nextNeighbors.has(cid) && !p.destroyed && !p.suspended && !p.pausedByUser
     );
-    if (activeFeedEntries.length > 4) {
-      for (const [, p] of activeFeedEntries.slice(4)) {
+    if (activeFeedEntries.length > 3) {
+      for (const [, p] of activeFeedEntries.slice(3)) {
         p.suspend("focus");
       }
       updateMobileLiveCounter();
@@ -2320,29 +2778,26 @@
         c.width = Math.min(640, feedCard.video.videoWidth);
         c.height = Math.round(c.width * (feedCard.video.videoHeight / feedCard.video.videoWidth));
         c.getContext("2d").drawImage(feedCard.video, 0, 0, c.width, c.height);
-        video.poster = c.toDataURL("image/jpeg", 0.72);
+        activeVid.poster = c.toDataURL("image/jpeg", 0.72);
       } catch {}
-    } else {
-      video.removeAttribute("poster");
     }
 
-    const player = new window.CCTVPlayer(video, cam.id, mobFocus.quality, onFocusStatus);
-    player.onSwitching = (active, reverted) => {
-      if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
-      if (reverted) {
-        mobFocus.quality = player.quality;
-        if (qBtn) {
-          qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
-          qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
-        }
-      }
+    const player = new window.CCTVPlayer(activeVid, cam.id, mobFocus.quality, onFocusStatus);
+    player.onVideoSwap = (newVid) => {
+      mobFocus.videoEl = newVid;
+      newVid.classList.remove("mob-focus-preload-video");
+      newVid.classList.add("mob-focus-active-video");
     };
+    bindFocusSwitching(player);
     mobFocus.player = player;
     player.start(0);
+    syncMobFocusPreloads(list, cam.id);
   }
 
   function closeMobileFocusViewer() {
     const overlay = $("#mob-focus-overlay");
+    stopMobileTour();
+    clearMobFocusPreloads();
     clearTimeout(mobFocus.hideTimer);
     mobFocus.hideTimer = null;
     if (document.fullscreenElement === overlay) {
@@ -2351,9 +2806,17 @@
     if (mobFocus.adopted) {
       releaseAdoptedMobFocusVideo();
       mobFocus.player = null;
+      mobFocus.videoEl = null;
     } else if (mobFocus.player) {
+      const prevVid = (mobFocus.player && mobFocus.player.video) || mobFocus.videoEl;
       mobFocus.player.destroy();
       mobFocus.player = null;
+      mobFocus.videoEl = null;
+      const placeholderVid = $("#mob-focus-video");
+      if (prevVid && prevVid !== placeholderVid && prevVid.parentNode) {
+        prevVid.remove();
+      }
+      if (placeholderVid) placeholderVid.classList.remove("hidden");
     }
     mobFocus.open = false;
     mobFocus.camId = null;
@@ -2380,6 +2843,9 @@
     if (isMobileLiveMode()) {
       // Tear down desktop VMS grid players and mount Frigate mobile feed
       for (const slotIdx of Array.from(state.cellMap.keys())) destroySlot(slotIdx);
+      for (const pageEl of state.pageContainers.values()) pageEl.remove();
+      state.pageContainers.clear();
+      state.mountedPages.clear();
       renderMobileLiveFeed();
     } else {
       closeMobileFocusViewer();
@@ -2480,7 +2946,38 @@
     showToast(`${window.CctvI18n.t("Вид «", "View “")}${name}${window.CctvI18n.t("» удалён", "” deleted")}`);
   });
 
-  // ---------- Carousel / Tour Mode ----------
+  // ---------- Instant Page Switch & Carousel / Tour Mode ----------
+  function switchToPage(targetPage, opts = {}) {
+    const pages = totalPages();
+    const clamped = Math.max(0, Math.min(pages - 1, Number(targetPage) || 0));
+    if (clamped === state.page) return;
+    if (!opts.keepFullscreen && state.fsSlotIdx !== null) {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      document.querySelectorAll(".cell-video-wrap.is-pseudo-fs").forEach((el) => {
+        el.classList.remove("is-pseudo-fs", "fs-controls-visible");
+      });
+      syncLiveFullscreenState();
+    }
+    state.page = clamped;
+    renderGrid();
+    updateGridBar();
+    tickLiveOsdClocks();
+    // Refresh adaptive OSD contrast for the newly active page without blocking the 0ms frame cutover
+    if (window.CctvOsd) {
+      const perPage = cellsPerPage();
+      const s0 = state.page * perPage;
+      for (let i = s0; i < s0 + perPage; i++) {
+        const entry = state.cellMap.get(i);
+        if (entry && entry.clockEl && !entry.clockEl.classList.contains("hidden")) {
+          window.CctvOsd.sampleAndAdapt(entry.clockEl, false);
+        }
+      }
+    }
+    if (opts.resetTour && state.tourRunning) {
+      restartTourInterval();
+    }
+  }
+
   function stopTour() {
     clearInterval(state.tourTimer);
     state.tourTimer = null;
@@ -2492,28 +2989,64 @@
     }
   }
 
-  function startTour() {
-    stopTour();
-    const pages = totalPages();
-    if (pages <= 1) {
-      showToast(window.CctvI18n.t("Для тура нужно больше 1 страницы (уменьшите сетку, например 2×2 или 3×3)", "A tour requires more than one page. Try a smaller grid, such as 2×2 or 3×3."));
-      return;
-    }
+  function restartTourInterval() {
+    clearInterval(state.tourTimer);
     const sec = Number($("#tour-interval").value) || 20;
-    state.tourRunning = true;
     const btn = $("#btn-tour-toggle");
-    btn.classList.add("active");
-    btn.textContent = `${window.CctvI18n.t("Тур (", "Tour (")}${sec}${window.CctvI18n.t("с)", "s)")}`;
+    if (btn) {
+      btn.classList.add("active");
+      btn.textContent = `${window.CctvI18n.t("Тур (", "Tour (")}${sec}${window.CctvI18n.t("с)", "s)")}`;
+    }
     state.tourTimer = setInterval(() => {
-      const p = totalPages();
-      if (p <= 1) {
+      // Never yank the user out of fullscreen or churn pages while browser tab is hidden
+      if (document.hidden || state.bgSuspended || state.activeView !== "live") return;
+      if (state.fsSlotIdx !== null || document.fullscreenElement) return;
+      const tourPages = getTourPages();
+      if (tourPages.length <= 1) {
         stopTour();
         return;
       }
-      state.page = (state.page + 1) % p;
-      renderGrid();
-      updateGridBar();
+      const nextPage = getTourNextPage(state.page, 1);
+      switchToPage(nextPage);
     }, sec * 1000);
+  }
+
+  function startTour() {
+    stopTour();
+    const tourPages = getTourPages();
+    if (tourPages.length <= 1) {
+      showToast(window.CctvI18n.t("Для тура нужно больше 1 страницы с камерами (уменьшите сетку, например 2×2 или 3×3)", "A tour requires more than one page with cameras. Try a smaller grid, such as 2×2 or 3×3."));
+      return;
+    }
+
+    // Ensure every tour page has live playback enabled if all its cameras were stopped
+    // (respects individual manually stopped cameras on pages where at least 1 camera is already playing)
+    const perPage = cellsPerPage();
+    let autoStartedAny = false;
+    for (const p of tourPages) {
+      if (pagePlayingCount(p) > 0) continue;
+      const start = p * perPage;
+      const end = Math.min(state.slots.length, start + perPage);
+      for (let i = start; i < end; i++) {
+        const s = state.slots[i];
+        if (s && state.cameraMap.has(s.cameraId)) {
+          s.playing = true;
+          autoStartedAny = true;
+        }
+      }
+    }
+
+    if (!tourPages.includes(state.page)) {
+      state.page = tourPages[0];
+    }
+
+    const sec = Number($("#tour-interval").value) || 20;
+    state.tourRunning = true;
+    restartTourInterval();
+    // Immediately pre-warm the next tour page in the background so the first cutover is 0ms too!
+    renderGrid();
+    updateGridBar();
+    if (autoStartedAny) renderSidebar();
     showToast(`${window.CctvI18n.t("Карусель запущена (каждые", "Carousel started (every")} ${sec} ${window.CctvI18n.t("сек.)", "sec)")}`);
   }
 
@@ -2611,17 +3144,13 @@
 
   $("#btn-page-prev").addEventListener("click", () => {
     if (state.page > 0) {
-      state.page--;
-      renderGrid();
-      updateGridBar();
+      switchToPage(state.page - 1, { resetTour: true });
     }
   });
 
   $("#btn-page-next").addEventListener("click", () => {
     if (state.page < totalPages() - 1) {
-      state.page++;
-      renderGrid();
-      updateGridBar();
+      switchToPage(state.page + 1, { resetTour: true });
     }
   });
 
@@ -2842,15 +3371,18 @@
     const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : quality === "sub" && cam.has_sub ? "sub" : "main";
     let idx = findSlotByCameraId(camId);
 
-    // Fast path: camera is already visible on the current page & has an active player -> switch quality in-place without reloading other cameras!
+    // Fast path: camera is already mounted (active or background-preloaded page) & playing -> switch page + quality in-place!
     if (idx !== -1) {
       const targetPage = Math.floor(idx / cellsPerPage());
       const existingPlayer = state.players.get(idx);
-      if (targetPage === state.page && existingPlayer && state.slots[idx].playing) {
+      if (existingPlayer && state.slots[idx].playing) {
         if (state.fsAutoHdSlot === idx) state.fsAutoHdSlot = null;
         state.slots[idx].quality = effectiveQ;
         state.slots[idx].manualHd = effectiveQ === "main";
         saveLayout();
+        if (targetPage !== state.page) {
+          switchToPage(targetPage, { resetTour: true });
+        }
         if (existingPlayer.pausedByUser) {
           existingPlayer.quality = effectiveQ;
           existingPlayer.resumeLive();
@@ -3094,15 +3626,34 @@
   function renderGrid() {
     const grid = $("#camera-grid");
     grid.dataset.gridSize = String(state.gridSize);
-    grid.style.gridTemplateColumns = `repeat(${state.gridSize}, minmax(0, 1fr))`;
-    grid.style.gridTemplateRows = `repeat(${state.gridSize}, minmax(0, 1fr))`;
 
     const perPage = cellsPerPage();
-    const start = state.page * perPage;
-    const visibleSlots = new Set();
-    for (let i = 0; i < perPage; i++) visibleSlots.add(start + i);
+    const mountedPages = getMountedPages(); // mountedPages[0] === state.page (active), rest are background-preloaded
+    state.mountedPages = new Set(mountedPages);
 
-    // Tear down only slots that are no longer on the current page
+    const visibleSlots = new Set();
+    for (const p of mountedPages) {
+      const pStart = p * perPage;
+      for (let i = 0; i < perPage; i++) visibleSlots.add(pStart + i);
+    }
+
+    // 1. Instant 0ms z-index cutover on already-mounted pages BEFORE touching any background pages!
+    for (const [pIdx, pageEl] of state.pageContainers.entries()) {
+      const isActive = pIdx === state.page;
+      pageEl.classList.toggle("is-active", isActive);
+      pageEl.classList.toggle("is-preload", !isActive);
+      if (isActive) pageEl.removeAttribute("aria-hidden");
+      else pageEl.setAttribute("aria-hidden", "true");
+    }
+    for (const [slotIdx, player] of state.players.entries()) {
+      if (!visibleSlots.has(slotIdx)) continue;
+      const isBg = Math.floor(slotIdx / perPage) !== state.page;
+      if (typeof player.setBackgroundPage === "function") {
+        player.setBackgroundPage(isBg);
+      }
+    }
+
+    // 2. Tear down only slots that left the active + preloaded window
     for (const slotIdx of Array.from(state.cellMap.keys())) {
       if (!visibleSlots.has(slotIdx)) destroySlot(slotIdx);
     }
@@ -3142,122 +3693,154 @@
       }
     };
 
-    let startStaggerIdx = 0;
+    let activeStaggerIdx = 0;
+    let bgStaggerIdx = 0;
     const observer = ensureCellObserver();
 
-    for (let i = 0; i < perPage; i++) {
-      const slotIdx = start + i;
-      const slot = state.slots[slotIdx] || null;
-      const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
-      const existing = state.cellMap.get(slotIdx);
+    // 3. Reconcile active page first (priority startup), then background preloaded pages
+    for (const pageIdx of mountedPages) {
+      const isBgPage = pageIdx !== state.page;
+      let pageEl = state.pageContainers.get(pageIdx);
+      if (!pageEl || pageEl.parentNode !== grid) {
+        pageEl = document.createElement("div");
+        pageEl.dataset.page = String(pageIdx);
+        pageEl.className = `monitor-grid-page ${isBgPage ? "is-preload" : "is-active"}`;
+        if (isBgPage) pageEl.setAttribute("aria-hidden", "true");
+        grid.appendChild(pageEl);
+        state.pageContainers.set(pageIdx, pageEl);
+      } else {
+        pageEl.classList.toggle("is-active", !isBgPage);
+        pageEl.classList.toggle("is-preload", isBgPage);
+        if (isBgPage) pageEl.setAttribute("aria-hidden", "true");
+        else pageEl.removeAttribute("aria-hidden");
+      }
+      pageEl.style.gridTemplateColumns = `repeat(${state.gridSize}, minmax(0, 1fr))`;
+      pageEl.style.gridTemplateRows = `repeat(${state.gridSize}, minmax(0, 1fr))`;
 
-      // Case 1: Empty slot
-      if (!cam) {
-        let entry = existing;
-        if (!entry || entry.camId !== null) {
-          destroySlot(slotIdx);
-          const cell = document.createElement("div");
-          cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
-          cell.dataset.slotIdx = slotIdx;
-          bindCellDropAndSelect(cell, slotIdx);
-          cell.innerHTML = `
-            <div class="cell-video-wrap">
-              <div class="cell-placeholder">
-                <span>${window.CctvI18n.t("Ячейка", "Cell")} ${slotIdx + 1}</span>
-                <span style="font-size:11px;opacity:0.7">${canReorder() ? window.CctvI18n.t("Перетащите камеру слева", "Drag a camera from the left") : window.CctvI18n.t("Пусто", "Empty")}</span>
+      const start = pageIdx * perPage;
+
+      for (let i = 0; i < perPage; i++) {
+        const slotIdx = start + i;
+        const slot = state.slots[slotIdx] || null;
+        const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
+        const existing = state.cellMap.get(slotIdx);
+
+        // Case 1: Empty slot
+        if (!cam) {
+          let entry = existing;
+          if (!entry || entry.camId !== null) {
+            destroySlot(slotIdx);
+            const cell = document.createElement("div");
+            cell.className = `grid-cell ${state.selectedSlot === slotIdx ? "selected" : ""}`;
+            cell.dataset.slotIdx = slotIdx;
+            bindCellDropAndSelect(cell, slotIdx);
+            cell.innerHTML = `
+              <div class="cell-video-wrap">
+                <div class="cell-placeholder">
+                  <span>${window.CctvI18n.t("Ячейка", "Cell")} ${slotIdx + 1}</span>
+                  <span style="font-size:11px;opacity:0.7">${canReorder() ? window.CctvI18n.t("Перетащите камеру слева", "Drag a camera from the left") : window.CctvI18n.t("Пусто", "Empty")}</span>
+                </div>
               </div>
-            </div>
-          `;
-          entry = { cell, camId: null, abort: null };
-          state.cellMap.set(slotIdx, entry);
-        } else {
-          entry.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
-        }
-        if (grid.children[i] !== entry.cell) {
-          grid.insertBefore(entry.cell, grid.children[i] || null);
-        }
-        continue;
-      }
-
-      const isPlaying = Boolean(slot.playing);
-      const effectiveQ = getEffectiveDesktopQuality(slotIdx, cam, slot);
-      const wantEco = shouldUseEcoForDesktopSlot(slotIdx);
-      const qLabel = effectiveQ === "sub" ? "SD" : "HD";
-
-      // Case 2: Same camera is already mounted in this slot -> reconcile ONLY this slot in-place!
-      if (
-        existing &&
-        existing.camId === cam.id &&
-        existing.camName === cam.name &&
-        existing.hasSub === Boolean(cam.has_sub)
-      ) {
-        existing.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
-        if (existing.clockEl) {
-          const isOnlineNow = isPlaying && state.camStatuses.get(cam.id) === "online";
-          const wantClock = Boolean(cam.show_clock) && isOnlineNow;
-          existing.clockEl.classList.toggle("hidden", !wantClock);
-          if (wantClock) {
-            renderLiveOsdClock(existing.clockEl);
-            ensureLiveOsdClockTicker();
+            `;
+            entry = { cell, camId: null, abort: null };
+            state.cellMap.set(slotIdx, entry);
+          } else {
+            entry.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
           }
-        }
-        if (existing.hoverQBtn) {
-          existing.hoverQBtn.textContent = qLabel;
-          existing.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
-        }
-        const activePlayer = state.players.get(slotIdx);
-
-        if (isPlaying && !activePlayer) {
-          if (existing.dot) existing.dot.className = "status-dot connecting";
-          if (existing.overlay) {
-            existing.overlay.textContent = window.CctvI18n.t("Подключение...", "Connecting...");
-            existing.overlay.classList.remove("hidden");
+          if (pageEl.children[i] !== entry.cell) {
+            pageEl.insertBefore(entry.cell, pageEl.children[i] || null);
           }
-          setCellPauseBtnState(existing.pauseBtn, false);
-          if (existing.muteBtn) {
-            existing.muteBtn.innerHTML = CELL_ICONS.muted;
-            existing.muteBtn.classList.remove("active-state");
-          }
-          const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
-          if (typeof existing.bindPlayerHooks === "function") existing.bindPlayerHooks(newPlayer);
-          newPlayer.ecoMode = wantEco;
-          state.players.set(slotIdx, newPlayer);
-          newPlayer.start(startStaggerIdx++ * 65);
-        } else if (isPlaying && activePlayer) {
-          if (activePlayer.quality !== effectiveQ) {
-            activePlayer.setQuality(effectiveQ);
-          }
-          if (activePlayer.ecoMode !== wantEco) {
-            activePlayer.setEcoMode(wantEco, 0);
-          }
-          setCellPauseBtnState(existing.pauseBtn, Boolean(activePlayer.pausedByUser));
-        } else if (!isPlaying && activePlayer) {
-          const rec = state.recorders.get(slotIdx);
-          if (rec) {
-            try { rec.stop(); } catch {}
-            state.recorders.delete(slotIdx);
-          }
-          activePlayer.destroy();
-          state.players.delete(slotIdx);
-          if (existing.clockEl) existing.clockEl.classList.add("hidden");
-          if (existing.dot) existing.dot.className = "status-dot";
-          if (existing.overlay) {
-            existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
-            existing.overlay.classList.remove("hidden", "lite-badge");
-          }
-          setCellPauseBtnState(existing.pauseBtn, true);
-        } else {
-          setCellPauseBtnState(existing.pauseBtn, true);
+          continue;
         }
 
-        if (grid.children[i] !== existing.cell) {
-          grid.insertBefore(existing.cell, grid.children[i] || null);
-        }
-        continue;
-      }
+        const isPlaying = Boolean(slot.playing);
+        const effectiveQ = getEffectiveDesktopQuality(slotIdx, cam, slot);
+        const wantEco = shouldUseEcoForDesktopSlot(slotIdx);
+        const qLabel = effectiveQ === "sub" ? "SD" : "HD";
 
-      // Case 3: New or different camera assigned to this slot -> rebuild only this cell
-      destroySlot(slotIdx);
+        // Case 2: Same camera is already mounted in this slot -> reconcile ONLY this slot in-place!
+        if (
+          existing &&
+          existing.camId === cam.id &&
+          existing.camName === cam.name &&
+          existing.hasSub === Boolean(cam.has_sub)
+        ) {
+          existing.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
+          if (existing.clockEl) {
+            const isOnlineNow = isPlaying && state.camStatuses.get(cam.id) === "online";
+            const wantClock = Boolean(cam.show_clock) && isOnlineNow;
+            existing.clockEl.classList.toggle("hidden", !wantClock);
+            if (wantClock && !isBgPage) {
+              renderLiveOsdClock(existing.clockEl);
+              ensureLiveOsdClockTicker();
+            }
+          }
+          if (existing.hoverQBtn) {
+            existing.hoverQBtn.textContent = qLabel;
+            existing.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
+          }
+          const activePlayer = state.players.get(slotIdx);
+
+          if (isPlaying && !activePlayer) {
+            if (existing.dot) existing.dot.className = "status-dot connecting";
+            if (existing.overlay) {
+              existing.overlay.textContent = window.CctvI18n.t("Подключение...", "Connecting...");
+              existing.overlay.classList.remove("hidden");
+            }
+            setCellPauseBtnState(existing.pauseBtn, false);
+            if (existing.muteBtn) {
+              existing.muteBtn.innerHTML = CELL_ICONS.muted;
+              existing.muteBtn.classList.remove("active-state");
+            }
+            const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
+            if (typeof existing.bindPlayerHooks === "function") existing.bindPlayerHooks(newPlayer);
+            newPlayer.ecoMode = wantEco;
+            if (typeof newPlayer.setBackgroundPage === "function") newPlayer.setBackgroundPage(isBgPage);
+            state.players.set(slotIdx, newPlayer);
+            newPlayer.start(isBgPage ? 260 + bgStaggerIdx++ * 75 : activeStaggerIdx++ * 55);
+          } else if (isPlaying && activePlayer) {
+            if (typeof activePlayer.setBackgroundPage === "function") {
+              activePlayer.setBackgroundPage(isBgPage);
+            }
+            if (activePlayer.quality !== effectiveQ) {
+              activePlayer.setQuality(effectiveQ);
+            }
+            if (activePlayer.ecoMode !== wantEco) {
+              activePlayer.setEcoMode(wantEco, 0);
+            }
+            setCellPauseBtnState(existing.pauseBtn, Boolean(activePlayer.pausedByUser));
+          } else if (!isPlaying && activePlayer) {
+            const rec = state.recorders.get(slotIdx);
+            if (rec) {
+              try { rec.stop(); } catch {}
+              state.recorders.delete(slotIdx);
+            }
+            activePlayer.destroy();
+            state.players.delete(slotIdx);
+            if (existing.clockEl) existing.clockEl.classList.add("hidden");
+            if (existing.dot) existing.dot.className = "status-dot";
+            if (existing.overlay) {
+              existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
+              existing.overlay.classList.remove("hidden", "lite-badge");
+            }
+            setCellPauseBtnState(existing.pauseBtn, true);
+          } else {
+            setCellPauseBtnState(existing.pauseBtn, true);
+          }
+
+          const movedParent = existing.cell.parentNode !== pageEl;
+          if (movedParent || pageEl.children[i] !== existing.cell) {
+            pageEl.insertBefore(existing.cell, pageEl.children[i] || null);
+            // Reparenting a live <video> (e.g. grid size change 2x2 -> 3x3) can pause playback in Chromium
+            if (movedParent && activePlayer && activePlayer.video && activePlayer.video.paused && !activePlayer.pausedByUser && !activePlayer.suspended && !activePlayer.ecoMode) {
+              activePlayer.video.play().catch(() => {});
+            }
+          }
+          continue;
+        }
+
+        // Case 3: New or different camera assigned to this slot -> rebuild only this cell
+        destroySlot(slotIdx);
       const cellAbort = new AbortController();
       const cellSignal = cellAbort.signal;
 
@@ -3660,8 +4243,9 @@
         const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
         bindPlayerHooks(player);
         player.ecoMode = wantEco;
+        if (typeof player.setBackgroundPage === "function") player.setBackgroundPage(isBgPage);
         state.players.set(slotIdx, player);
-        player.start(startStaggerIdx++ * 65);
+        player.start(isBgPage ? 260 + bgStaggerIdx++ * 75 : activeStaggerIdx++ * 55);
       }
 
       const handleQualityToggle = (e) => {
@@ -3783,13 +4367,37 @@
         });
       }
 
-      if (grid.children[i] !== cell) {
-        grid.insertBefore(cell, grid.children[i] || null);
+        if (pageEl.children[i] !== cell) {
+          pageEl.insertBefore(cell, pageEl.children[i] || null);
+        }
       }
     }
 
-    while (grid.children.length > perPage) {
-      grid.lastElementChild.remove();
+    // 4. Trim any excess cells after all page moves complete, and drop stale page containers
+    for (const [pIdx, pageEl] of Array.from(state.pageContainers.entries())) {
+      if (!state.mountedPages.has(pIdx)) {
+        pageEl.remove();
+        state.pageContainers.delete(pIdx);
+      } else {
+        while (pageEl.children.length > perPage) {
+          pageEl.lastElementChild.remove();
+        }
+      }
+    }
+
+    // Keep pseudo-fullscreen stacking context synced if active
+    const pfsEl = document.querySelector(".cell-video-wrap.is-pseudo-fs");
+    if (pfsEl) {
+      const fsPageEl = pfsEl.closest(".monitor-grid-page");
+      grid.classList.add("has-pseudo-fs");
+      for (const pageEl of state.pageContainers.values()) {
+        pageEl.classList.toggle("has-pseudo-fs", pageEl === fsPageEl);
+      }
+    } else {
+      grid.classList.remove("has-pseudo-fs");
+      for (const pageEl of state.pageContainers.values()) {
+        pageEl.classList.remove("has-pseudo-fs");
+      }
     }
   }
 
