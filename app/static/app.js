@@ -1073,8 +1073,9 @@
     if (state.gridSize === 1) return false; // 1x1 single camera is ALWAYS live
     if (state.recorders.has(slotIdx)) return false; // Active local recording must stay live
     if (state.bwMode === "eco") return true;
-    // In Auto mode keep 1x1..4x4 smooth live (Auto-SD, 0% transcode CPU); auto-engage Eco on 5x5+ or slow cellular
-    if (state.bwMode === "auto") return state.gridSize >= 5 || isSlowConnection();
+    // In Auto mode keep all desktop grids (1x1..6x6) smooth live (Auto-SD + seamless HD in fullscreen);
+    // auto-engage 1fps Eco ONLY on metered / slow cellular (saveData, 2g/3g).
+    if (state.bwMode === "auto") return isSlowConnection();
     return false;
   }
 
@@ -1087,9 +1088,17 @@
   function getEffectiveDesktopQuality(slotIdx, cam, slot) {
     if (!cam || !cam.has_sub) return "main";
     if (!canUseHd()) return "sub";
+    if (state.recorders.has(slotIdx)) {
+      const p = state.players.get(slotIdx);
+      if (p) return p.quality;
+    }
     if (state.bwMode !== "live") {
-      // Keep the running quality across fullscreen enter/exit so fullscreen is instant (0ms, zero reconnect);
-      // user can switch SD <-> HD anytime with 1 click right inside the fullscreen toolbar.
+      if (state.fsSlotIdx === slotIdx) {
+        if (slot && slot.fsQualityOverride) return slot.fsQualityOverride;
+        // Auto-HD in fullscreen via Make-Before-Break: SD keeps playing live at 0ms while HD
+        // warms up in the background and seamlessly swaps in as soon as the first HD frame decodes!
+        return "main";
+      }
       if (state.gridSize >= 2 && !(slot && slot.manualHd)) {
         return "sub"; // Auto-SD on small grid tiles
       }
@@ -1164,7 +1173,7 @@
           ? window.CctvI18n.t("Экономный трафик: 1 к/с в сетке (живое видео в полном экране)", "Eco traffic: 1fps in grid (live video in fullscreen)")
           : mode === "live"
           ? window.CctvI18n.t("Режим «Живой»: плавный поток на всех камерах", "Live mode: smooth video on all cameras")
-          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке (мгновенный полный экран без переподключения), 1 к/с на 5×5+", "Auto mode: Auto-SD in grid (instant zero-reconnect fullscreen), 1fps on 5×5+");
+          : window.CctvI18n.t("Режим «Авто»: плавный Авто-SD в сетке и бесшовный HD в полном экране (1 к/с только на медленной сети)", "Auto mode: smooth Auto-SD in grid and seamless HD in fullscreen (1fps only on slow networks)");
       showToast(label);
     }
   }
@@ -1192,7 +1201,7 @@
   } catch {}
 
   // Keep all active grid streams warm across fullscreen enter/exit so both entering and exiting
-  // fullscreen are instant (1 frame / 0ms, ZERO reconnect, ZERO hard-seek). Only Eco 1fps tiles promote to live.
+  // fullscreen are instant (1 frame / 0ms, ZERO stop): HD/SD swaps happen make-before-break in the background!
   function syncLiveFullscreenState() {
     const fsEl = document.fullscreenElement || document.querySelector(".cell-video-wrap.is-pseudo-fs");
     const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
@@ -1201,8 +1210,14 @@
     for (const t of state.offscreenTimers.values()) clearTimeout(t);
     state.offscreenTimers.clear();
     if (newFsSlot !== null && !Number.isNaN(newFsSlot)) {
+      if (prevFsSlot !== newFsSlot && state.slots[newFsSlot]) {
+        delete state.slots[newFsSlot].fsQualityOverride;
+      }
       state.fsSlotIdx = newFsSlot;
     } else {
+      if (prevFsSlot !== null && state.slots[prevFsSlot]) {
+        delete state.slots[prevFsSlot].fsQualityOverride;
+      }
       state.fsSlotIdx = null;
       state.fsAutoHdSlot = null;
     }
@@ -1420,7 +1435,8 @@
     const ad = mobFocus.adopted;
     if (!ad) return;
     mobFocus.adopted = null;
-    const { video, parent, nextSibling, origOnStatus, player } = ad;
+    const { parent, nextSibling, origOnStatus, origOnVideoSwap, origOnSwitching, player } = ad;
+    const video = (player && player.video) || ad.video;
     try {
       video.style.transform = "";
       video.classList.remove("mob-focus-adopted-video");
@@ -1431,7 +1447,11 @@
           video.muted = true;
         }
         player.onStatus = origOnStatus;
+        player.onVideoSwap = origOnVideoSwap;
+        player.onSwitching = origOnSwitching;
       }
+      const qBtn = $("#mob-focus-q");
+      if (qBtn) qBtn.classList.remove("is-switching");
       if (parent && parent.isConnected) {
         if (nextSibling && nextSibling.parentNode === parent) {
           parent.insertBefore(video, nextSibling);
@@ -1503,6 +1523,12 @@
             if (!player) {
               const initQ = cardEntry.cam.has_sub ? "sub" : "main";
               player = new window.CCTVPlayer(cardEntry.video, camId, initQ, cardEntry.updateStatus);
+              player.onVideoSwap = (newVid) => {
+                cardEntry.video = newVid;
+                if (mobFocus.adopted && mobFocus.adopted.camId === camId) {
+                  mobFocus.adopted.video = newVid;
+                }
+              };
               player.ecoMode = shouldUseEcoForMobileCard();
               mobState.players.set(camId, player);
               player.start(stagger++ * 55);
@@ -1687,7 +1713,7 @@
         </div>
       `;
 
-      const video = card.querySelector("video");
+      let video = card.querySelector("video");
       const dot = card.querySelector(".status-dot");
       const overlay = card.querySelector(".mob-card-overlay");
       const clockEl = card.querySelector(".cam-osd-clock");
@@ -1708,7 +1734,9 @@
             ensureLiveOsdClockTicker();
           }
         }
-        const hasPoster = Boolean(video.poster);
+        const curCardEntry = mobState.cards.get(cam.id);
+        const curVid = (curCardEntry && curCardEntry.video) || video;
+        const hasPoster = Boolean(curVid && curVid.poster);
         if (status === "online") {
           overlay.classList.add("hidden");
           overlay.classList.remove("lite-badge");
@@ -2203,6 +2231,8 @@
       const origParent = liveVid.parentNode;
       const origNext = liveVid.nextSibling;
       const origOnStatus = feedPlayer.onStatus;
+      const origOnVideoSwap = feedPlayer.onVideoSwap;
+      const origOnSwitching = feedPlayer.onSwitching;
       video.classList.add("hidden");
       liveVid.classList.add("mob-focus-adopted-video");
       stage.insertBefore(liveVid, stage.firstChild);
@@ -2213,11 +2243,31 @@
         parent: origParent,
         nextSibling: origNext,
         origOnStatus,
+        origOnVideoSwap,
+        origOnSwitching,
         player: feedPlayer,
       };
       feedPlayer.onStatus = (st, txt) => {
         try { origOnStatus(st, txt); } catch {}
         onFocusStatus(st, txt);
+      };
+      feedPlayer.onVideoSwap = (newVid, oldVid) => {
+        if (typeof origOnVideoSwap === "function") {
+          try { origOnVideoSwap(newVid, oldVid); } catch {}
+        }
+        if (mobFocus.adopted && mobFocus.adopted.camId === cam.id) {
+          mobFocus.adopted.video = newVid;
+        }
+      };
+      feedPlayer.onSwitching = (active, reverted) => {
+        if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
+        if (reverted && mobFocus.player) {
+          mobFocus.quality = mobFocus.player.quality;
+          if (qBtn) {
+            qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
+            qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+          }
+        }
       };
       mobFocus.player = feedPlayer;
       applyMobFocusTransform();
@@ -2257,6 +2307,16 @@
     }
 
     const player = new window.CCTVPlayer(video, cam.id, mobFocus.quality, onFocusStatus);
+    player.onSwitching = (active, reverted) => {
+      if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
+      if (reverted) {
+        mobFocus.quality = player.quality;
+        if (qBtn) {
+          qBtn.textContent = mobFocus.quality === "sub" ? "SD" : "HD";
+          qBtn.classList.toggle("is-hd", mobFocus.quality === "main");
+        }
+      }
+    };
     mobFocus.player = player;
     player.start(0);
   }
@@ -3151,6 +3211,7 @@
             existing.muteBtn.classList.remove("active-state");
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
+          if (typeof existing.bindPlayerHooks === "function") existing.bindPlayerHooks(newPlayer);
           newPlayer.ecoMode = wantEco;
           state.players.set(slotIdx, newPlayer);
           newPlayer.start(startStaggerIdx++ * 65);
@@ -3262,7 +3323,7 @@
       }
 
       const videoWrap = cell.querySelector(".cell-video-wrap");
-      const video = cell.querySelector("video");
+      let video = cell.querySelector("video");
       const overlay = cell.querySelector(".cell-overlay");
       const dot = cell.querySelector(".status-dot");
       const recBadge = cell.querySelector(".rec-badge");
@@ -3558,6 +3619,26 @@
       const hoverFsBtn = cell.querySelector(".btn-h-fs");
       const hoverOsFsBtn = cell.querySelector(".btn-h-osfs");
 
+      const bindPlayerHooks = (pl) => {
+        pl.onVideoSwap = (newVid) => {
+          video = newVid;
+          const entry = state.cellMap.get(slotIdx);
+          if (entry) entry.video = newVid;
+        };
+        pl.onSwitching = (active, reverted) => {
+          if (qBtn) qBtn.classList.toggle("is-switching", Boolean(active));
+          if (hoverQBtn) hoverQBtn.classList.toggle("is-switching", Boolean(active));
+          if (reverted) {
+            const lbl = pl.quality === "sub" ? "SD" : "HD";
+            if (qBtn) qBtn.textContent = lbl;
+            if (hoverQBtn) {
+              hoverQBtn.textContent = lbl;
+              hoverQBtn.classList.toggle("is-hd", pl.quality === "main");
+            }
+          }
+        };
+      };
+
       state.cellMap.set(slotIdx, {
         cell,
         videoWrap,
@@ -3574,6 +3655,7 @@
         pauseBtn,
         muteBtn,
         updateStatus,
+        bindPlayerHooks,
         abort: cellAbort,
       });
 
@@ -3581,6 +3663,7 @@
 
       if (isPlaying) {
         const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
+        bindPlayerHooks(player);
         player.ecoMode = wantEco;
         state.players.set(slotIdx, player);
         player.start(startStaggerIdx++ * 65);
@@ -3602,9 +3685,13 @@
         const curPlayer = state.players.get(slotIdx);
         const currentEffQ = curPlayer ? curPlayer.quality : getEffectiveDesktopQuality(slotIdx, cam, curSlot);
         const nextQ = currentEffQ === "sub" ? "main" : "sub";
-        curSlot.quality = nextQ;
-        curSlot.manualHd = nextQ === "main";
-        saveLayout();
+        if (state.fsSlotIdx === slotIdx) {
+          curSlot.fsQualityOverride = nextQ;
+        } else {
+          curSlot.quality = nextQ;
+          curSlot.manualHd = nextQ === "main";
+          saveLayout();
+        }
         const lbl = nextQ === "sub" ? "SD" : "HD";
         if (qBtn) qBtn.textContent = lbl;
         if (hoverQBtn) {

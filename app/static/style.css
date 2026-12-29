@@ -504,6 +504,24 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   transform-origin: center center;
   transition: transform 0.06s linear;
 }
+video.staging-video {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: 0 !important;
+}
+.btn-q.is-switching,
+.hover-q-btn.is-switching,
+#mob-focus-q.is-switching {
+  animation: qPulse 0.9s ease-in-out infinite;
+}
+@keyframes qPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
 .cell-video-wrap.zoomed {
   cursor: grab;
 }

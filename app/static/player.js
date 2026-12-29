@@ -45,6 +45,9 @@ class CCTVPlayer {
     this.lastRecoverAt = 0;
     this._onFirstPlay = null;
     this._onVideoError = null;
+    this._staging = null;
+    this.onVideoSwap = null;
+    this.onSwitching = null;
   }
 
   get suspended() {
@@ -240,49 +243,502 @@ class CCTVPlayer {
     if (this.ecoMode === want) return;
     this.ecoMode = want;
     if (want) {
+      this._cancelStaging();
       this.captureFrozenFrame();
       this.cleanupConnection(true);
       if (!this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
         this._startEcoLoop(delayMs);
       }
     } else {
-      // Carry current Eco image into video.poster so Eco -> Fullscreen Live never flashes black
-      if (this.ecoImgEl && this.ecoImgEl.naturalWidth > 0 && this.video) {
-        try {
-          const c = document.createElement("canvas");
-          c.width = Math.min(640, this.ecoImgEl.naturalWidth);
-          c.height = Math.max(16, Math.round(c.width * (this.ecoImgEl.naturalHeight / this.ecoImgEl.naturalWidth)));
-          c.getContext("2d").drawImage(this.ecoImgEl, 0, 0, c.width, c.height);
-          const d = c.toDataURL("image/jpeg", 0.72);
-          if (d && d.length > 64) this.video.poster = d;
-        } catch {}
+      // Keep the crisp Eco <img> visible on screen while live MSE connects underneath (zero black flash!)
+      clearTimeout(this.ecoTimer);
+      this.ecoTimer = null;
+      if (this.ecoAbort) {
+        try { this.ecoAbort.abort(); } catch {}
+        this.ecoAbort = null;
       }
-      this._stopEcoLoop(true);
       if (!this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
         this.start(delayMs);
       }
     }
   }
 
-  setAudioEnabled(enabled) {
-    const want = Boolean(enabled);
-    if (this.video) this.video.muted = !want;
-    if (this.audioEnabled === want) return;
-    this.audioEnabled = want;
-    // Re-negotiate MSE codecs so muted tiles consume zero audio bandwidth & zero go2rtc audio transcoding
-    if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.ecoMode && this.ws) {
+  _buildCandidateCodecs(MS) {
+    const candidateCodecs = [
+      "avc1.640029",
+      "avc1.64002A",
+      "avc1.640033",
+      "hvc1.1.6.L153.B0",
+    ];
+    if (this.audioEnabled) {
+      candidateCodecs.push("mp4a.40.2", "mp4a.40.5", "flac", "opus");
+    }
+    return candidateCodecs
+      .filter((c) => {
+        try {
+          return MS.isTypeSupported(`video/mp4; codecs="${c}"`);
+        } catch {
+          return false;
+        }
+      })
+      .join(",");
+  }
+
+  _canSeamlessSwap() {
+    return Boolean(
+      !this.destroyed &&
+      !this.suspended &&
+      !this.pausedByUser &&
+      !this.ecoMode &&
+      !document.hidden &&
+      this.ws &&
+      this.sb &&
+      this.video &&
+      this.video.parentElement &&
+      this.video.videoWidth > 0 &&
+      this.video.readyState >= 2
+    );
+  }
+
+  _notifySwitching(active, reverted = false) {
+    if (typeof this.onSwitching === "function") {
+      try { this.onSwitching(active, reverted); } catch {}
+    }
+  }
+
+  _cancelStaging(reverted = false) {
+    const st = this._staging;
+    if (!st) return;
+    this._staging = null;
+    clearTimeout(st.timeoutTimer);
+    if (st.ws) {
+      try {
+        st.ws.onopen = null;
+        st.ws.onmessage = null;
+        st.ws.onerror = null;
+        st.ws.onclose = null;
+        st.ws.close();
+      } catch {}
+    }
+    if (st.video) {
+      try {
+        if (st.onReady) {
+          st.video.removeEventListener("playing", st.onReady);
+          st.video.removeEventListener("loadeddata", st.onReady);
+          st.video.removeEventListener("canplay", st.onReady);
+        }
+        st.video.pause();
+        st.video.removeAttribute("src");
+        st.video.load();
+        st.video.remove();
+      } catch {}
+    }
+    if (st.objectUrl) {
+      try { URL.revokeObjectURL(st.objectUrl); } catch {}
+    }
+    this._notifySwitching(false, reverted);
+  }
+
+  _commitStaging(st) {
+    if (this._staging !== st || this.destroyed) return;
+    this._staging = null;
+    clearTimeout(st.timeoutTimer);
+
+    const oldVideo = this.video;
+    const oldWs = this.ws;
+    const oldObjectUrl = this.objectUrl;
+    const newVideo = st.video;
+
+    if (st.onReady) {
+      newVideo.removeEventListener("playing", st.onReady);
+      newVideo.removeEventListener("loadeddata", st.onReady);
+      newVideo.removeEventListener("canplay", st.onReady);
+      st.onReady = null;
+    }
+
+    // Transfer exact DOM identity, classes, and current digital zoom/pan transform onto the live new <video>
+    if (oldVideo) {
+      if (this._onFirstPlay) {
+        oldVideo.removeEventListener("playing", this._onFirstPlay);
+        this._onFirstPlay = null;
+      }
+      if (this._onVideoError) {
+        oldVideo.removeEventListener("error", this._onVideoError);
+        this._onVideoError = null;
+      }
+      const oldId = oldVideo.id;
+      const oldCls = (oldVideo.className || "").replace(/\bstaging-video\b/g, "").trim();
+      const oldTransform = oldVideo.style.transform || "";
+      oldVideo.id = "";
+      oldVideo.muted = true;
+      if (oldId) newVideo.id = oldId;
+      newVideo.className = oldCls;
+      newVideo.style.transform = oldTransform;
+    } else {
+      newVideo.classList.remove("staging-video");
+    }
+
+    newVideo.muted = !this.audioEnabled;
+    newVideo.playbackRate = 1.0;
+
+    // Promote staging transport & MSE state to primary BEFORE closing old stream (0ms cut, zero black frame!)
+    this.video = newVideo;
+    this.ws = st.ws;
+    this.ms = st.ms;
+    this.sb = st.sb;
+    this.objectUrl = st.objectUrl;
+    this.queue = st.queue;
+    this.queueBytes = st.queueBytes;
+    this.reconnectDelay = 2000;
+    const now = Date.now();
+    this.lastDataAt = now;
+    this.lastBinaryAt = now;
+    this.lastProgressAt = now;
+    this.lastVideoTime = -1;
+    this.lastVideoFrames = -1;
+    this.lastTrimAt = 0;
+    this.stallKicked = false;
+
+    const committedMs = st.ms;
+    this._onVideoError = () => {
+      if (this.destroyed || this.ms !== committedMs || this.suspended || this.pausedByUser) return;
+      this._recoverStream("video_error");
+    };
+    newVideo.addEventListener("error", this._onVideoError);
+
+    // Tear down old stream & old <video> cleanly after new frame is already visible
+    if (oldWs) {
+      try {
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        oldWs.close();
+      } catch {}
+    }
+    if (oldVideo) {
+      try {
+        oldVideo.pause();
+        oldVideo.removeAttribute("src");
+        oldVideo.load();
+        oldVideo.remove();
+      } catch {}
+    }
+    if (oldObjectUrl) {
+      try { URL.revokeObjectURL(oldObjectUrl); } catch {}
+    }
+
+    this._stopEcoLoop(true);
+    this._startWatchdog();
+    this.onStatus("online", "");
+    this._notifySwitching(false, false);
+
+    if (typeof this.onVideoSwap === "function") {
+      try { this.onVideoSwap(newVideo, oldVideo); } catch {}
+    }
+    if (window.CctvOsd && newVideo.parentElement) {
+      const clk = newVideo.parentElement.querySelector(".cam-osd-clock");
+      if (clk && !clk.classList.contains("hidden")) {
+        window.CctvOsd.sampleAndAdapt(clk, true);
+      }
+    }
+    this.flushQueue();
+  }
+
+  _connectSeamless(prevQuality, prevAudio) {
+    this._cancelStaging(false);
+    const MS = window.MediaSource || window.ManagedMediaSource;
+    const parent = this.video && this.video.parentElement;
+    if (!MS || !parent) {
       this.captureFrozenFrame();
       this._connect();
+      return;
     }
+
+    const stVideo = document.createElement("video");
+    stVideo.autoplay = true;
+    stVideo.muted = true; // Always muted while staging invisibly (zero double-audio echo)
+    stVideo.playsInline = true;
+    stVideo.className = ((this.video.className || "").replace(/\bstaging-video\b/g, "").trim() + " staging-video").trim();
+    stVideo.style.transform = this.video.style.transform || "";
+    if (MS === window.ManagedMediaSource) {
+      stVideo.disableRemotePlayback = true;
+    }
+    this.video.insertAdjacentElement("afterend", stVideo);
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${location.host}/api/ws/${this.cameraId}?quality=${encodeURIComponent(this.quality)}`;
+    const stWs = new WebSocket(wsUrl);
+    stWs.binaryType = "arraybuffer";
+
+    const st = {
+      ws: stWs,
+      video: stVideo,
+      ms: null,
+      sb: null,
+      objectUrl: null,
+      queue: [],
+      queueBytes: 0,
+      prevQuality,
+      prevAudio,
+      onReady: null,
+      timeoutTimer: null,
+    };
+    this._staging = st;
+    this._notifySwitching(true, false);
+
+    const abortStaging = () => {
+      if (this._staging !== st) return;
+      // Keep the already-playing stream alive! Revert requested flags so UI stays honest.
+      if (this.ws && this.sb && this.video && this.video.readyState >= 2) {
+        this.quality = st.prevQuality;
+        this.audioEnabled = st.prevAudio;
+        if (this.video) this.video.muted = !this.audioEnabled;
+        this._cancelStaging(true);
+      } else {
+        this._cancelStaging(false);
+        this.captureFrozenFrame();
+        this._connect();
+      }
+    };
+
+    st.timeoutTimer = setTimeout(abortStaging, 12000);
+
+    const stFlush = () => {
+      if (this._staging !== st) return;
+      if (!st.sb || st.sb.updating || st.queue.length === 0) return;
+      if (!st.ms || st.ms.readyState !== "open") return;
+      let payload;
+      if (st.queue.length === 1) {
+        payload = st.queue.pop();
+        st.queueBytes = 0;
+      } else {
+        let totalLen = 0;
+        for (const ch of st.queue) totalLen += ch.byteLength;
+        payload = new Uint8Array(totalLen);
+        let offset = 0;
+        for (const ch of st.queue) {
+          payload.set(ch, offset);
+          offset += ch.byteLength;
+        }
+        st.queue = [];
+        st.queueBytes = 0;
+      }
+      try {
+        st.sb.appendBuffer(payload);
+      } catch {
+        abortStaging();
+      }
+    };
+
+    st.onReady = () => {
+      if (this._staging !== st) return;
+      if (stVideo.paused) stVideo.play().catch(() => {});
+      if (!stVideo.paused && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+        this._commitStaging(st);
+      }
+    };
+    stVideo.addEventListener("playing", st.onReady);
+    stVideo.addEventListener("loadeddata", st.onReady);
+    stVideo.addEventListener("canplay", st.onReady);
+
+    stWs.onopen = () => {
+      if (this._staging !== st) return;
+      stWs.send(JSON.stringify({ type: "mse", value: this._buildCandidateCodecs(MS) }));
+    };
+
+    stWs.onmessage = (ev) => {
+      if (this.destroyed) return;
+      // After commit, seamlessly drive the primary CCTVPlayer instance!
+      if (this.ws === stWs && this._staging !== st) {
+        this._handlePrimaryWsMessage(MS, stWs, ev);
+        return;
+      }
+      if (this._staging !== st) return;
+
+      if (typeof ev.data === "string") {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "mse" && msg.value) {
+          const stMs = new MS();
+          st.ms = stMs;
+          st.objectUrl = URL.createObjectURL(stMs);
+          stVideo.src = st.objectUrl;
+          stMs.addEventListener("sourceclose", () => {
+            if (this._staging === st) {
+              abortStaging();
+            } else if (!this.destroyed && this.ms === stMs && !this.suspended && !this.pausedByUser) {
+              this._recoverStream("sourceclose");
+            }
+          });
+          stMs.addEventListener(
+            "sourceopen",
+            () => {
+              if (this._staging !== st) return;
+              try {
+                const stSb = stMs.addSourceBuffer(msg.value);
+                stSb.mode = "segments";
+                stSb.addEventListener("updateend", () => {
+                  if (this._staging === st) {
+                    if (stVideo.buffered && stVideo.buffered.length > 0) {
+                      const bStart = stVideo.buffered.start(0);
+                      const bEnd = stVideo.buffered.end(stVideo.buffered.length - 1);
+                      if (stVideo.currentTime < bStart - 0.05) {
+                        stVideo.currentTime = Math.max(bStart, bEnd - 0.6);
+                      }
+                      if (stVideo.paused) stVideo.play().catch(() => {});
+                      if (!stVideo.paused && stVideo.videoWidth > 0 && stVideo.readyState >= 2) {
+                        this._commitStaging(st);
+                        return;
+                      }
+                    }
+                    stFlush();
+                  } else if (!this.destroyed && this.sb === stSb) {
+                    this.trimBuffer();
+                    this.flushQueue();
+                  }
+                });
+                stSb.addEventListener("error", () => {
+                  if (this._staging === st) {
+                    abortStaging();
+                  } else if (!this.destroyed && this.sb === stSb) {
+                    this._recoverStream("sb_error");
+                  }
+                });
+                st.sb = stSb;
+                stFlush();
+              } catch {
+                abortStaging();
+              }
+            },
+            { once: true }
+          );
+        } else if (msg.type === "error") {
+          abortStaging();
+        }
+        return;
+      }
+
+      const chunk = new Uint8Array(ev.data);
+      st.queue.push(chunk);
+      st.queueBytes += chunk.byteLength;
+      if (st.queue.length > 48 || st.queueBytes > 6 * 1024 * 1024) {
+        abortStaging();
+        return;
+      }
+      stFlush();
+    };
+
+    stWs.onerror = () => {
+      if (this._staging === st) abortStaging();
+    };
+
+    stWs.onclose = (ev) => {
+      if (this._staging === st) {
+        abortStaging();
+        return;
+      }
+      if (this.ws === stWs) {
+        this._handlePrimaryWsClose(stWs, ev);
+      }
+    };
+  }
+
+  setAudioEnabled(enabled) {
+    const want = Boolean(enabled);
+    if (this.audioEnabled === want) {
+      if (this.video) this.video.muted = !want;
+      return;
+    }
+    const prevAudio = this.audioEnabled;
+    this.audioEnabled = want;
+    if (this.video) this.video.muted = !want;
+    // Re-negotiate MSE codecs seamlessly while current video keeps playing live!
+    if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.ecoMode && this.ws) {
+      if (this._canSeamlessSwap()) {
+        this._connectSeamless(this.quality, prevAudio);
+      } else {
+        this.captureFrozenFrame();
+        this._connect();
+      }
+    }
+  }
+
+  _handlePrimaryWsMessage(MS, ws, ev) {
+    if (this.destroyed || this.ws !== ws) return;
+    const nowMs = Date.now();
+    this.lastDataAt = nowMs;
+
+    if (typeof ev.data === "string") {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (msg.type === "mse" && msg.value) {
+        this.initMediaSource(MS, msg.value);
+      } else if (msg.type === "error") {
+        this.onStatus("error", msg.value || window.CctvI18n.t("Ошибка потока", "Stream error"));
+        ws.close();
+      }
+      return;
+    }
+
+    // Binary fMP4 chunk
+    this.lastBinaryAt = nowMs;
+    const chunk = new Uint8Array(ev.data);
+    this.queue.push(chunk);
+    this.queueBytes += chunk.byteLength;
+
+    // Guard against runaway queue if browser MSE decoder stops draining
+    if (this.queue.length > 48 || this.queueBytes > 6 * 1024 * 1024) {
+      this._recoverStream("queue_overflow");
+      return;
+    }
+    this.flushQueue();
+  }
+
+  _handlePrimaryWsClose(ws, ev) {
+    if (this.destroyed || this.suspended || this.pausedByUser || this.ws !== ws) return;
+    this._stopWatchdog();
+    const code = ev ? ev.code : 0;
+    if (code === 4401) {
+      this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
+      try { window.dispatchEvent(new CustomEvent("cctv:session-expired")); } catch {}
+      return;
+    }
+    if (code === 4403) {
+      this.onStatus("error", window.CctvI18n.t("Нет доступа к камере", "No access to this camera"));
+      return;
+    }
+    if (code === 4404) {
+      this.onStatus("error", window.CctvI18n.t("Камера отключена или удалена", "Camera disabled or removed"));
+      try {
+        window.dispatchEvent(new CustomEvent("cctv:camera-removed", { detail: { cameraId: this.cameraId } }));
+      } catch {}
+      return;
+    }
+    if (code === 4429) {
+      this.reconnectDelay = Math.max(this.reconnectDelay, 6000);
+      this.captureFrozenFrame();
+      this.onStatus("error", window.CctvI18n.t("Слишком много открытых потоков — ожидание...", "Too many open streams — waiting..."));
+      this.scheduleReconnect();
+      return;
+    }
+    this.captureFrozenFrame();
+    this.onStatus("error", window.CctvI18n.t("Нет сигнала — переподключение...", "No signal — reconnecting..."));
+    this.scheduleReconnect();
   }
 
   _connect() {
     if (this.destroyed || this.suspended || this.pausedByUser || this.ecoMode) return;
     if (document.hidden) return;
-    this._stopEcoLoop(true);
+    this._cancelStaging(false);
     this.cleanupConnection(true);
-    if (this.video && this.video.poster) {
-      // Delay "Connecting..." badge when a frozen poster is already visible so warm GOP switches (<50ms) never flash
+    const hasVisualCover = Boolean((this.video && this.video.poster) || (this.ecoImgEl && !this.ecoImgEl.classList.contains("hidden")));
+    if (hasVisualCover) {
+      // Delay "Connecting..." badge when a frozen frame/Eco image is already visible so warm GOP switches (<50ms) never flash
       this.connectingBadgeTimer = setTimeout(() => {
         this.connectingBadgeTimer = null;
         if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.sb) {
@@ -319,98 +775,16 @@ class CCTVPlayer {
     ws.onopen = () => {
       if (this.destroyed || this.ws !== ws) return;
       this.lastDataAt = Date.now();
-      const candidateCodecs = [
-        "avc1.640029",
-        "avc1.64002A",
-        "avc1.640033",
-        "hvc1.1.6.L153.B0",
-      ];
-      if (this.audioEnabled) {
-        candidateCodecs.push("mp4a.40.2", "mp4a.40.5", "flac", "opus");
-      }
-      const codecs = candidateCodecs
-        .filter((c) => {
-          try {
-            return MS.isTypeSupported(`video/mp4; codecs="${c}"`);
-          } catch {
-            return false;
-          }
-        })
-        .join(",");
-
-      ws.send(JSON.stringify({ type: "mse", value: codecs }));
+      ws.send(JSON.stringify({ type: "mse", value: this._buildCandidateCodecs(MS) }));
     };
 
-    ws.onmessage = (ev) => {
-      if (this.destroyed || this.ws !== ws) return;
-      const nowMs = Date.now();
-      this.lastDataAt = nowMs;
-
-      if (typeof ev.data === "string") {
-        let msg;
-        try {
-          msg = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        if (msg.type === "mse" && msg.value) {
-          this.initMediaSource(MS, msg.value);
-        } else if (msg.type === "error") {
-          this.onStatus("error", msg.value || window.CctvI18n.t("Ошибка потока", "Stream error"));
-          ws.close();
-        }
-        return;
-      }
-
-      // Binary fMP4 chunk
-      this.lastBinaryAt = nowMs;
-      const chunk = new Uint8Array(ev.data);
-      this.queue.push(chunk);
-      this.queueBytes += chunk.byteLength;
-
-      // Guard against runaway queue if browser MSE decoder stops draining
-      if (this.queue.length > 48 || this.queueBytes > 6 * 1024 * 1024) {
-        this._recoverStream("queue_overflow");
-        return;
-      }
-      this.flushQueue();
-    };
+    ws.onmessage = (ev) => this._handlePrimaryWsMessage(MS, ws, ev);
 
     ws.onerror = () => {
       // onclose will trigger reconnect
     };
 
-    ws.onclose = (ev) => {
-      if (this.destroyed || this.suspended || this.pausedByUser || this.ws !== ws) return;
-      this._stopWatchdog();
-      const code = ev ? ev.code : 0;
-      if (code === 4401) {
-        this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
-        try { window.dispatchEvent(new CustomEvent("cctv:session-expired")); } catch {}
-        return;
-      }
-      if (code === 4403) {
-        this.onStatus("error", window.CctvI18n.t("Нет доступа к камере", "No access to this camera"));
-        return;
-      }
-      if (code === 4404) {
-        this.onStatus("error", window.CctvI18n.t("Камера отключена или удалена", "Camera disabled or removed"));
-        try {
-          window.dispatchEvent(new CustomEvent("cctv:camera-removed", { detail: { cameraId: this.cameraId } }));
-        } catch {}
-        return;
-      }
-      if (code === 4429) {
-        this.reconnectDelay = Math.max(this.reconnectDelay, 6000);
-        this.captureFrozenFrame();
-        this.onStatus("error", window.CctvI18n.t("Слишком много открытых потоков — ожидание...", "Too many open streams — waiting..."));
-        this.scheduleReconnect();
-        return;
-      }
-      this.captureFrozenFrame();
-      this.onStatus("error", window.CctvI18n.t("Нет сигнала — переподключение...", "No signal — reconnecting..."));
-      this.scheduleReconnect();
-    };
+    ws.onclose = (ev) => this._handlePrimaryWsClose(ws, ev);
   }
 
   _recoverStream(_reason = "stall") {
@@ -562,10 +936,11 @@ class CCTVPlayer {
       this.lastProgressAt = Date.now();
       this.stallKicked = false;
       this.clearPoster();
+      this._stopEcoLoop(true);
       if (window.CctvOsd && this.video && this.video.parentElement) {
         const clk = this.video.parentElement.querySelector(".cam-osd-clock");
         if (clk && !clk.classList.contains("hidden")) {
-          window.CctvOsd.sampleAndAdapt(clk);
+          window.CctvOsd.sampleAndAdapt(clk, true);
         }
       }
       if (this._onFirstPlay) {
@@ -816,10 +1191,17 @@ class CCTVPlayer {
 
   setQuality(quality) {
     if (this.quality === quality) return;
+    const prevQuality = this.quality;
     this.quality = quality;
     if (this.destroyed || this.suspended || this.pausedByUser) return;
     if (this.ecoMode) {
       this._startEcoLoop(0);
+      return;
+    }
+    // Make-Before-Break: keep the current live stream playing continuously while the new quality
+    // connects & decodes its first frame in a hidden staging <video>, then atomically cut over!
+    if (this._canSeamlessSwap()) {
+      this._connectSeamless(prevQuality, this.audioEnabled);
       return;
     }
     this.captureFrozenFrame();
@@ -827,6 +1209,7 @@ class CCTVPlayer {
   }
 
   cleanupConnection(keepPoster = false) {
+    this._cancelStaging(false);
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     clearTimeout(this.startDelayTimer);
@@ -944,7 +1327,7 @@ window.CctvOsd = (() => {
     if (eco && eco.naturalWidth > 0 && eco.naturalHeight > 0) {
       return { el: eco, vw: eco.naturalWidth, vh: eco.naturalHeight, isCover: false };
     }
-    const vid = parent.querySelector("video:not(.hidden)");
+    const vid = parent.querySelector("video:not(.hidden):not(.staging-video)");
     if (vid && vid.videoWidth > 0 && vid.videoHeight > 0 && vid.readyState >= 2) {
       const isCover = parent.classList.contains("mob-card-media");
       return { el: vid, vw: vid.videoWidth, vh: vid.videoHeight, isCover };
