@@ -40,12 +40,16 @@ from archive import (
 from auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
+    flush_dirty_user_seen,
+    get_auth_cache_gen,
     get_current_user,
+    invalidate_auth_cache,
     is_user_online,
     load_user_by_token,
     mark_user_offline,
     prune_revoked_tokens,
     record_user_login,
+    register_auth_invalidation_hook,
     require_admin,
     require_audit_access,
     require_server_stats_access,
@@ -111,11 +115,114 @@ def _get_shared_http_client() -> httpx.AsyncClient:
     global _SHARED_HTTP_CLIENT
     if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=30, max_keepalive_connections=12, keepalive_expiry=30.0),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=24, keepalive_expiry=30.0),
             timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
             follow_redirects=True,
         )
     return _SHARED_HTTP_CLIENT
+
+
+# Lightweight camera stream metadata cache (enabled, has_sub) cleared on any camera/recorder mutation
+_CAM_STREAM_CACHE_TTL_SEC = 15.0
+_CAM_STREAM_CACHE: Dict[int, Tuple[float, int, Optional[Tuple[bool, bool]]]] = {}
+
+# Short-TTL shared snapshot JPEG cache + per-stream singleflight lock
+_SNAPSHOT_CACHE_TTL_SEC = 1.5
+_SNAPSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
+_SNAPSHOT_LOCKS: Dict[str, asyncio.Lock] = {}
+
+# Active WebSocket sessions watched by ONE global background loop (replaces N per-stream DB watchdogs)
+# sid -> (token, uid, camera_id, use_quality, has_sub, revoke_event)
+_WS_SESSION_SEQ = 0
+_ACTIVE_WS_SESSIONS: Dict[int, Tuple[Optional[str], int, int, str, bool, asyncio.Event]] = {}
+_AUTH_INVALIDATE_EVENT: Optional[asyncio.Event] = None
+_AUTH_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _on_auth_cache_invalidated() -> None:
+    _CAM_STREAM_CACHE.clear()
+    _SNAPSHOT_CACHE.clear()
+    loop = _AUTH_EVENT_LOOP
+    ev = _AUTH_INVALIDATE_EVENT
+    if loop is not None and ev is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+
+register_auth_invalidation_hook(_on_auth_cache_invalidated)
+
+
+def _get_camera_stream_meta(camera_id: int) -> Optional[Tuple[bool, bool]]:
+    """Return (enabled, has_sub) for camera_id using a short-TTL cache cleared on mutations."""
+    now_m = time.monotonic()
+    cur_gen = get_auth_cache_gen()
+    cached = _CAM_STREAM_CACHE.get(camera_id)
+    if cached is not None:
+        c_ts, c_gen, c_val = cached
+        if c_gen == cur_gen and (now_m - c_ts) < _CAM_STREAM_CACHE_TTL_SEC:
+            return c_val
+        _CAM_STREAM_CACHE.pop(camera_id, None)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT enabled, rtsp_sub_url FROM cameras WHERE id = ?",
+            (camera_id,),
+        ).fetchone()
+    val: Optional[Tuple[bool, bool]] = (bool(row["enabled"]), bool(row["rtsp_sub_url"])) if row else None
+    if get_auth_cache_gen() == cur_gen:
+        if len(_CAM_STREAM_CACHE) > 2048:
+            _CAM_STREAM_CACHE.clear()
+        _CAM_STREAM_CACHE[camera_id] = (now_m, cur_gen, val)
+    return val
+
+
+def _sweep_active_ws_sessions(
+    snapshot: List[Tuple[int, Tuple[Optional[str], int, int, str, bool, asyncio.Event]]],
+) -> List[asyncio.Event]:
+    """Re-verify all active WebSockets using cached auth/permissions; returns revoke events to fire."""
+    to_revoke: List[asyncio.Event] = []
+    for _sid, (tok, _uid, cam_id, uq, has_sub, rev_ev) in snapshot:
+        if rev_ev.is_set():
+            continue
+        refreshed = load_user_by_token(tok)
+        if not refreshed or not user_can_view_camera(refreshed, cam_id):
+            to_revoke.append(rev_ev)
+            continue
+        if uq == "main" and has_sub:
+            still_hd = refreshed["role"] == "admin" or bool(refreshed.get("allow_hd", 1))
+            if not still_hd:
+                to_revoke.append(rev_ev)
+    return to_revoke
+
+
+async def _ws_revocation_and_presence_loop(auth_ev: asyncio.Event):
+    """Single global watcher for all live WS streams + non-blocking batched user presence flush."""
+    last_flush = time.monotonic()
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(auth_ev.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                pass
+            auth_ev.clear()
+            try:
+                if _ACTIVE_WS_SESSIONS:
+                    snapshot = list(_ACTIVE_WS_SESSIONS.items())
+                    to_revoke = await asyncio.to_thread(_sweep_active_ws_sessions, snapshot)
+                    for rev_ev in to_revoke:
+                        rev_ev.set()
+            except Exception as exc:
+                logger.debug("WS revocation sweep error: %s", exc)
+            now_m = time.monotonic()
+            if now_m - last_flush >= 45.0:
+                last_flush = now_m
+                try:
+                    await asyncio.to_thread(flush_dirty_user_seen)
+                except Exception as exc:
+                    logger.debug("Presence flush error: %s", exc)
+    except asyncio.CancelledError:
+        pass
 
 
 async def _background_housekeeping_loop():
@@ -129,6 +236,11 @@ async def _background_housekeeping_loop():
                 cleanup_old_audit_log()
                 prune_archive_caches()
                 prune_revoked_tokens()
+                now_m = time.monotonic()
+                for k in [k for k, (ts, _) in list(_SNAPSHOT_CACHE.items()) if now_m - ts > _SNAPSHOT_CACHE_TTL_SEC * 4]:
+                    _SNAPSHOT_CACHE.pop(k, None)
+                if len(_SNAPSHOT_LOCKS) > 256:
+                    _SNAPSHOT_LOCKS.clear()
                 now = time.time()
                 cutoff = now - _LOGIN_WINDOW_SEC
                 for store in (_LOGIN_FAILURES_IP_USER, _LOGIN_FAILURES_IP):
@@ -146,21 +258,33 @@ async def _background_housekeeping_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _AUTH_INVALIDATE_EVENT, _AUTH_EVENT_LOOP
     init_db()
     cleanup_expired_export_jobs(force_all=True)
     cleanup_old_event_cache()
     cleanup_old_audit_log()
+    _AUTH_EVENT_LOOP = asyncio.get_running_loop()
+    _AUTH_INVALIDATE_EVENT = asyncio.Event()
     # Sync streams to go2rtc in background with retries on startup
     asyncio.create_task(sync_all_streams(retries=15))
     asyncio.create_task(_probe_unknown_recorders_bg())
+    ws_watcher_task = asyncio.create_task(_ws_revocation_and_presence_loop(_AUTH_INVALIDATE_EVENT))
     janitor_task = asyncio.create_task(_background_housekeeping_loop())
     try:
         yield
     finally:
+        ws_watcher_task.cancel()
         janitor_task.cancel()
+        for task in (ws_watcher_task, janitor_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        _AUTH_INVALIDATE_EVENT = None
+        _AUTH_EVENT_LOOP = None
         try:
-            await janitor_task
-        except asyncio.CancelledError:
+            await asyncio.to_thread(flush_dirty_user_seen)
+        except Exception:
             pass
         cleanup_expired_export_jobs(force_all=True)
         global _SHARED_HTTP_CLIENT
@@ -1097,6 +1221,7 @@ def change_password(body: ChangePasswordRequest, request: Request, response: Res
             "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
             (new_hash, next_tv, user["id"]),
         )
+    invalidate_auth_cache()
     _clear_login_failures(client_ip, rl_key)
     record_audit_event("password_change", user_id=user["id"], username=user["username"], ip=client_ip)
     # Re-issue session cookie for current browser while invalidating all other sessions
@@ -1583,7 +1708,7 @@ async def get_system_metrics(_=Depends(require_server_stats_access)):
 
 
 _MAX_WS_PER_USER = max(4, int(os.environ.get("MAX_WS_PER_USER", "64")))
-_MAX_WS_TOTAL = max(16, int(os.environ.get("MAX_WS_TOTAL", "256")))
+_MAX_WS_TOTAL = max(16, int(os.environ.get("MAX_WS_TOTAL", "600")))
 _ACTIVE_WS_PER_USER: Dict[int, int] = {}
 
 
@@ -1606,17 +1731,14 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         await websocket.close(code=4403, reason="Forbidden")
         return
 
-    with get_db() as conn:
-        cam = conn.execute(
-            "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE id = ? AND enabled = 1",
-            (camera_id,),
-        ).fetchone()
-    if not cam:
+    cam_meta = _get_camera_stream_meta(camera_id)
+    if not cam_meta or not cam_meta[0]:
         await websocket.close(code=4404, reason="Camera not found")
         return
+    has_sub = cam_meta[1]
 
     uid = int(user["id"])
-    global _ACTIVE_WS_STREAMS
+    global _ACTIVE_WS_STREAMS, _WS_SESSION_SEQ
     if _ACTIVE_WS_STREAMS >= _MAX_WS_TOTAL or _ACTIVE_WS_PER_USER.get(uid, 0) >= _MAX_WS_PER_USER:
         await websocket.close(code=4429, reason="Too many active streams")
         return
@@ -1624,13 +1746,17 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     # Enforce allow_hd permission on server side
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
     effective_quality = quality if can_hd else "sub"
-    use_quality = "sub" if (effective_quality == "sub" and cam["rtsp_sub_url"]) else "main"
+    use_quality = "sub" if (effective_quality == "sub" and has_sub) else "main"
     sname = stream_name_for(camera_id, use_quality)
     upstream_url = go2rtc_ws_url(sname)
 
     await websocket.accept()
     _ACTIVE_WS_STREAMS += 1
     _ACTIVE_WS_PER_USER[uid] = _ACTIVE_WS_PER_USER.get(uid, 0) + 1
+    _WS_SESSION_SEQ += 1
+    sid = _WS_SESSION_SEQ
+    revoke_ev = asyncio.Event()
+    _ACTIVE_WS_SESSIONS[sid] = (token, uid, camera_id, use_quality, has_sub, revoke_ev)
     touch_user_seen(uid)
     last_ws_touch = time.monotonic()
     revoked_close = False
@@ -1639,6 +1765,8 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         async with websockets.connect(
             upstream_url,
             max_size=16 * 1024 * 1024,
+            max_queue=32,
+            compression=None,
             open_timeout=8.0,
             ping_interval=20.0,
             ping_timeout=10.0,
@@ -1672,27 +1800,12 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                 except Exception:
                     pass
 
-            async def session_watchdog():
-                nonlocal revoked_close
-                try:
-                    while True:
-                        await asyncio.sleep(15.0)
-                        refreshed = load_user_by_token(token)
-                        if not refreshed or not user_can_view_camera(refreshed, camera_id):
-                            revoked_close = True
-                            return
-                        if use_quality == "main" and cam["rtsp_sub_url"]:
-                            still_hd = refreshed["role"] == "admin" or bool(refreshed.get("allow_hd", 1))
-                            if not still_hd:
-                                revoked_close = True
-                                return
-                except asyncio.CancelledError:
-                    pass
-
             t1 = asyncio.create_task(client_to_upstream())
             t2 = asyncio.create_task(upstream_to_client())
-            t3 = asyncio.create_task(session_watchdog())
+            t3 = asyncio.create_task(revoke_ev.wait())
             done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
+            if revoke_ev.is_set():
+                revoked_close = True
             for p in pending:
                 p.cancel()
             if pending:
@@ -1700,6 +1813,7 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     except Exception as exc:
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
+        _ACTIVE_WS_SESSIONS.pop(sid, None)
         _ACTIVE_WS_STREAMS = max(0, _ACTIVE_WS_STREAMS - 1)
         cur_u = _ACTIVE_WS_PER_USER.get(uid, 0) - 1
         if cur_u <= 0:
@@ -1719,22 +1833,45 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
 async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), user=Depends(get_current_user)):
     if not user_can_view_camera(user, camera_id):
         raise HTTPException(status_code=403, detail="Нет доступа к камере")
-    with get_db() as conn:
-        cam = conn.execute("SELECT rtsp_sub_url FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+    cam_meta = _get_camera_stream_meta(camera_id)
+    has_sub = bool(cam_meta and cam_meta[1])
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
     effective_quality = quality if can_hd else "sub"
-    use_quality = "sub" if (effective_quality == "sub" and cam and cam["rtsp_sub_url"]) else "main"
+    use_quality = "sub" if (effective_quality == "sub" and has_sub) else "main"
     sname = stream_name_for(camera_id, use_quality)
-    try:
-        client = _get_shared_http_client()
-        r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname}, timeout=8.0)
-        if r.status_code != 200:
-            raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
-        return Response(content=r.content, media_type="image/jpeg")
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=502, detail="go2rtc недоступен")
+
+    now_m = time.monotonic()
+    cached = _SNAPSHOT_CACHE.get(sname)
+    if cached is not None and (now_m - cached[0]) < _SNAPSHOT_CACHE_TTL_SEC:
+        return Response(content=cached[1], media_type="image/jpeg")
+
+    lock = _SNAPSHOT_LOCKS.get(sname)
+    if lock is None:
+        if len(_SNAPSHOT_LOCKS) > 256:
+            _SNAPSHOT_LOCKS.clear()
+        lock = asyncio.Lock()
+        _SNAPSHOT_LOCKS[sname] = lock
+
+    async with lock:
+        now_m = time.monotonic()
+        cached = _SNAPSHOT_CACHE.get(sname)
+        if cached is not None and (now_m - cached[0]) < _SNAPSHOT_CACHE_TTL_SEC:
+            return Response(content=cached[1], media_type="image/jpeg")
+        try:
+            client = _get_shared_http_client()
+            r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname}, timeout=8.0)
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
+            jpg = r.content
+            if len(_SNAPSHOT_CACHE) >= 128:
+                oldest_k = min(_SNAPSHOT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _SNAPSHOT_CACHE.pop(oldest_k, None)
+            _SNAPSHOT_CACHE[sname] = (time.monotonic(), jpg)
+            return Response(content=jpg, media_type="image/jpeg")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=502, detail="go2rtc недоступен")
 
 
 # ---------- Direct NVR Archive Endpoints (No Server Recording, No Deletion) ----------
@@ -2582,6 +2719,7 @@ async def update_recorder(
 
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
 
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event("recorder_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"rec#{recorder_id} ({clean_host})")
     return _sanitize_recorder(dict(rec))
@@ -2593,6 +2731,7 @@ async def delete_recorder(recorder_id: int, request: Request, current_admin=Depe
         cur = conn.execute("DELETE FROM recorders WHERE id = ?", (recorder_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Регистратор не найден")
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event("recorder_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"rec#{recorder_id}")
     return {"ok": True}
@@ -2670,6 +2809,7 @@ async def generate_channels(recorder_id: int, body: GenerateChannelsRequest, _=D
             )
             created += 1
 
+    invalidate_auth_cache()
     await sync_all_streams()
     return {"ok": True, "created": created, "updated": updated}
 
@@ -3085,6 +3225,7 @@ async def auto_detect_channels(
                 )
                 deleted += int(cur.rowcount or 0)
 
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event(
         "recorder_sync_channels",
@@ -3184,6 +3325,7 @@ async def admin_create_camera(body: CameraIn, request: Request, current_admin=De
             ),
         )
         cam = conn.execute("SELECT * FROM cameras WHERE id = ?", (cur.lastrowid,)).fetchone()
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event("camera_create", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=body.name.strip())
     return _sanitize_camera(dict(cam))
@@ -3253,6 +3395,7 @@ async def admin_update_camera(camera_id: int, body: CameraIn, request: Request, 
             ),
         )
         cam = conn.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event("camera_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"cam#{camera_id} ({body.name.strip()})")
     return _sanitize_camera(dict(cam))
@@ -3279,6 +3422,7 @@ async def admin_delete_camera(camera_id: int, request: Request, current_admin=De
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Камера не найдена")
         cname = row["name"] if row else f"cam#{camera_id}"
+    invalidate_auth_cache()
     await sync_all_streams()
     record_audit_event("camera_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"cam#{camera_id} ({cname})")
     return {"ok": True}
@@ -3415,6 +3559,7 @@ def admin_update_role(role_id: int, body: RoleIn, request: Request, current_admi
                 "INSERT OR IGNORE INTO role_camera_permissions (role_id, camera_id, allow_archive, allow_download) VALUES (?, ?, ?, ?)",
                 (role_id, cid, 1 if cid in arch_set else 0, 1 if cid in dl_set else 0),
             )
+    invalidate_auth_cache()
     record_audit_event("role_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"role#{role_id} ({body.name.strip()})")
     return {"ok": True}
 
@@ -3427,6 +3572,7 @@ def admin_delete_role(role_id: int, request: Request, current_admin=Depends(requ
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Роль не найдена")
         rname = row["name"] if row else f"role#{role_id}"
+    invalidate_auth_cache()
     record_audit_event("role_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"role#{role_id} ({rname})")
     return {"ok": True}
 
@@ -3607,6 +3753,7 @@ def admin_update_user(user_id: int, body: UserUpdate, request: Request, current_
         target_uname = user["username"]
     if should_revoke:
         mark_user_offline(user_id)
+    invalidate_auth_cache()
     record_audit_event("user_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=target_uname, detail="revoked_sessions" if should_revoke else "")
     return {"ok": True}
 
@@ -3640,6 +3787,7 @@ def admin_delete_user(user_id: int, request: Request, current_admin=Depends(requ
             raise HTTPException(status_code=404, detail="Пользователь не найден")
         uname = row["username"] if row else f"user#{user_id}"
     mark_user_offline(user_id)
+    invalidate_auth_cache()
     record_audit_event("user_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=uname)
     return {"ok": True}
 
@@ -4150,6 +4298,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                 ),
             )
 
+    invalidate_auth_cache()
     await sync_all_streams()
     return {
         "ok": True,

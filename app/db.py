@@ -234,6 +234,8 @@ def get_db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 15000;")
+    conn.execute("PRAGMA cache_size = -8000;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
     try:
         yield conn
         conn.commit()

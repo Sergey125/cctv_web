@@ -6,7 +6,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from fastapi import Cookie, Depends, HTTPException, status
 
@@ -20,9 +20,40 @@ _SEEN_DB_INTERVAL_SEC = 60.0
 _USER_LAST_SEEN: Dict[int, float] = {}
 _USER_LAST_DB_SEEN: Dict[int, float] = {}
 _USER_LOGGED_OUT: Dict[int, float] = {}
+_DIRTY_SEEN_UIDS: Set[int] = set()
+
 # Exact revoked session tokens (sha256(token) -> exp_unix) so logout invalidates the cookie
 # immediately on the server without kicking the user's other logged-in devices.
 _REVOKED_TOKENS: Dict[str, int] = {}
+
+# Event-driven in-memory auth & camera permission caches (eliminates synchronous SQLite load
+# across hundreds of concurrent WebSocket streams while keeping instant revocation on mutation).
+_AUTH_CACHE_TTL_SEC = 12.0
+_AUTH_CACHE_GEN = 0
+_TOKEN_USER_CACHE: Dict[str, Tuple[float, int, int, Dict[str, Any]]] = {}
+_CAM_VIEW_CACHE: Dict[Tuple[int, int, str, Optional[int]], Tuple[float, int, bool]] = {}
+_INVALIDATION_HOOKS: List[Callable[[], None]] = []
+
+
+def register_auth_invalidation_hook(cb: Callable[[], None]) -> None:
+    if cb not in _INVALIDATION_HOOKS:
+        _INVALIDATION_HOOKS.append(cb)
+
+
+def get_auth_cache_gen() -> int:
+    return _AUTH_CACHE_GEN
+
+
+def invalidate_auth_cache() -> None:
+    global _AUTH_CACHE_GEN
+    _AUTH_CACHE_GEN += 1
+    _TOKEN_USER_CACHE.clear()
+    _CAM_VIEW_CACHE.clear()
+    for cb in list(_INVALIDATION_HOOKS):
+        try:
+            cb()
+        except Exception:
+            pass
 
 
 def revoke_single_token(token: Optional[str]) -> None:
@@ -39,6 +70,7 @@ def revoke_single_token(token: Optional[str]) -> None:
     _REVOKED_TOKENS[tok_hash] = exp_i
     if len(_REVOKED_TOKENS) > 4096:
         prune_revoked_tokens()
+    invalidate_auth_cache()
 
 
 def prune_revoked_tokens() -> None:
@@ -48,17 +80,35 @@ def prune_revoked_tokens() -> None:
 
 
 def touch_user_seen(user_id: int) -> None:
+    """O(1) non-blocking presence update; batched to SQLite off the event loop by flush_dirty_user_seen."""
     uid = int(user_id)
     now = time.time()
     _USER_LAST_SEEN[uid] = now
     _USER_LOGGED_OUT.pop(uid, None)
     if now - _USER_LAST_DB_SEEN.get(uid, 0.0) >= _SEEN_DB_INTERVAL_SEC:
         _USER_LAST_DB_SEEN[uid] = now
-        try:
-            with get_db() as conn:
-                conn.execute("UPDATE users SET last_seen_at = datetime('now') WHERE id = ?", (uid,))
-        except Exception:
-            pass
+        _DIRTY_SEEN_UIDS.add(uid)
+
+
+def flush_dirty_user_seen() -> int:
+    """Batch-persist dirty last_seen_at timestamps in one single SQLite transaction."""
+    if not _DIRTY_SEEN_UIDS:
+        return 0
+    batch = set(_DIRTY_SEEN_UIDS)
+    _DIRTY_SEEN_UIDS.difference_update(batch)
+    uids = list(batch)
+    if not uids:
+        return 0
+    try:
+        placeholders = ",".join("?" for _ in uids)
+        with get_db() as conn:
+            conn.execute(
+                f"UPDATE users SET last_seen_at = datetime('now') WHERE id IN ({placeholders})",
+                uids,
+            )
+        return len(uids)
+    except Exception:
+        return 0
 
 
 def record_user_login(user_id: int) -> None:
@@ -116,6 +166,7 @@ def revoke_user_sessions(user_id: int) -> None:
             )
     except Exception:
         pass
+    invalidate_auth_cache()
 
 
 def create_session_token(
@@ -206,11 +257,30 @@ def verify_session_token(token: Optional[str]) -> Optional[int]:
 
 
 def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not token or "." not in token:
+        return None
+    tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    rev_exp = _REVOKED_TOKENS.get(tok_hash)
+    now_wall = int(time.time())
+    if rev_exp is not None:
+        if rev_exp > now_wall:
+            return None
+        _REVOKED_TOKENS.pop(tok_hash, None)
+
+    now_m = time.monotonic()
+    cached = _TOKEN_USER_CACHE.get(tok_hash)
+    if cached is not None:
+        c_ts, c_gen, c_exp, c_user = cached
+        if c_gen == _AUTH_CACHE_GEN and (now_m - c_ts) < _AUTH_CACHE_TTL_SEC and now_wall <= c_exp:
+            return dict(c_user)
+        _TOKEN_USER_CACHE.pop(tok_hash, None)
+
     payload = _verify_session_payload(token)
     if payload is None:
         return None
     uid = payload["uid"]
     token_pw = payload.get("pw")
+    gen_at_read = _AUTH_CACHE_GEN
     with get_db() as conn:
         row = conn.execute(
             """
@@ -244,6 +314,7 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         if tok_tv != cur_tv:
             return None
         # Enforce updated session TTL dynamically on sessions issued with 'iat'
+        eff_exp = int(payload.get("exp", now_wall + 60))
         tok_iat = payload.get("iat")
         if tok_iat is not None:
             if user["role"] != "admin" and user.get("custom_role_id"):
@@ -256,8 +327,10 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             else:
                 eff_mins = int(user.get("session_ttl_minutes") if user.get("session_ttl_minutes") is not None else 10080)
             eff_ttl_sec = 60 * 60 * 24 * 365 if eff_mins <= 0 else max(60, eff_mins * 60)
-            if int(tok_iat) + eff_ttl_sec < int(time.time()):
+            dyn_exp = int(tok_iat) + eff_ttl_sec
+            if dyn_exp < now_wall:
                 return None
+            eff_exp = min(eff_exp, dyn_exp)
         # Compute effective feature permissions
         if user["role"] == "admin":
             user["allow_hd"] = 1
@@ -310,6 +383,10 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
             "role_session_ttl_minutes",
         ):
             user.pop(k, None)
+        if gen_at_read == _AUTH_CACHE_GEN:
+            if len(_TOKEN_USER_CACHE) > 2048:
+                _TOKEN_USER_CACHE.clear()
+            _TOKEN_USER_CACHE[tok_hash] = (now_m, gen_at_read, eff_exp, dict(user))
         return user
 
 
@@ -348,24 +425,45 @@ def require_server_stats_access(user: Dict[str, Any] = Depends(get_current_user)
 
 
 def user_can_view_camera(user: Dict[str, Any], camera_id: int) -> bool:
+    uid = int(user["id"])
+    role = str(user.get("role") or "user")
+    crid = user.get("custom_role_id")
+    cache_key = (uid, int(camera_id), role, int(crid) if crid is not None else None)
+    now_m = time.monotonic()
+    cached = _CAM_VIEW_CACHE.get(cache_key)
+    if cached is not None:
+        c_ts, c_gen, c_allowed = cached
+        if c_gen == _AUTH_CACHE_GEN and (now_m - c_ts) < _AUTH_CACHE_TTL_SEC:
+            return c_allowed
+        _CAM_VIEW_CACHE.pop(cache_key, None)
+
+    gen_at_read = _AUTH_CACHE_GEN
+    allowed = False
     with get_db() as conn:
         cam = conn.execute("SELECT id, enabled FROM cameras WHERE id = ?", (camera_id,)).fetchone()
-        if not cam or not cam["enabled"]:
-            return False
-        if user["role"] == "admin":
-            return True
-        if user.get("custom_role_id"):
-            rperm = conn.execute(
-                "SELECT 1 FROM role_camera_permissions WHERE role_id = ? AND camera_id = ?",
-                (user["custom_role_id"], camera_id),
-            ).fetchone()
-            if rperm is not None:
-                return True
-        perm = conn.execute(
-            "SELECT 1 FROM user_camera_permissions WHERE user_id = ? AND camera_id = ?",
-            (user["id"], camera_id),
-        ).fetchone()
-        return perm is not None
+        if cam and cam["enabled"]:
+            if role == "admin":
+                allowed = True
+            else:
+                if crid:
+                    rperm = conn.execute(
+                        "SELECT 1 FROM role_camera_permissions WHERE role_id = ? AND camera_id = ?",
+                        (crid, camera_id),
+                    ).fetchone()
+                    if rperm is not None:
+                        allowed = True
+                if not allowed:
+                    perm = conn.execute(
+                        "SELECT 1 FROM user_camera_permissions WHERE user_id = ? AND camera_id = ?",
+                        (uid, camera_id),
+                    ).fetchone()
+                    allowed = perm is not None
+
+    if gen_at_read == _AUTH_CACHE_GEN:
+        if len(_CAM_VIEW_CACHE) > 8192:
+            _CAM_VIEW_CACHE.clear()
+        _CAM_VIEW_CACHE[cache_key] = (now_m, gen_at_read, allowed)
+    return allowed
 
 
 def user_can_archive_camera(user: Dict[str, Any], camera_id: int) -> bool:
