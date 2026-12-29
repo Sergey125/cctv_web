@@ -3080,15 +3080,6 @@ video.staging-video {
   pointer-events: none;
 }
 
-/* Touch devices: show camera hover controls when a cell is tapped/selected */
-@media (hover: none) {
-  .grid-cell.selected .cell-hover-bar {
-    opacity: 1;
-    transform: translateY(0);
-    pointer-events: auto;
-  }
-}
-
 /* ===== Frigate-Style Mobile Experience (Live, Focus Viewer, Archive, Admin) ===== */
 @media (max-width: 760px), (max-height: 500px) and (pointer: coarse) {
   /* Prevent iOS Safari zoom on input focus */
