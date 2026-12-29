@@ -137,9 +137,11 @@ def _get_shared_http_client() -> httpx.AsyncClient:
 _CAM_STREAM_CACHE_TTL_SEC = 15.0
 _CAM_STREAM_CACHE: Dict[int, Tuple[float, int, Optional[Tuple[bool, bool]]]] = {}
 
-# Short-TTL shared snapshot JPEG cache + per-stream singleflight lock
-_SNAPSHOT_CACHE_TTL_SEC = 1.5
+# Short-TTL shared snapshot JPEG cache + per-stream singleflight lock + short failure cache
+_SNAPSHOT_CACHE_TTL_SEC = 2.0
+_SNAPSHOT_FAIL_TTL_SEC = 4.0
 _SNAPSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
+_SNAPSHOT_FAIL_CACHE: Dict[str, float] = {}
 _SNAPSHOT_LOCKS: Dict[str, asyncio.Lock] = {}
 
 # Active WebSocket sessions watched by ONE global background loop (replaces N per-stream DB watchdogs)
@@ -162,6 +164,7 @@ def _active_ws_counts_by_jti() -> Dict[str, int]:
 def _on_auth_cache_invalidated() -> None:
     _CAM_STREAM_CACHE.clear()
     _SNAPSHOT_CACHE.clear()
+    _SNAPSHOT_FAIL_CACHE.clear()
     loop = _AUTH_EVENT_LOOP
     ev = _AUTH_INVALIDATE_EVENT
     if loop is not None and ev is not None and not loop.is_closed():
@@ -260,6 +263,8 @@ async def _background_housekeeping_loop():
                 now_m = time.monotonic()
                 for k in [k for k, (ts, _) in list(_SNAPSHOT_CACHE.items()) if now_m - ts > _SNAPSHOT_CACHE_TTL_SEC * 4]:
                     _SNAPSHOT_CACHE.pop(k, None)
+                for k in [k for k, ts in list(_SNAPSHOT_FAIL_CACHE.items()) if now_m - ts > _SNAPSHOT_FAIL_TTL_SEC * 2]:
+                    _SNAPSHOT_FAIL_CACHE.pop(k, None)
                 if len(_SNAPSHOT_LOCKS) > 256:
                     _SNAPSHOT_LOCKS.clear()
                 now = time.time()
@@ -2014,10 +2019,12 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
 
 @app.get("/api/snapshot/{camera_id}")
 async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), user=Depends(get_current_user)):
+    cam_meta = _get_camera_stream_meta(camera_id)
+    if not cam_meta or not cam_meta[0]:
+        raise HTTPException(status_code=404, detail="Камера отключена или удалена")
     if not user_can_view_camera(user, camera_id):
         raise HTTPException(status_code=403, detail="Нет доступа к камере")
-    cam_meta = _get_camera_stream_meta(camera_id)
-    has_sub = bool(cam_meta and cam_meta[1])
+    has_sub = bool(cam_meta[1])
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
     effective_quality = quality if can_hd else "sub"
     use_quality = "sub" if (effective_quality == "sub" and has_sub) else "main"
@@ -2027,6 +2034,9 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
     cached = _SNAPSHOT_CACHE.get(sname)
     if cached is not None and (now_m - cached[0]) < _SNAPSHOT_CACHE_TTL_SEC:
         return Response(content=cached[1], media_type="image/jpeg")
+    fail_ts = _SNAPSHOT_FAIL_CACHE.get(sname)
+    if fail_ts is not None and (now_m - fail_ts) < _SNAPSHOT_FAIL_TTL_SEC:
+        raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
 
     lock = _SNAPSHOT_LOCKS.get(sname)
     if lock is None:
@@ -2040,12 +2050,18 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
         cached = _SNAPSHOT_CACHE.get(sname)
         if cached is not None and (now_m - cached[0]) < _SNAPSHOT_CACHE_TTL_SEC:
             return Response(content=cached[1], media_type="image/jpeg")
+        fail_ts = _SNAPSHOT_FAIL_CACHE.get(sname)
+        if fail_ts is not None and (now_m - fail_ts) < _SNAPSHOT_FAIL_TTL_SEC:
+            raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
         try:
             client = _get_shared_http_client()
-            r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname}, timeout=8.0)
-            if r.status_code != 200:
+            r = await client.get(f"{GO2RTC_URL}/api/frame.jpeg", params={"src": sname}, timeout=12.0)
+            jpg = r.content if r.status_code == 200 else b""
+            # go2rtc can return HTTP 200 with 0 bytes on dead/404 RTSP streams — validate real JPEG SOI
+            if len(jpg) < 128 or jpg[:2] != b"\xff\xd8":
+                _SNAPSHOT_FAIL_CACHE[sname] = time.monotonic()
                 raise HTTPException(status_code=502, detail="Не удалось получить кадр с камеры")
-            jpg = r.content
+            _SNAPSHOT_FAIL_CACHE.pop(sname, None)
             if len(_SNAPSHOT_CACHE) >= 128:
                 oldest_k = min(_SNAPSHOT_CACHE.items(), key=lambda kv: kv[1][0])[0]
                 _SNAPSHOT_CACHE.pop(oldest_k, None)
@@ -2054,6 +2070,7 @@ async def proxy_snapshot(camera_id: int, quality: str = Query(default="sub"), us
         except HTTPException:
             raise
         except Exception:
+            _SNAPSHOT_FAIL_CACHE[sname] = time.monotonic()
             raise HTTPException(status_code=502, detail="go2rtc недоступен")
 
 
@@ -2909,14 +2926,82 @@ async def update_recorder(
     return _sanitize_recorder(dict(rec))
 
 
+def _prune_deleted_cameras_from_layouts(conn, deleted_ids) -> None:
+    """Remove deleted camera IDs from all saved user_layouts (slots_json & views_json)."""
+    del_set = {int(cid) for cid in deleted_ids if cid is not None}
+    if not del_set:
+        return
+
+    def _clean_slots(slots_list):
+        if not isinstance(slots_list, list):
+            return slots_list, False
+        changed = False
+        out = []
+        for s in slots_list:
+            if isinstance(s, dict) and s.get("cameraId") is not None:
+                try:
+                    if int(s["cameraId"]) in del_set:
+                        out.append(None)
+                        changed = True
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            out.append(s)
+        return out, changed
+
+    rows = conn.execute("SELECT user_id, slots_json, views_json FROM user_layouts").fetchall()
+    for r in rows:
+        dirty = False
+        try:
+            slots = json.loads(r["slots_json"] or "[]")
+        except Exception:
+            slots = []
+        new_slots, s_chg = _clean_slots(slots)
+        if s_chg:
+            dirty = True
+
+        try:
+            views = json.loads(r["views_json"] or "{}")
+        except Exception:
+            views = {}
+        new_views = views
+        if isinstance(views, dict):
+            cleaned_views = {}
+            for vk, vv in views.items():
+                if isinstance(vv, dict) and isinstance(vv.get("slots"), list):
+                    vs, v_chg = _clean_slots(vv["slots"])
+                    if v_chg:
+                        dirty = True
+                        vv = dict(vv)
+                        vv["slots"] = vs
+                cleaned_views[vk] = vv
+            new_views = cleaned_views
+
+        if dirty:
+            conn.execute(
+                "UPDATE user_layouts SET slots_json = ?, views_json = ?, updated_at = datetime('now') WHERE user_id = ?",
+                (
+                    json.dumps(new_slots, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(new_views, ensure_ascii=False, separators=(",", ":")),
+                    r["user_id"],
+                ),
+            )
+
+
 @app.delete("/api/admin/recorders/{recorder_id}")
 async def delete_recorder(recorder_id: int, request: Request, current_admin=Depends(require_admin)):
     with get_db() as conn:
+        cam_ids = [
+            int(r["id"])
+            for r in conn.execute("SELECT id FROM cameras WHERE recorder_id = ?", (recorder_id,)).fetchall()
+        ]
         cur = conn.execute("DELETE FROM recorders WHERE id = ?", (recorder_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Регистратор не найден")
+        _prune_deleted_cameras_from_layouts(conn, cam_ids)
     invalidate_auth_cache()
-    stream_hub_manager.close_all_hubs()
+    for cid in cam_ids:
+        stream_hub_manager.close_camera_hubs(cid)
     await sync_all_streams()
     record_audit_event("recorder_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"rec#{recorder_id}")
     return {"ok": True}
@@ -2937,12 +3022,16 @@ async def generate_channels(recorder_id: int, body: GenerateChannelsRequest, _=D
             ).fetchall()
         }
 
+        removed_cam_ids: List[int] = []
         if body.replace_existing:
             # Remove only channels outside the new range, preserving names/IDs/permissions of kept channels
             for ch, cid in list(existing_map.items()):
                 if ch not in target_channels:
                     conn.execute("DELETE FROM cameras WHERE id = ?", (cid,))
+                    removed_cam_ids.append(int(cid))
                     del existing_map[ch]
+            if removed_cam_ids:
+                _prune_deleted_cameras_from_layouts(conn, removed_cam_ids)
 
         rec_pass = decrypt_secret(rec["password"])
         created = 0
@@ -3332,8 +3421,17 @@ async def auto_detect_channels(
     renamed = 0
     deleted = 0
     removable_ids = {item["id"] for item in to_remove}
+    touched_hub_cam_ids: List[int] = []
+    deleted_cam_ids: List[int] = []
 
     with get_db() as conn:
+        existing_urls_by_id = {
+            int(r["id"]): (decrypt_secret(r["rtsp_url"]), decrypt_secret(r["rtsp_sub_url"]))
+            for r in conn.execute(
+                "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE recorder_id = ?",
+                (recorder_id,),
+            ).fetchall()
+        }
         for ch in detected:
             main_u = _validate_camera_stream_url(
                 build_rtsp_url(
@@ -3372,19 +3470,24 @@ async def auto_detect_channels(
                     and nvr_name != cur_name
                     and (refresh_names or _default_name_re.match(cur_name.strip()))
                 )
+                prev_main, prev_sub = existing_urls_by_id.get(int(cam_id), ("", ""))
+                urls_changed = (prev_main != main_u) or (prev_sub != sub_u)
                 if should_rename:
                     conn.execute(
                         "UPDATE cameras SET name = ?, rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
                         (nvr_name, encrypt_secret(main_u), encrypt_secret(sub_u), cam_id),
                     )
                     renamed += 1
-                else:
-                    # Preserve custom camera name, permissions, and aliases — only refresh RTSP URLs
+                    updated += 1
+                elif urls_changed:
+                    # Preserve custom camera name, permissions, and aliases — only refresh changed RTSP URLs
                     conn.execute(
                         "UPDATE cameras SET rtsp_url = ?, rtsp_sub_url = ? WHERE id = ?",
                         (encrypt_secret(main_u), encrypt_secret(sub_u), cam_id),
                     )
-                updated += 1
+                    updated += 1
+                if urls_changed:
+                    touched_hub_cam_ids.append(int(cam_id))
                 continue
             cname = devline_names.get(ch, f"Канал {ch}")
             conn.execute(
@@ -3408,11 +3511,16 @@ async def auto_detect_channels(
                     "DELETE FROM cameras WHERE id = ? AND recorder_id = ?",
                     (int(cid), recorder_id),
                 )
-                deleted += int(cur.rowcount or 0)
+                if cur.rowcount:
+                    deleted += int(cur.rowcount)
+                    deleted_cam_ids.append(int(cid))
+                    touched_hub_cam_ids.append(int(cid))
+            if deleted_cam_ids:
+                _prune_deleted_cameras_from_layouts(conn, deleted_cam_ids)
 
     invalidate_auth_cache()
-    if deleted or updated:
-        stream_hub_manager.close_all_hubs()
+    for cid in touched_hub_cam_ids:
+        stream_hub_manager.close_camera_hubs(cid)
     await sync_all_streams()
     record_audit_event(
         "recorder_sync_channels",
@@ -3609,6 +3717,7 @@ async def admin_delete_camera(camera_id: int, request: Request, current_admin=De
         cur = conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Камера не найдена")
+        _prune_deleted_cameras_from_layouts(conn, [camera_id])
         cname = row["name"] if row else f"cam#{camera_id}"
     invalidate_auth_cache()
     stream_hub_manager.close_camera_hubs(camera_id)
@@ -3619,6 +3728,8 @@ async def admin_delete_camera(camera_id: int, request: Request, current_admin=De
 
 @app.post("/api/admin/sync")
 async def admin_sync_streams(request: Request, current_admin=Depends(require_admin)):
+    invalidate_auth_cache()
+    stream_hub_manager.close_all_hubs()
     await sync_all_streams(force=True)
     record_audit_event("streams_sync", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request))
     return {"ok": True}
@@ -4038,6 +4149,7 @@ def admin_delete_user(user_id: int, request: Request, current_admin=Depends(requ
             raise HTTPException(status_code=404, detail="Пользователь не найден")
         uname = row["username"] if row else f"user#{user_id}"
     mark_user_offline(user_id)
+    mark_user_sessions_revoked_in_db(user_id)
     invalidate_auth_cache()
     record_audit_event("user_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=uname)
     return {"ok": True}

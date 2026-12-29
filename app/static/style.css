@@ -670,6 +670,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   text-align: center;
   padding: 8px;
   pointer-events: none;
+  z-index: 3;
 }
 .cell-overlay.lite-badge {
   inset: auto 8px 8px auto;
@@ -769,6 +770,9 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 12p
   background: #000;
   pointer-events: none;
   z-index: 1;
+}
+.eco-snap-img.hidden {
+  display: none !important;
 }
 .mob-cam-card .eco-snap-img {
   object-fit: cover;

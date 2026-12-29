@@ -565,6 +565,13 @@ def list_user_sessions(
             except Exception:
                 pass
 
+        sort_ts = mem_ts if mem_ts is not None else 0.0
+        if sort_ts <= 0.0 and last_seen_str:
+            try:
+                sort_ts = datetime.strptime(last_seen_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+            except Exception:
+                sort_ts = 0.0
+
         out.append(
             {
                 "jti": jti,
@@ -578,9 +585,12 @@ def list_user_sessions(
                 "is_current": bool(current_jti and jti == current_jti),
                 "is_online": is_on,
                 "active_streams": active_streams,
+                "_sort_ts": sort_ts,
             }
         )
-    out.sort(key=lambda s: (0 if s["is_current"] else 1, 0 if s["is_online"] else 1, -(1 if s["last_seen_at"] else 0)))
+    out.sort(key=lambda s: (0 if s["is_current"] else 1, 0 if s["is_online"] else 1, -float(s["_sort_ts"])))
+    for s in out:
+        s.pop("_sort_ts", None)
     return out
 
 

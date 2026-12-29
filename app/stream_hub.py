@@ -162,6 +162,7 @@ class _StreamHub:
 
         self.subscribers: Set[asyncio.Queue] = set()
         self.idle_since: Optional[float] = None
+        self.last_data_at: float = time.monotonic()
         self.closed: bool = False
         self._task: Optional[asyncio.Task] = None
 
@@ -259,12 +260,18 @@ class _StreamHub:
                     try:
                         msg = await asyncio.wait_for(upstream.recv(), timeout=recv_timeout)
                     except asyncio.TimeoutError:
+                        now_m = time.monotonic()
+                        if (now_m - self.last_data_at) >= 22.0:
+                            # Upstream stopped delivering frames (even if idle) -> drop stale hub
+                            break
                         if not self.subscribers and self.idle_since is not None:
-                            if (time.monotonic() - self.idle_since) >= self.warm_ttl:
+                            if (now_m - self.idle_since) >= self.warm_ttl:
                                 break
                             continue
                         # Active viewers received nothing for 20s -> tear down stalled upstream
                         break
+
+                    self.last_data_at = time.monotonic()
 
                     if isinstance(msg, str):
                         try:
@@ -286,8 +293,9 @@ class _StreamHub:
                     if self.init_chunk is None and is_fmp4_init_chunk(msg):
                         self.init_chunk = msg
                         self.video_track_id = parse_fmp4_video_track_id(msg)
-                        self._broadcast(msg)
-                        continue
+                        if b"moof" not in msg:
+                            self._broadcast(msg)
+                            continue
 
                     if is_fmp4_video_keyframe(msg, self.video_track_id):
                         self.gop_chunks = [msg]

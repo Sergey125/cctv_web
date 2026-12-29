@@ -1057,7 +1057,8 @@
     if (state.gridSize === 1) return false; // 1x1 single camera is ALWAYS live
     if (state.recorders.has(slotIdx)) return false; // Active local recording must stay live
     if (state.bwMode === "eco") return true;
-    if (state.bwMode === "auto") return state.gridSize >= 4 || isSlowConnection();
+    // In Auto mode keep 1x1..4x4 smooth live (Auto-SD, 0% transcode CPU); auto-engage Eco on 5x5+ or slow cellular
+    if (state.bwMode === "auto") return state.gridSize >= 5 || isSlowConnection();
     return false;
   }
 
@@ -1144,7 +1145,7 @@
           ? window.CctvI18n.t("Экономный трафик: 1 к/с в сетке (живое видео в полном экране)", "Eco traffic: 1fps in grid (live video in fullscreen)")
           : mode === "live"
           ? window.CctvI18n.t("Режим «Живой»: плавный поток на всех камерах", "Live mode: smooth video on all cameras")
-          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке, HD в полном экране, 1 к/с на 4×4+", "Auto mode: Auto-SD in grid, HD in fullscreen, 1fps on 4×4+");
+          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке, HD в полном экране, 1 к/с на 5×5+", "Auto mode: Auto-SD in grid, HD in fullscreen, 1fps on 5×5+");
       showToast(label);
     }
   }
@@ -2298,6 +2299,16 @@
     }
   }
 
+  let camRemovedRefreshTimer = null;
+  window.addEventListener("cctv:camera-removed", () => {
+    if (!state.user || state.activeView !== "live") return;
+    clearTimeout(camRemovedRefreshTimer);
+    camRemovedRefreshTimer = setTimeout(() => {
+      camRemovedRefreshTimer = null;
+      if (state.user && state.activeView === "live") loadLiveCameras();
+    }, 450);
+  });
+
   window.addEventListener("cctv:before-language-reload", () => {
     try {
       if (state.activeView) sessionStorage.setItem("cctv_return_view", state.activeView);
@@ -2383,6 +2394,7 @@
         cameraId: cam.id,
         playing: true,
         quality: quality === "sub" && cam.has_sub ? "sub" : "main",
+        manualHd: quality === "main",
       };
       if (freeIdx !== -1) {
         state.slots[freeIdx] = entry;
@@ -2399,6 +2411,7 @@
       if (!cam) continue;
       s.playing = true;
       s.quality = quality === "sub" && cam.has_sub ? "sub" : "main";
+      s.manualHd = s.quality === "main";
     }
 
     ensureSlotCapacity();
@@ -2421,6 +2434,7 @@
     for (const s of activeSlots) {
       const cam = state.cameraMap.get(s.cameraId);
       s.quality = targetQ === "sub" && cam && cam.has_sub ? "sub" : "main";
+      s.manualHd = s.quality === "main";
     }
     saveLayout();
     renderAllLive();
@@ -2530,6 +2544,7 @@
         cameraId: cam.id,
         playing: true,
         quality: effectiveQuality === "sub" && cam.has_sub ? "sub" : "main",
+        manualHd: effectiveQuality === "main",
       };
       if (freeIdx !== -1) state.slots[freeIdx] = entry;
       else state.slots.push(entry);
@@ -2542,6 +2557,7 @@
       if (!cam) continue;
       s.playing = true;
       s.quality = effectiveQuality === "sub" && cam.has_sub ? "sub" : "main";
+      s.manualHd = s.quality === "main";
     }
 
     ensureSlotCapacity();
@@ -2575,6 +2591,7 @@
       if (targetPage === state.page && existingPlayer && state.slots[idx].playing) {
         if (state.fsAutoHdSlot === idx) state.fsAutoHdSlot = null;
         state.slots[idx].quality = effectiveQ;
+        state.slots[idx].manualHd = effectiveQ === "main";
         saveLayout();
         if (existingPlayer.pausedByUser) {
           existingPlayer.quality = effectiveQ;
@@ -2584,7 +2601,12 @@
         }
         const entry = state.cellMap.get(idx);
         if (entry) {
-          if (entry.qBtn) entry.qBtn.textContent = effectiveQ === "sub" ? "SD" : "HD";
+          const lbl = effectiveQ === "sub" ? "SD" : "HD";
+          if (entry.qBtn) entry.qBtn.textContent = lbl;
+          if (entry.hoverQBtn) {
+            entry.hoverQBtn.textContent = lbl;
+            entry.hoverQBtn.classList.toggle("is-hd", effectiveQ === "main");
+          }
           if (entry.pauseBtn) {
             entry.pauseBtn.innerHTML = "&#9208;";
             entry.pauseBtn.classList.remove("active-state");
@@ -2607,11 +2629,12 @@
           target = anyEmpty !== -1 ? anyEmpty : state.slots.length;
         }
       }
-      state.slots[target] = { cameraId: camId, playing: true, quality: effectiveQ };
+      state.slots[target] = { cameraId: camId, playing: true, quality: effectiveQ, manualHd: effectiveQ === "main" };
       idx = target;
     } else {
       state.slots[idx].playing = true;
       state.slots[idx].quality = effectiveQ;
+      state.slots[idx].manualHd = effectiveQ === "main";
     }
     ensureSlotCapacity();
     state.page = Math.floor(idx / cellsPerPage());
@@ -2942,6 +2965,10 @@
           if (existing.pauseBtn) {
             existing.pauseBtn.innerHTML = "&#9208;";
             existing.pauseBtn.classList.remove("active-state");
+          }
+          if (existing.muteBtn) {
+            existing.muteBtn.innerHTML = "&#128263;";
+            existing.muteBtn.classList.remove("active-state");
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
           newPlayer.ecoMode = wantEco;
@@ -3297,8 +3324,12 @@
       const muteBtn = cell.querySelector(".btn-h-mute");
       muteBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        const wantAudio = video.muted;
         const activePlayer = state.players.get(slotIdx);
+        if (activePlayer && activePlayer.ecoMode) {
+          showToast(window.CctvI18n.t("Звук доступен в живом видео (откройте на весь экран или режим «Живой»)", "Audio requires live video (open fullscreen or Live mode)"));
+          return;
+        }
+        const wantAudio = activePlayer ? !activePlayer.audioEnabled : video.muted;
         if (activePlayer && typeof activePlayer.setAudioEnabled === "function") {
           activePlayer.setAudioEnabled(wantAudio);
         } else {
@@ -3347,6 +3378,7 @@
         qBtn,
         hoverQBtn,
         pauseBtn,
+        muteBtn,
         updateStatus,
         abort: cellAbort,
       });
@@ -4011,6 +4043,29 @@
       const cams = await api("/api/cameras");
       state.cameras = cams;
       state.cameraMap = new Map(cams.map((c) => [c.id, c]));
+      const validIds = new Set(cams.map((c) => c.id));
+      let pruned = false;
+      state.slots = state.slots.map((s) => {
+        if (s && !validIds.has(s.cameraId)) {
+          pruned = true;
+          return null;
+        }
+        return s;
+      });
+      if (state.savedViews && typeof state.savedViews === "object") {
+        for (const v of Object.values(state.savedViews)) {
+          if (v && Array.isArray(v.slots)) {
+            v.slots = v.slots.map((s) => {
+              if (s && !validIds.has(s.cameraId)) {
+                pruned = true;
+                return null;
+              }
+              return s;
+            });
+          }
+        }
+      }
+      if (pruned) saveLayout();
     } catch {}
   }
 
@@ -4514,6 +4569,7 @@
           }
           const delCbs = Array.from(previewEl.querySelectorAll(".sync-del-cb:checked"));
           const delCnt = delCbs.length;
+          const totalRem = (lastPreview.to_remove || []).length;
           const addCnt = (lastPreview.to_add || []).length;
           const parts = [];
           if (addCnt > 0) parts.push(`+${addCnt}`);
@@ -4524,6 +4580,8 @@
           applyBtn.textContent =
             parts.length > 0
               ? `${window.CctvI18n.t("Применить", "Apply")} (${parts.join(" / ")})`
+              : totalRem > 0
+              ? window.CctvI18n.t("Обновить потоки (без удаления)", "Refresh streams (keep offline)")
               : window.CctvI18n.t("Обновить потоки", "Refresh streams");
         };
 
@@ -4582,7 +4640,7 @@
                       .map(
                         (r) => `
                         <label class="perm-item" style="margin:0;padding:6px 10px;border-top:1px solid rgba(255,255,255,0.05)">
-                          <input type="checkbox" class="sync-del-cb" value="${r.id}" />
+                          <input type="checkbox" class="sync-del-cb" value="${r.id}" ${r.status_code === 404 || r.status_code === 551 ? "checked" : ""} />
                           <span style="flex:1"><b>${esc(r.name)}</b> <span class="muted">(#${r.channel})</span></span>
                           <span class="small-text" style="color:#fca5a5">${esc(r.reason)}</span>
                         </label>`
@@ -4609,12 +4667,18 @@
             delCbs.forEach((cb) => cb.addEventListener("change", updateApplyLabel));
             const toggleAllDel = previewEl.querySelector("#btn-sync-toggle-del-all");
             if (toggleAllDel) {
+              const syncToggleTxt = () => {
+                const allChecked = delCbs.length > 0 && delCbs.every((c) => c.checked);
+                toggleAllDel.textContent = allChecked
+                  ? window.CctvI18n.t("Снять все", "Clear all")
+                  : window.CctvI18n.t("Выбрать все", "Select all");
+              };
+              syncToggleTxt();
+              delCbs.forEach((cb) => cb.addEventListener("change", syncToggleTxt));
               toggleAllDel.onclick = () => {
                 const allChecked = delCbs.every((c) => c.checked);
                 delCbs.forEach((c) => (c.checked = !allChecked));
-                toggleAllDel.textContent = allChecked
-                  ? window.CctvI18n.t("Выбрать все", "Select all")
-                  : window.CctvI18n.t("Снять все", "Clear all");
+                syncToggleTxt();
                 updateApplyLabel();
               };
             }

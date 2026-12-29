@@ -107,7 +107,7 @@ class CCTVPlayer {
     const parent = this.video && this.video.parentElement;
     if (!parent) return null;
     const img = document.createElement("img");
-    img.className = "eco-snap-img";
+    img.className = "eco-snap-img hidden";
     img.alt = "";
     img.draggable = false;
     this.video.insertAdjacentElement("afterend", img);
@@ -139,10 +139,12 @@ class CCTVPlayer {
     this._stopEcoLoop(false);
     this.cleanupConnection(true);
     const img = this._ensureEcoImg();
-    if (img && !img.src && this.video && this.video.poster) {
+    if (img && !img.getAttribute("src") && this.video && this.video.poster) {
       img.src = this.video.poster;
+      img.classList.remove("hidden");
     }
-    if (!img || !img.src) {
+    if (!img || !img.getAttribute("src")) {
+      if (img) img.classList.add("hidden");
       this.onStatus("connecting", window.CctvI18n.t("Эконом 1к/с...", "Eco 1fps..."));
     }
     const tick = async () => {
@@ -165,15 +167,39 @@ class CCTVPlayer {
           this.onStatus("error", window.CctvI18n.t("Нет доступа к камере", "No access to this camera"));
           return;
         }
+        if (res.status === 404) {
+          if (this.ecoImgEl) this.ecoImgEl.classList.add("hidden");
+          this.onStatus("error", window.CctvI18n.t("Камера отключена или удалена", "Camera disabled or removed"));
+          try {
+            window.dispatchEvent(new CustomEvent("cctv:camera-removed", { detail: { cameraId: this.cameraId } }));
+          } catch {}
+          return;
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
         if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode) return;
+        if (!blob || blob.size < 128) {
+          throw new Error("Empty snapshot");
+        }
         const url = URL.createObjectURL(blob);
+        // Decode offscreen before swapping DOM <img> so broken-image icon NEVER appears
+        const decodedOk = await new Promise((resolve) => {
+          const probe = new Image();
+          probe.onload = () => resolve(probe.naturalWidth > 0 && probe.naturalHeight > 0);
+          probe.onerror = () => resolve(false);
+          probe.src = url;
+        });
+        if (!decodedOk || this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode) {
+          URL.revokeObjectURL(url);
+          if (!decodedOk) throw new Error("Corrupt JPEG");
+          return;
+        }
         const targetImg = this._ensureEcoImg();
         if (targetImg) {
           const prevUrl = this.ecoObjectUrl;
           this.ecoObjectUrl = url;
           targetImg.src = url;
+          targetImg.classList.remove("hidden");
           if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
         } else {
           URL.revokeObjectURL(url);
@@ -182,9 +208,12 @@ class CCTVPlayer {
         this.onStatus("online", "");
       } catch (err) {
         if (err && err.name === "AbortError") return;
-        nextDelay = 4000;
+        nextDelay = 4500;
         if (!this.ecoObjectUrl) {
-          this.onStatus("error", window.CctvI18n.t("Нет кадра — повтор...", "No frame — retrying..."));
+          if (this.ecoImgEl && !this.ecoImgEl.getAttribute("src")) {
+            this.ecoImgEl.classList.add("hidden");
+          }
+          this.onStatus("error", window.CctvI18n.t("Нет сигнала — повтор...", "No signal — retrying..."));
         }
       } finally {
         if (this.ecoAbort === ctrl) this.ecoAbort = null;
@@ -338,6 +367,9 @@ class CCTVPlayer {
       }
       if (code === 4404) {
         this.onStatus("error", window.CctvI18n.t("Камера отключена или удалена", "Camera disabled or removed"));
+        try {
+          window.dispatchEvent(new CustomEvent("cctv:camera-removed", { detail: { cameraId: this.cameraId } }));
+        } catch {}
         return;
       }
       if (code === 4429) {
