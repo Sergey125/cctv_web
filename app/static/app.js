@@ -1543,7 +1543,8 @@
           existing.subEl.classList.toggle("hidden", !showGroupSub);
         }
         if (existing.clockEl) {
-          const wantClock = Boolean(cam.show_clock);
+          const isOnlineNow = existing.dot && existing.dot.classList.contains("online");
+          const wantClock = Boolean(cam.show_clock) && isOnlineNow;
           existing.clockEl.classList.toggle("hidden", !wantClock);
           if (wantClock) {
             existing.clockEl.textContent = fmtLiveOsdNow();
@@ -1567,7 +1568,7 @@
 
       card.innerHTML = `
         <video autoplay muted playsinline></video>
-        <div class="cam-osd-clock${showClk ? "" : " hidden"}">${showClk ? fmtLiveOsdNow() : ""}</div>
+        <div class="cam-osd-clock hidden"></div>
         <div class="mob-card-overlay">${mobState.pausedAll ? window.CctvI18n.t("Пауза", "Paused") : window.CctvI18n.t("Подключение...", "Connecting...")}</div>
         <div class="mob-card-meta">
           <div class="mob-card-title-wrap">
@@ -1596,6 +1597,15 @@
       const updateStatus = (status, text) => {
         const dotSt = status === "suspended" || status === "paused" ? "connecting" : status;
         dot.className = `status-dot ${dotSt}`;
+        if (clockEl) {
+          const curCam = state.cameraMap.get(cam.id) || cam;
+          const showClkNow = Boolean(curCam.show_clock) && status === "online";
+          clockEl.classList.toggle("hidden", !showClkNow);
+          if (showClkNow) {
+            clockEl.textContent = fmtLiveOsdNow();
+            ensureLiveOsdClockTicker();
+          }
+        }
         const hasPoster = Boolean(video.poster);
         if (status === "online") {
           overlay.classList.add("hidden");
@@ -2017,12 +2027,7 @@
     if (archBtn) archBtn.classList.toggle("hidden", !hasArch);
 
     if (clockEl) {
-      const showClk = Boolean(cam.show_clock);
-      clockEl.classList.toggle("hidden", !showClk);
-      if (showClk) {
-        clockEl.textContent = fmtLiveOsdNow();
-        ensureLiveOsdClockTicker();
-      }
+      clockEl.classList.add("hidden");
     }
 
     renderMobileFocusStrip(list, cam.id);
@@ -2072,6 +2077,15 @@
     const onFocusStatus = (status, text) => {
       const dotSt = status === "suspended" || status === "paused" ? "connecting" : status;
       if (dotEl) dotEl.className = `status-dot ${dotSt}`;
+      if (clockEl) {
+        const curCam = state.cameraMap.get(cam.id) || cam;
+        const showClkNow = Boolean(curCam.show_clock) && status === "online";
+        clockEl.classList.toggle("hidden", !showClkNow);
+        if (showClkNow) {
+          clockEl.textContent = fmtLiveOsdNow();
+          ensureLiveOsdClockTicker();
+        }
+      }
       if (!statusEl) return;
       if (status === "online") {
         statusEl.classList.add("hidden");
@@ -2839,6 +2853,7 @@
 
   function renderGrid() {
     const grid = $("#camera-grid");
+    grid.dataset.gridSize = String(state.gridSize);
     grid.style.gridTemplateColumns = `repeat(${state.gridSize}, minmax(0, 1fr))`;
     grid.style.gridTemplateRows = `repeat(${state.gridSize}, minmax(0, 1fr))`;
 
@@ -2938,7 +2953,8 @@
       ) {
         existing.cell.classList.toggle("selected", state.selectedSlot === slotIdx);
         if (existing.clockEl) {
-          const wantClock = Boolean(cam.show_clock);
+          const isOnlineNow = isPlaying && state.camStatuses.get(cam.id) === "online";
+          const wantClock = Boolean(cam.show_clock) && isOnlineNow;
           existing.clockEl.classList.toggle("hidden", !wantClock);
           if (wantClock) {
             existing.clockEl.textContent = fmtLiveOsdNow();
@@ -2993,6 +3009,7 @@
           }
           activePlayer.destroy();
           state.players.delete(slotIdx);
+          if (existing.clockEl) existing.clockEl.classList.add("hidden");
           if (existing.dot) existing.dot.className = "status-dot";
           if (existing.overlay) {
             existing.overlay.textContent = window.CctvI18n.t("Поток остановлен", "Stream stopped");
@@ -3043,7 +3060,7 @@
         <div class="cell-video-wrap">
           <video autoplay muted playsinline></video>
           <div class="rec-badge hidden">REC 00:00</div>
-          <div class="cam-osd-clock${showCamClock ? "" : " hidden"}">${showCamClock ? fmtLiveOsdNow() : ""}</div>
+          <div class="cam-osd-clock hidden"></div>
           <div class="cell-overlay">${isPlaying ? window.CctvI18n.t("Подключение...", "Connecting...") : window.CctvI18n.t("Поток остановлен", "Stream stopped")}</div>
           <div class="cell-hover-bar">
             <button class="hover-btn btn-h-pause" title="${window.CctvI18n.t("Пауза / Продолжить", "Pause / Resume")}">&#9208;</button>
@@ -3345,6 +3362,16 @@
         state.camStatuses.set(cam.id, dotStatus);
         const sbDot = $(`#sb-dot-${cam.id}`);
         if (sbDot) sbDot.className = `status-dot ${dotStatus}`;
+
+        if (clockEl) {
+          const latestCam = state.cameraMap.get(cam.id) || cam;
+          const showClkNow = Boolean(latestCam.show_clock) && status === "online";
+          clockEl.classList.toggle("hidden", !showClkNow);
+          if (showClkNow) {
+            clockEl.textContent = fmtLiveOsdNow();
+            ensureLiveOsdClockTicker();
+          }
+        }
 
         const hasPoster = Boolean(video.poster);
         if (status === "online") {
