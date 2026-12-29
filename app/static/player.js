@@ -244,6 +244,17 @@ class CCTVPlayer {
         this._startEcoLoop(delayMs);
       }
     } else {
+      // Carry current Eco image into video.poster so Eco -> Fullscreen Live never flashes black
+      if (this.ecoImgEl && this.ecoImgEl.naturalWidth > 0 && this.video) {
+        try {
+          const c = document.createElement("canvas");
+          c.width = Math.min(640, this.ecoImgEl.naturalWidth);
+          c.height = Math.max(16, Math.round(c.width * (this.ecoImgEl.naturalHeight / this.ecoImgEl.naturalWidth)));
+          c.getContext("2d").drawImage(this.ecoImgEl, 0, 0, c.width, c.height);
+          const d = c.toDataURL("image/jpeg", 0.72);
+          if (d && d.length > 64) this.video.poster = d;
+        } catch {}
+      }
       this._stopEcoLoop(true);
       if (!this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
         this.start(delayMs);

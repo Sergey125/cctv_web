@@ -969,9 +969,13 @@
 
   function ensureCellObserver() {
     if (state.cellObserver || typeof IntersectionObserver === "undefined") return state.cellObserver;
+    const isAnyFs = () =>
+      state.fsSlotIdx !== null ||
+      Boolean(document.fullscreenElement) ||
+      Boolean(document.querySelector(".cell-video-wrap.is-pseudo-fs"));
     state.cellObserver = new IntersectionObserver(
       (entries) => {
-        if (state.activeView !== "live" || document.hidden || state.bgSuspended || state.fsSlotIdx !== null) return;
+        if (state.activeView !== "live" || document.hidden || state.bgSuspended || isAnyFs()) return;
         for (const io of entries) {
           const slotIdx = Number(io.target.dataset.slotIdx);
           if (Number.isNaN(slotIdx)) continue;
@@ -986,10 +990,10 @@
               player.resume("offscreen", 40);
             }
           } else {
-            if (prevT || state.fsSlotIdx !== null || state.recorders.has(slotIdx)) continue;
+            if (prevT || isAnyFs() || state.recorders.has(slotIdx)) continue;
             const t = setTimeout(() => {
               state.offscreenTimers.delete(slotIdx);
-              if (document.hidden || state.fsSlotIdx !== null || state.recorders.has(slotIdx)) return;
+              if (document.hidden || isAnyFs() || state.recorders.has(slotIdx)) return;
               const player = state.players.get(slotIdx);
               if (player && !player.pausedByUser) {
                 player.suspend("offscreen");
@@ -1084,10 +1088,8 @@
     if (!cam || !cam.has_sub) return "main";
     if (!canUseHd()) return "sub";
     if (state.bwMode !== "live") {
-      if (state.fsSlotIdx === slotIdx) {
-        if (slot && slot.fsQualityOverride) return slot.fsQualityOverride;
-        return "main"; // Auto-HD on fullscreen
-      }
+      // Keep the running quality across fullscreen enter/exit so fullscreen is instant (0ms, zero reconnect);
+      // user can switch SD <-> HD anytime with 1 click right inside the fullscreen toolbar.
       if (state.gridSize >= 2 && !(slot && slot.manualHd)) {
         return "sub"; // Auto-SD on small grid tiles
       }
@@ -1130,8 +1132,13 @@
           entry.hoverQBtn.classList.toggle("is-hd", wantQ === "main");
         }
       }
-      if (player.quality !== wantQ) player.setQuality(wantQ);
-      if (player.ecoMode !== wantEco) player.setEcoMode(wantEco, stagger++ * 35);
+      if (player.ecoMode !== wantEco) {
+        // Update quality before switching eco/live so we never double-reconnect
+        player.quality = wantQ;
+        player.setEcoMode(wantEco, stagger++ * 35);
+      } else if (player.quality !== wantQ) {
+        player.setQuality(wantQ);
+      }
     }
     const wantMobEco = shouldUseEcoForMobileCard();
     let mStagger = 0;
@@ -1157,7 +1164,7 @@
           ? window.CctvI18n.t("Экономный трафик: 1 к/с в сетке (живое видео в полном экране)", "Eco traffic: 1fps in grid (live video in fullscreen)")
           : mode === "live"
           ? window.CctvI18n.t("Режим «Живой»: плавный поток на всех камерах", "Live mode: smooth video on all cameras")
-          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке, HD в полном экране, 1 к/с на 5×5+", "Auto mode: Auto-SD in grid, HD in fullscreen, 1fps on 5×5+");
+          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке (мгновенный полный экран без переподключения), 1 к/с на 5×5+", "Auto mode: Auto-SD in grid (instant zero-reconnect fullscreen), 1fps on 5×5+");
       showToast(label);
     }
   }
@@ -1184,29 +1191,27 @@
     }
   } catch {}
 
-  // Keep all active grid streams warm across fullscreen enter/exit so exiting fullscreen is instant
-  // with ZERO camera reconnecting; fullscreen promotes only the focused camera to live HD if in Eco/Auto-SD.
+  // Keep all active grid streams warm across fullscreen enter/exit so both entering and exiting
+  // fullscreen are instant (0ms, ZERO camera reconnecting). Only Eco 1fps tiles promote to live.
   function syncLiveFullscreenState() {
     const fsEl = document.fullscreenElement || document.querySelector(".cell-video-wrap.is-pseudo-fs");
     const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
     const newFsSlot = fsCell ? Number(fsCell.dataset.slotIdx) : null;
     const prevFsSlot = state.fsSlotIdx;
+    for (const t of state.offscreenTimers.values()) clearTimeout(t);
+    state.offscreenTimers.clear();
     if (newFsSlot !== null && !Number.isNaN(newFsSlot)) {
-      if (prevFsSlot !== newFsSlot && state.slots[newFsSlot]) {
-        delete state.slots[newFsSlot].fsQualityOverride;
-      }
       state.fsSlotIdx = newFsSlot;
-      for (const t of state.offscreenTimers.values()) clearTimeout(t);
-      state.offscreenTimers.clear();
     } else {
-      if (prevFsSlot !== null && state.slots[prevFsSlot]) {
-        delete state.slots[prevFsSlot].fsQualityOverride;
-      }
       state.fsSlotIdx = null;
       state.fsAutoHdSlot = null;
     }
     if (prevFsSlot !== state.fsSlotIdx) {
       applyBandwidthModeToAllPlayers();
+      // Gently resume playback if browser compositor paused any live video during fullscreen transition
+      for (const player of state.players.values()) {
+        if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(false);
+      }
     }
   }
 
@@ -2104,7 +2109,7 @@
         const showClkNow = Boolean(curCam.show_clock) && status === "online";
         clockEl.classList.toggle("hidden", !showClkNow);
         if (showClkNow) {
-          clockEl.textContent = fmtLiveOsdNow();
+          renderLiveOsdClock(clockEl);
           ensureLiveOsdClockTicker();
         }
       }
@@ -3457,13 +3462,9 @@
         const curPlayer = state.players.get(slotIdx);
         const currentEffQ = curPlayer ? curPlayer.quality : getEffectiveDesktopQuality(slotIdx, cam, curSlot);
         const nextQ = currentEffQ === "sub" ? "main" : "sub";
-        if (state.fsSlotIdx === slotIdx) {
-          curSlot.fsQualityOverride = nextQ;
-        } else {
-          curSlot.quality = nextQ;
-          curSlot.manualHd = nextQ === "main";
-          saveLayout();
-        }
+        curSlot.quality = nextQ;
+        curSlot.manualHd = nextQ === "main";
+        saveLayout();
         const lbl = nextQ === "sub" ? "SD" : "HD";
         if (qBtn) qBtn.textContent = lbl;
         if (hoverQBtn) {
