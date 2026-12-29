@@ -368,6 +368,28 @@ def prune_revoked_tokens() -> None:
         _REVOKED_JTIS.pop(k, None)
 
 
+def prune_auth_runtime_state(max_idle_sec: float = 86400.0) -> None:
+    """Prune stale in-memory presence/session tracking entries so long-running uptime stays bounded."""
+    prune_revoked_tokens()
+    now = time.time()
+    cutoff = now - max(300.0, float(max_idle_sec))
+    stale_jtis = [j for j, (_, ts) in list(_SESSION_LAST_SEEN.items()) if ts < cutoff]
+    for j in stale_jtis:
+        _SESSION_LAST_SEEN.pop(j, None)
+        _SESSION_LAST_DB_SEEN.pop(j, None)
+        _KNOWN_ACTIVE_JTIS.discard(j)
+    for j in [j for j, ts in list(_SESSION_LAST_DB_SEEN.items()) if ts < cutoff]:
+        _SESSION_LAST_DB_SEEN.pop(j, None)
+    if len(_KNOWN_ACTIVE_JTIS) > 8192:
+        _KNOWN_ACTIVE_JTIS.intersection_update(_SESSION_LAST_SEEN.keys())
+    for u in [u for u, ts in list(_USER_LAST_SEEN.items()) if ts < cutoff]:
+        _USER_LAST_SEEN.pop(u, None)
+    for u in [u for u, ts in list(_USER_LAST_DB_SEEN.items()) if ts < cutoff]:
+        _USER_LAST_DB_SEEN.pop(u, None)
+    for u in [u for u, ts in list(_USER_LOGGED_OUT.items()) if ts < cutoff]:
+        _USER_LOGGED_OUT.pop(u, None)
+
+
 def touch_user_seen(user_id: int, jti: Optional[str] = None) -> None:
     """O(1) non-blocking presence update; batched to SQLite off the event loop by flush_dirty_user_seen."""
     uid = int(user_id)

@@ -601,6 +601,8 @@ def prune_archive_caches() -> None:
     for cache in (_TIMELINE_CACHE, _DAYS_CACHE, _QV_RECORDS_CACHE):
         for k in [ck for ck, (exp, _) in list(cache.items()) if exp <= now_ts]:
             cache.pop(k, None)
+    for k in [ck for ck, (_, exp) in list(_ALTCAM_SESSIONS.items()) if exp <= now_ts]:
+        _ALTCAM_SESSIONS.pop(k, None)
     for k in [ck for ck, ev in list(_ACTIVE_STREAM_CANCELS.items()) if ev.is_set()]:
         _ACTIVE_STREAM_CANCELS.pop(k, None)
 
@@ -2046,7 +2048,8 @@ def cleanup_expired_export_jobs(force_all: bool = False) -> None:
             continue
         done = job["status"] in ("ready", "empty", "failed", "cancelled")
         expired = done and (now - (job.get("finished_at") or job["created_at"]) > _EXPORT_TTL_SEC)
-        if force_all or expired:
+        stuck = (not done) and (now - job["created_at"] > 6 * 3600)
+        if force_all or expired or stuck:
             if not done and job.get("cancel_ev"):
                 job["cancel_ev"].set()
             if job.get("job_dir"):
@@ -2195,7 +2198,13 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
         else 1200  # 20-min reliable NVR segments, merged losslessly afterward
     )
 
-    os.makedirs(job_dir, exist_ok=True)
+    os.makedirs(_EXPORT_ROOT, mode=0o700, exist_ok=True)
+    os.makedirs(job_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(_EXPORT_ROOT, 0o700)
+        os.chmod(job_dir, 0o700)
+    except OSError:
+        pass
     zf: Optional[zipfile.ZipFile] = None
 
     try:
@@ -2552,6 +2561,8 @@ async def _run_export_job(job: Dict[str, Any]) -> None:
                 zf.close()
             except Exception:
                 pass
+        # Scrub plaintext recorder credentials from RAM as soon as the job ends
+        job["cameras_data"] = []
         job["finished_at"] = time.time()
         if job["status"] != "ready":
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -2604,6 +2615,7 @@ def start_export_job(
         "finished_at": None,
         "cancel_ev": asyncio.Event(),
         "job_dir": job_dir,
+        "camera_ids": [int(item["cam"]["id"]) for item in cameras_data if isinstance(item.get("cam"), dict) and item["cam"].get("id") is not None],
         "cameras_data": cameras_data,
         "start_dt": start_dt,
         "end_dt": end_dt,
@@ -2631,13 +2643,13 @@ def get_export_job_status(job_id: str, user: Dict[str, Any]) -> Dict[str, Any]:
     return _serialize_export_job(_get_authorized_export_job(job_id, user))
 
 
-def get_export_job_file(job_id: str, user: Dict[str, Any]) -> Tuple[str, str, str]:
+def get_export_job_file(job_id: str, user: Dict[str, Any]) -> Tuple[str, str, str, List[int]]:
     job = _get_authorized_export_job(job_id, user)
     if job["status"] != "ready" or not job["file_path"] or not os.path.exists(job["file_path"]):
         raise HTTPException(status_code=400, detail="Файл экспорта ещё не готов")
     # Refresh TTL on download so an active transfer never expires mid-stream
     job["finished_at"] = time.time()
-    return job["file_path"], job["filename"], job["media_type"]
+    return job["file_path"], job["filename"], job["media_type"], list(job.get("camera_ids") or [])
 
 
 def build_day_events_from_segments(segments: List[Dict[str, Any]], max_events: int = 200) -> List[Dict[str, Any]]:

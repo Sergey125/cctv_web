@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import struct
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -31,6 +32,48 @@ WARM_HUB_MAX_IDLE = max(4, int(os.environ.get("WARM_HUB_MAX_IDLE", "40")))
 WARM_HUB_MAX_GOP_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap per active stream GOP
 WARM_HUB_MAX_GOP_CHUNKS = 400
 _BURST_PACKET_BYTES = 512 * 1024  # Coalesce buffered GOP chunks into <=512 KB frames
+
+_ALLOWED_MSE_CODEC_RE = re.compile(
+    r"^(?:avc[13]\.[0-9a-fA-F]{4,8}|(?:hvc1|hev1)\.[A-Za-z0-9.]{1,24}|mp4a\.[0-9a-fA-F.]{1,12}|vp09\.[0-9a-fA-F.]{1,24}|av01\.[0-9A-Za-z.]{1,24}|opus|flac|vp8|vp9)$"
+)
+
+
+def canonicalize_mse_codecs(raw_codecs: str) -> str:
+    """Validate, deduplicate, and sort MSE codec tokens to prevent hub key fragmentation DoS."""
+    tokens: List[str] = []
+    seen: Set[str] = set()
+    for part in str(raw_codecs or "").split(","):
+        tok = part.strip()
+        if not tok or len(tok) > 32 or not _ALLOWED_MSE_CODEC_RE.match(tok):
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+        if len(tokens) >= 12:
+            break
+    tokens.sort()
+    return ",".join(tokens)
+
+
+def _split_init_and_media(buf: bytes) -> Tuple[bytes, bytes]:
+    """Split a combined ftyp+moov+moof buffer into (init_bytes, media_bytes) at the first moof/styp."""
+    pos = 0
+    end = len(buf)
+    while pos + 8 <= end:
+        size = struct.unpack_from(">I", buf, pos)[0]
+        btype = buf[pos + 4 : pos + 8]
+        hdr = 8
+        if size == 1 and pos + 16 <= end:
+            size = struct.unpack_from(">Q", buf, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        if btype in (b"moof", b"styp"):
+            return buf[:pos], buf[pos:]
+        pos += size
+    return buf, b""
 
 
 def _iter_mp4_boxes(buf: bytes, start: int = 0, end: Optional[int] = None):
@@ -224,6 +267,7 @@ class _StreamHub:
                 pass
         if not self.subscribers and self.idle_since is None and not self.closed:
             self.idle_since = time.monotonic()
+            self.manager._enforce_idle_limit()
 
     def stop_now(self) -> None:
         self.closed = True
@@ -290,24 +334,27 @@ class _StreamHub:
                         continue
 
                     # Binary fMP4 frame
+                    media_msg = msg
                     if self.init_chunk is None and is_fmp4_init_chunk(msg):
-                        self.init_chunk = msg
-                        self.video_track_id = parse_fmp4_video_track_id(msg)
-                        if b"moof" not in msg:
+                        init_part, media_part = _split_init_and_media(msg)
+                        self.init_chunk = init_part if init_part else msg
+                        self.video_track_id = parse_fmp4_video_track_id(self.init_chunk)
+                        if not media_part:
                             self._broadcast(msg)
                             continue
+                        media_msg = media_part
 
-                    if is_fmp4_video_keyframe(msg, self.video_track_id):
-                        self.gop_chunks = [msg]
-                        self.gop_bytes = len(msg)
+                    if is_fmp4_video_keyframe(media_msg, self.video_track_id):
+                        self.gop_chunks = [media_msg]
+                        self.gop_bytes = len(media_msg)
                         self.has_keyframe = True
                     elif self.has_keyframe:
                         if (
-                            self.gop_bytes + len(msg) <= WARM_HUB_MAX_GOP_BYTES
+                            self.gop_bytes + len(media_msg) <= WARM_HUB_MAX_GOP_BYTES
                             and len(self.gop_chunks) < WARM_HUB_MAX_GOP_CHUNKS
                         ):
-                            self.gop_chunks.append(msg)
-                            self.gop_bytes += len(msg)
+                            self.gop_chunks.append(media_msg)
+                            self.gop_bytes += len(media_msg)
                         else:
                             # Oversized GOP without IDR -> clear until next keyframe
                             self.gop_chunks = []
@@ -345,7 +392,7 @@ class WarmStreamManager:
         self._hubs: Dict[Tuple[str, str], _StreamHub] = {}
 
     def get_or_create(self, sname: str, codecs: str, is_main: bool = False) -> _StreamHub:
-        clean_codecs = ",".join(c.strip() for c in (codecs or "").split(",") if c.strip())[:256]
+        clean_codecs = canonicalize_mse_codecs(codecs) or "avc1.640029"
         key = (sname, clean_codecs)
         hub = self._hubs.get(key)
         if hub is not None and not hub.closed:

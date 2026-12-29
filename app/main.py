@@ -52,6 +52,7 @@ from auth import (
     load_user_by_token,
     mark_user_offline,
     mark_user_sessions_revoked_in_db,
+    prune_auth_runtime_state,
     prune_revoked_tokens,
     record_user_login,
     register_auth_invalidation_hook,
@@ -88,8 +89,8 @@ from db import (
     rows_to_list,
     verify_password,
 )
-from go2rtc import GO2RTC_URL, go2rtc_ws_url, stream_name_for, sync_all_streams
-from stream_hub import stream_hub_manager
+from go2rtc import GO2RTC_URL, stream_name_for, sync_all_streams
+from stream_hub import canonicalize_mse_codecs, stream_hub_manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("cctv.app")
@@ -128,7 +129,7 @@ def _get_shared_http_client() -> httpx.AsyncClient:
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
             limits=httpx.Limits(max_connections=64, max_keepalive_connections=24, keepalive_expiry=30.0),
             timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
-            follow_redirects=True,
+            follow_redirects=False,
         )
     return _SHARED_HTTP_CLIENT
 
@@ -145,9 +146,9 @@ _SNAPSHOT_FAIL_CACHE: Dict[str, float] = {}
 _SNAPSHOT_LOCKS: Dict[str, asyncio.Lock] = {}
 
 # Active WebSocket sessions watched by ONE global background loop (replaces N per-stream DB watchdogs)
-# sid -> (token, jti, uid, camera_id, use_quality, has_sub, revoke_event)
+# sid -> (token, jti, uid, camera_id, use_quality, has_sub, revoke_event, revoke_code_box)
 _WS_SESSION_SEQ = 0
-_ACTIVE_WS_SESSIONS: Dict[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event]] = {}
+_ACTIVE_WS_SESSIONS: Dict[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event, List[int]]] = {}
 _AUTH_INVALIDATE_EVENT: Optional[asyncio.Event] = None
 _AUTH_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
 
@@ -201,21 +202,24 @@ def _get_camera_stream_meta(camera_id: int) -> Optional[Tuple[bool, bool]]:
 
 
 def _sweep_active_ws_sessions(
-    snapshot: List[Tuple[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event]]],
-) -> List[asyncio.Event]:
-    """Re-verify all active WebSockets using cached auth/permissions; returns revoke events to fire."""
-    to_revoke: List[asyncio.Event] = []
-    for _sid, (tok, _jti, _uid, cam_id, uq, has_sub, rev_ev) in snapshot:
+    snapshot: List[Tuple[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event, List[int]]]],
+) -> List[Tuple[asyncio.Event, List[int], int]]:
+    """Re-verify all active WebSockets using cached auth/permissions; returns (event, code_box, close_code)."""
+    to_revoke: List[Tuple[asyncio.Event, List[int], int]] = []
+    for _sid, (tok, _jti, _uid, cam_id, uq, has_sub, rev_ev, code_box) in snapshot:
         if rev_ev.is_set():
             continue
         refreshed = load_user_by_token(tok)
-        if not refreshed or not user_can_view_camera(refreshed, cam_id):
-            to_revoke.append(rev_ev)
+        if not refreshed:
+            to_revoke.append((rev_ev, code_box, 4401))
+            continue
+        if not user_can_view_camera(refreshed, cam_id):
+            to_revoke.append((rev_ev, code_box, 4403))
             continue
         if uq == "main" and has_sub:
             still_hd = refreshed["role"] == "admin" or bool(refreshed.get("allow_hd", 1))
             if not still_hd:
-                to_revoke.append(rev_ev)
+                to_revoke.append((rev_ev, code_box, 1000))
     return to_revoke
 
 
@@ -233,7 +237,8 @@ async def _ws_revocation_and_presence_loop(auth_ev: asyncio.Event):
                 if _ACTIVE_WS_SESSIONS:
                     snapshot = list(_ACTIVE_WS_SESSIONS.items())
                     to_revoke = await asyncio.to_thread(_sweep_active_ws_sessions, snapshot)
-                    for rev_ev in to_revoke:
+                    for rev_ev, code_box, close_code in to_revoke:
+                        code_box[0] = close_code
                         rev_ev.set()
             except Exception as exc:
                 logger.debug("WS revocation sweep error: %s", exc)
@@ -248,18 +253,22 @@ async def _ws_revocation_and_presence_loop(auth_ev: asyncio.Event):
         pass
 
 
+def _run_blocking_housekeeping() -> None:
+    cleanup_expired_export_jobs(force_all=False)
+    cleanup_old_event_cache()
+    cleanup_old_audit_log()
+    cleanup_old_sessions()
+    prune_archive_caches()
+    prune_auth_runtime_state()
+
+
 async def _background_housekeeping_loop():
-    """Ultra-lightweight janitor: sleeps 30m, sweeps expired temp exports/thumbs/audit/caches."""
+    """Ultra-lightweight janitor: sleeps 30m, sweeps expired temp exports/thumbs/audit/caches off the event loop."""
     try:
         while True:
             await asyncio.sleep(1800.0)
             try:
-                cleanup_expired_export_jobs(force_all=False)
-                cleanup_old_event_cache()
-                cleanup_old_audit_log()
-                cleanup_old_sessions()
-                prune_archive_caches()
-                prune_revoked_tokens()
+                await asyncio.to_thread(_run_blocking_housekeeping)
                 now_m = time.monotonic()
                 for k in [k for k, (ts, _) in list(_SNAPSHOT_CACHE.items()) if now_m - ts > _SNAPSHOT_CACHE_TTL_SEC * 4]:
                     _SNAPSHOT_CACHE.pop(k, None)
@@ -613,7 +622,12 @@ async def security_middleware(request: Request, call_next):
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
         origin = request.headers.get("origin")
-        if sec_fetch == "cross-site" or (origin and not _is_same_origin(origin, request.headers, peer)):
+        referer = request.headers.get("referer")
+        if (
+            sec_fetch == "cross-site"
+            or (origin and not _is_same_origin(origin, request.headers, peer))
+            or (not origin and referer and not _is_same_origin(referer, request.headers, peer))
+        ):
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
                 content={"detail": "Межсайтовый запрос запрещён (CSRF)"},
@@ -770,8 +784,8 @@ except Exception:
 # ---------- Pydantic Schemas ----------
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class InitialSetupRequest(BaseModel):
@@ -784,10 +798,10 @@ class InitialSetupRequest(BaseModel):
 class BackupImportPayload(BaseModel):
     version: int = 1
     encrypted_with_passphrase: bool = False
-    backup_key: Optional[str] = None
-    backup_salt: Optional[str] = None
-    backup_check: Optional[str] = None
-    backup_password: Optional[str] = None
+    backup_key: Optional[str] = Field(default=None, max_length=256)
+    backup_salt: Optional[str] = Field(default=None, max_length=128)
+    backup_check: Optional[str] = Field(default=None, max_length=512)
+    backup_password: Optional[str] = Field(default=None, max_length=128)
     recorders: List[Dict[str, Any]] = []
     cameras: List[Dict[str, Any]] = []
     roles: List[Dict[str, Any]] = []
@@ -799,20 +813,20 @@ class BackupImportPayload(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str
+    current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=6, max_length=128)
 
 
 class RecorderIn(BaseModel):
-    name: str = Field(min_length=1)
-    host: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=128)
+    host: str = Field(min_length=1, max_length=255)
     rtsp_port: int = Field(default=554, ge=1, le=65535)
-    username: str = "admin"
-    password: str = ""
+    username: str = Field(default="admin", max_length=128)
+    password: str = Field(default="", max_length=256)
     clear_password: bool = False
-    vendor_preset: str = "xm"
-    custom_main_tpl: str = ""
-    custom_sub_tpl: str = ""
+    vendor_preset: str = Field(default="xm", max_length=32)
+    custom_main_tpl: str = Field(default="", max_length=1024)
+    custom_sub_tpl: str = Field(default="", max_length=1024)
     show_clock: Optional[bool] = None
 
 
@@ -834,10 +848,10 @@ class GenerateChannelsRequest(BaseModel):
 class CameraIn(BaseModel):
     recorder_id: Optional[int] = None
     group_name: str = Field(default="", max_length=128)
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=128)
     channel: int = Field(default=1, ge=1, le=128)
-    rtsp_url: str = Field(min_length=1)
-    rtsp_sub_url: str = ""
+    rtsp_url: str = Field(min_length=1, max_length=2048)
+    rtsp_sub_url: str = Field(default="", max_length=2048)
     enabled: bool = True
     show_clock: bool = False
     sort_order: int = 0
@@ -878,7 +892,7 @@ class UserCreate(BaseModel):
     allow_archive_download: bool = False
     allow_audit_log: bool = False
     allow_server_stats: bool = False
-    archive_override: Optional[int] = None
+    archive_override: Optional[int] = Field(default=None, ge=0, le=2)
     session_ttl_minutes: int = Field(default=10080, ge=0, le=525600)
     session_ttl_override: Optional[int] = Field(default=None, ge=0, le=525600)
     camera_ids: List[int] = []
@@ -900,7 +914,7 @@ class UserUpdate(BaseModel):
     allow_archive_download: Optional[bool] = None
     allow_audit_log: Optional[bool] = None
     allow_server_stats: Optional[bool] = None
-    archive_override: Optional[int] = None
+    archive_override: Optional[int] = Field(default=None, ge=0, le=2)
     clear_archive_override: bool = False
     session_ttl_minutes: Optional[int] = Field(default=None, ge=0, le=525600)
     session_ttl_override: Optional[int] = Field(default=None, ge=0, le=525600)
@@ -1330,8 +1344,54 @@ class UserLayoutPayload(BaseModel):
     views: Dict[str, Any] = {}
 
 
+def _get_allowed_camera_id_set(conn, user: Dict[str, Any]) -> set:
+    if user.get("role") == "admin":
+        rows = conn.execute("SELECT id FROM cameras WHERE enabled = 1").fetchall()
+        return {int(r["id"]) for r in rows}
+    crid = user.get("custom_role_id")
+    if crid:
+        rows = conn.execute(
+            """
+            SELECT c.id FROM cameras c
+            WHERE c.enabled = 1 AND (
+                c.id IN (SELECT camera_id FROM role_camera_permissions WHERE role_id = ?)
+                OR c.id IN (SELECT camera_id FROM user_camera_permissions WHERE user_id = ?)
+            )
+            """,
+            (crid, user["id"]),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT c.id FROM cameras c
+            JOIN user_camera_permissions p ON p.camera_id = c.id
+            WHERE c.enabled = 1 AND p.user_id = ?
+            """,
+            (user["id"],),
+        ).fetchall()
+    return {int(r["id"]) for r in rows}
+
+
+def _filter_layout_slots(raw_slots: Any, allowed_ids: set) -> List[Any]:
+    if not isinstance(raw_slots, list):
+        return []
+    out: List[Any] = []
+    for s in raw_slots:
+        if isinstance(s, dict) and s.get("cameraId") is not None:
+            try:
+                cid = int(s["cameraId"])
+            except (TypeError, ValueError):
+                out.append(None)
+                continue
+            out.append(s if cid in allowed_ids else None)
+        else:
+            out.append(None)
+    return out
+
+
 @app.get("/api/me/layout")
 def get_my_layout(user=Depends(get_current_user)):
+    used_admin_fallback = False
     with get_db() as conn:
         row = conn.execute(
             "SELECT grid_size, slots_json, views_json FROM user_layouts WHERE user_id = ?",
@@ -1349,6 +1409,8 @@ def get_my_layout(user=Depends(get_current_user)):
                 LIMIT 1
                 """
             ).fetchone()
+            used_admin_fallback = bool(row)
+        allowed_ids = _get_allowed_camera_id_set(conn, user) if row else set()
     if not row:
         return {"exists": False, "grid_size": 2, "slots": [], "views": {}}
     try:
@@ -1359,6 +1421,21 @@ def get_my_layout(user=Depends(get_current_user)):
         views = json.loads(row["views_json"]) if row["views_json"] else {}
     except Exception:
         views = {}
+
+    if user.get("role") != "admin":
+        slots = _filter_layout_slots(slots, allowed_ids)
+        if used_admin_fallback:
+            # Never leak admin's private saved view names or restricted camera IDs to non-admin users
+            views = {}
+        elif isinstance(views, dict):
+            filtered_views: Dict[str, Any] = {}
+            for vname, vobj in views.items():
+                if isinstance(vobj, dict):
+                    filtered_views[vname] = {
+                        **vobj,
+                        "slots": _filter_layout_slots(vobj.get("slots", []), allowed_ids),
+                    }
+            views = filtered_views
     return {"exists": True, "grid_size": row["grid_size"], "slots": slots, "views": views}
 
 
@@ -1833,7 +1910,6 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     effective_quality = quality if can_hd else "sub"
     use_quality = "sub" if (effective_quality == "sub" and has_sub) else "main"
     sname = stream_name_for(camera_id, use_quality)
-    upstream_url = go2rtc_ws_url(sname)
 
     ws_client_ip = peer
     if peer and _is_trusted_proxy_ip(peer):
@@ -1852,18 +1928,19 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     _WS_SESSION_SEQ += 1
     sid = _WS_SESSION_SEQ
     revoke_ev = asyncio.Event()
+    revoke_code_box: List[int] = [0]
     ws_jti = ensure_session_tracked(
         token,
         uid,
         ip=ws_client_ip,
         user_agent=websocket.headers.get("user-agent", ""),
     )
-    _ACTIVE_WS_SESSIONS[sid] = (token, ws_jti, uid, camera_id, use_quality, has_sub, revoke_ev)
+    _ACTIVE_WS_SESSIONS[sid] = (token, ws_jti, uid, camera_id, use_quality, has_sub, revoke_ev, revoke_code_box)
     last_ws_touch = time.monotonic()
-    revoked_close = False
+    close_code_override = 0
 
     try:
-        # Receive initial handshake from client (standard MSE JSON: {"type":"mse","value":"..."})
+        # Receive initial handshake from client (strict canonical MSE JSON: {"type":"mse","value":"..."})
         first_msg_task = asyncio.create_task(websocket.receive())
         rev_wait_task = asyncio.create_task(revoke_ev.wait())
         done_init, pending_init = await asyncio.wait(
@@ -1877,7 +1954,7 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
             await asyncio.gather(*pending_init, return_exceptions=True)
 
         if revoke_ev.is_set():
-            revoked_close = True
+            close_code_override = revoke_code_box[0] or 4401
             return
         if first_msg_task not in done_init:
             return
@@ -1885,7 +1962,7 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         if first_msg.get("type") == "websocket.disconnect":
             return
 
-        mse_codecs: Optional[str] = None
+        mse_codecs = ""
         if first_msg.get("text"):
             try:
                 parsed_first = json.loads(first_msg["text"])
@@ -1893,111 +1970,58 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
                     isinstance(parsed_first, dict)
                     and parsed_first.get("type") == "mse"
                     and isinstance(parsed_first.get("value"), str)
-                    and parsed_first["value"].strip()
                 ):
-                    mse_codecs = parsed_first["value"].strip()
+                    mse_codecs = canonicalize_mse_codecs(parsed_first["value"])
             except Exception:
                 pass
 
-        if mse_codecs is not None:
-            # Shared Warm GOP Hub path: 1 upstream WS per (stream, codecs) + instant keyframe resume
-            hub = stream_hub_manager.get_or_create(sname, mse_codecs, is_main=(use_quality == "main"))
-            sub_q = hub.subscribe()
-            try:
-                async def watch_client_disconnect():
-                    try:
-                        while True:
-                            msg = await websocket.receive()
-                            if msg["type"] == "websocket.disconnect":
-                                break
-                    except (WebSocketDisconnect, Exception):
-                        pass
+        if not mse_codecs:
+            close_code_override = 4400
+            return
 
-                async def hub_to_client():
-                    nonlocal last_ws_touch
-                    try:
-                        while True:
-                            item = await asyncio.wait_for(sub_q.get(), timeout=22.0)
-                            if item is None:
-                                break
-                            now_m = time.monotonic()
-                            if now_m - last_ws_touch >= 30.0:
-                                last_ws_touch = now_m
-                                touch_user_seen(uid, jti=ws_jti)
-                            if isinstance(item, bytes):
-                                await asyncio.wait_for(websocket.send_bytes(item), timeout=10.0)
-                            else:
-                                await asyncio.wait_for(websocket.send_text(str(item)), timeout=10.0)
-                    except Exception:
-                        pass
+        # Shared Warm GOP Hub path: 1 upstream WS per (stream, canonical_codecs) + instant keyframe resume
+        hub = stream_hub_manager.get_or_create(sname, mse_codecs, is_main=(use_quality == "main"))
+        sub_q = hub.subscribe()
+        try:
+            async def watch_client_disconnect():
+                try:
+                    while True:
+                        msg = await websocket.receive()
+                        if msg["type"] == "websocket.disconnect":
+                            break
+                except (WebSocketDisconnect, Exception):
+                    pass
 
-                t1 = asyncio.create_task(watch_client_disconnect())
-                t2 = asyncio.create_task(hub_to_client())
-                t3 = asyncio.create_task(revoke_ev.wait())
-                done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
-                if revoke_ev.is_set():
-                    revoked_close = True
-                for p in pending:
-                    p.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-            finally:
-                hub.unsubscribe(sub_q)
-        else:
-            # Direct transparent proxy fallback for any non-MSE WebSocket protocol
-            async with websockets.connect(
-                upstream_url,
-                max_size=16 * 1024 * 1024,
-                max_queue=32,
-                compression=None,
-                open_timeout=8.0,
-                ping_interval=20.0,
-                ping_timeout=10.0,
-            ) as upstream:
-                if first_msg.get("text") is not None:
-                    await asyncio.wait_for(upstream.send(first_msg["text"]), timeout=8.0)
-                elif first_msg.get("bytes") is not None:
-                    await asyncio.wait_for(upstream.send(first_msg["bytes"]), timeout=8.0)
+            async def hub_to_client():
+                nonlocal last_ws_touch
+                try:
+                    while True:
+                        item = await asyncio.wait_for(sub_q.get(), timeout=22.0)
+                        if item is None:
+                            break
+                        now_m = time.monotonic()
+                        if now_m - last_ws_touch >= 30.0:
+                            last_ws_touch = now_m
+                            touch_user_seen(uid, jti=ws_jti)
+                        if isinstance(item, bytes):
+                            await asyncio.wait_for(websocket.send_bytes(item), timeout=10.0)
+                        else:
+                            await asyncio.wait_for(websocket.send_text(str(item)), timeout=10.0)
+                except Exception:
+                    pass
 
-                async def client_to_upstream():
-                    try:
-                        while True:
-                            msg = await websocket.receive()
-                            if msg["type"] == "websocket.disconnect":
-                                break
-                            if msg.get("text") is not None:
-                                await asyncio.wait_for(upstream.send(msg["text"]), timeout=8.0)
-                            elif msg.get("bytes") is not None:
-                                await asyncio.wait_for(upstream.send(msg["bytes"]), timeout=8.0)
-                    except (WebSocketDisconnect, Exception):
-                        pass
-
-                async def upstream_to_client():
-                    nonlocal last_ws_touch
-                    try:
-                        while True:
-                            msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
-                            now_m = time.monotonic()
-                            if now_m - last_ws_touch >= 30.0:
-                                last_ws_touch = now_m
-                                touch_user_seen(uid, jti=ws_jti)
-                            if isinstance(msg, bytes):
-                                await asyncio.wait_for(websocket.send_bytes(msg), timeout=10.0)
-                            else:
-                                await asyncio.wait_for(websocket.send_text(msg), timeout=10.0)
-                    except Exception:
-                        pass
-
-                t1 = asyncio.create_task(client_to_upstream())
-                t2 = asyncio.create_task(upstream_to_client())
-                t3 = asyncio.create_task(revoke_ev.wait())
-                done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
-                if revoke_ev.is_set():
-                    revoked_close = True
-                for p in pending:
-                    p.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+            t1 = asyncio.create_task(watch_client_disconnect())
+            t2 = asyncio.create_task(hub_to_client())
+            t3 = asyncio.create_task(revoke_ev.wait())
+            done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
+            if revoke_ev.is_set():
+                close_code_override = revoke_code_box[0] or 4401
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            hub.unsubscribe(sub_q)
     except Exception as exc:
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
@@ -2009,8 +2033,14 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         else:
             _ACTIVE_WS_PER_USER[uid] = cur_u
         try:
-            if revoked_close:
+            if close_code_override == 4401:
                 await websocket.close(code=4401, reason="Session revoked")
+            elif close_code_override == 4403:
+                await websocket.close(code=4403, reason="Forbidden")
+            elif close_code_override == 4400:
+                await websocket.close(code=4400, reason="Invalid MSE handshake")
+            elif close_code_override == 1000:
+                await websocket.close(code=1000, reason="Quality updated")
             else:
                 await websocket.close()
         except Exception:
@@ -2492,7 +2522,13 @@ def archive_export_job_status(job_id: str, user=Depends(get_current_user)):
 
 @app.get("/api/archive/export/jobs/{job_id}/file")
 def archive_export_job_download(job_id: str, user=Depends(get_current_user)):
-    file_path, filename, media_type = get_export_job_file(job_id, user)
+    file_path, filename, media_type, job_cam_ids = get_export_job_file(job_id, user)
+    if user.get("role") != "admin":
+        if not user.get("allow_archive_download"):
+            raise HTTPException(status_code=403, detail="Нет прав на скачивание архива")
+        for cid in job_cam_ids:
+            if not user_can_download_camera(user, int(cid)):
+                raise HTTPException(status_code=403, detail="Нет прав на скачивание архива одной из камер")
     ascii_fname = re.sub(r"[^a-zA-Z0-9._-]+", "_", filename)
     headers = {
         "Cache-Control": "no-store",
@@ -4255,7 +4291,7 @@ def _backup_decrypt(f: Optional[Fernet], value: str) -> str:
 
 
 class BackupExportRequest(BaseModel):
-    password: str = ""
+    password: str = Field(default="", max_length=128)
 
 
 def _build_export_response(passphrase: str = "") -> JSONResponse:
@@ -4561,6 +4597,10 @@ async def _perform_backup_import(body: BackupImportPayload):
             pwd_h = str(u.get("password_hash") or "")
             if not _VALID_PWD_HASH_RE.match(pwd_h):
                 raise HTTPException(status_code=400, detail="Некорректный формат хэша пароля в бэкапе")
+            raw_arch_ov = u.get("archive_override")
+            safe_arch_ov = max(0, min(2, int(raw_arch_ov))) if raw_arch_ov is not None else None
+            raw_ttl_ov = u.get("session_ttl_override")
+            safe_ttl_ov = max(0, min(525600, int(raw_ttl_ov))) if raw_ttl_ov is not None else None
             cur = conn.execute(
                 """
                 INSERT INTO users (
@@ -4584,9 +4624,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                     1 if u.get("allow_archive_download", 0) else 0,
                     1 if u.get("allow_audit_log", 0) else 0,
                     1 if u.get("allow_server_stats", 0) else 0,
-                    u.get("archive_override"),
+                    safe_arch_ov,
                     max(0, min(525600, int(u.get("session_ttl_minutes", 10080)))),
-                    u.get("session_ttl_override"),
+                    safe_ttl_ov,
                     u.get("last_login_at"),
                     u.get("last_seen_at"),
                 ),

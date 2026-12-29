@@ -57,8 +57,17 @@
 
   function sendPresencePing() {
     if (!state.user) return;
-    fetch("/api/auth/ping", { method: "POST", credentials: "same-origin" }).catch(() => {});
+    fetch("/api/auth/ping", { method: "POST", credentials: "same-origin" })
+      .then((res) => {
+        if (res.status === 401 && state.user) {
+          showLogin();
+        }
+      })
+      .catch(() => {});
   }
+  window.addEventListener("cctv:session-expired", () => {
+    if (state.user) showLogin();
+  });
   setInterval(() => {
     if (state.user && !document.hidden) sendPresencePing();
   }, 55000);
@@ -113,7 +122,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   let toastTimer = null;
@@ -319,6 +329,8 @@
 
   function showLogin() {
     clearBgPauseState();
+    stopTour();
+    closeModal(true);
     stopServerMetrics();
     destroyAllPlayers();
     if (window.CCTVArchive) window.CCTVArchive.stop();

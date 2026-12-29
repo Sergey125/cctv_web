@@ -28,7 +28,8 @@ def _load_or_create_secret_key() -> str:
             if saved:
                 return saved
     generated = secrets.token_hex(32)
-    with open(key_file, "w", encoding="utf-8") as f:
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(generated)
     try:
         os.chmod(key_file, 0o600)
@@ -403,6 +404,14 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
                 ON user_sessions(user_id, revoked_at, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_cameras_recorder_id
+                ON cameras(recorder_id);
+            CREATE INDEX IF NOT EXISTS idx_users_custom_role_id
+                ON users(custom_role_id);
+            CREATE INDEX IF NOT EXISTS idx_user_cam_perm_cam_id
+                ON user_camera_permissions(camera_id);
+            CREATE INDEX IF NOT EXISTS idx_role_cam_perm_cam_id
+                ON role_camera_permissions(camera_id);
             """
         )
 

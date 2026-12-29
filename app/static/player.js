@@ -28,6 +28,7 @@ class CCTVPlayer {
     this.ecoAbort = null;
     this.ecoObjectUrl = null;
     this.ecoImgEl = null;
+    this.ecoFailCount = 0;
     this.reconnectTimer = null;
     this.startDelayTimer = null;
     this.watchdogTimer = null;
@@ -161,6 +162,7 @@ class CCTVPlayer {
         if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode) return;
         if (res.status === 401) {
           this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
+          try { window.dispatchEvent(new CustomEvent("cctv:session-expired")); } catch {}
           return;
         }
         if (res.status === 403) {
@@ -204,12 +206,14 @@ class CCTVPlayer {
         } else {
           URL.revokeObjectURL(url);
         }
+        this.ecoFailCount = 0;
         this.clearPoster();
         this.onStatus("online", "");
       } catch (err) {
         if (err && err.name === "AbortError") return;
+        this.ecoFailCount += 1;
         nextDelay = 4500;
-        if (!this.ecoObjectUrl) {
+        if (!this.ecoObjectUrl || this.ecoFailCount >= 3) {
           if (this.ecoImgEl && !this.ecoImgEl.getAttribute("src")) {
             this.ecoImgEl.classList.add("hidden");
           }
@@ -359,6 +363,7 @@ class CCTVPlayer {
       const code = ev ? ev.code : 0;
       if (code === 4401) {
         this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
+        try { window.dispatchEvent(new CustomEvent("cctv:session-expired")); } catch {}
         return;
       }
       if (code === 4403) {

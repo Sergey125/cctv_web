@@ -48,7 +48,19 @@ def _is_blocked_ip_obj(ip: object) -> bool:
     )
 
 
-def _is_blocked_ssrf_hostname(hostname: str) -> bool:
+def _resolve_go2rtc_ips() -> set:
+    ips = set()
+    try:
+        g_host = urlparse(GO2RTC_URL).hostname
+        if g_host:
+            for info in socket.getaddrinfo(g_host, None, type=socket.SOCK_STREAM):
+                ips.add(info[4][0])
+    except OSError:
+        pass
+    return ips
+
+
+def _is_blocked_ssrf_hostname(hostname: str, go2rtc_ips: Optional[set] = None) -> bool:
     h = (hostname or "").strip().strip("[]").rstrip(".").lower()
     if not h:
         return True
@@ -63,14 +75,10 @@ def _is_blocked_ssrf_hostname(hostname: str) -> bool:
         pass
     # Defense-in-depth: also reject hostnames whose DNS resolves to loopback/link-local or go2rtc IP
     try:
-        go2rtc_ips = set()
-        g_host = urlparse(GO2RTC_URL).hostname
-        if g_host:
-            for info in socket.getaddrinfo(g_host, None, type=socket.SOCK_STREAM):
-                go2rtc_ips.add(info[4][0])
+        resolved_go2rtc = _resolve_go2rtc_ips() if go2rtc_ips is None else go2rtc_ips
         for info in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
             raw_ip = info[4][0]
-            if raw_ip in go2rtc_ips:
+            if raw_ip in resolved_go2rtc:
                 return True
             try:
                 if _is_blocked_ip_obj(ipaddress.ip_address(raw_ip)):
@@ -82,7 +90,7 @@ def _is_blocked_ssrf_hostname(hostname: str) -> bool:
     return False
 
 
-def is_safe_go2rtc_source(url: str) -> bool:
+def is_safe_go2rtc_source(url: str, go2rtc_ips: Optional[set] = None) -> bool:
     """Defense-in-depth validator ensuring no command injection or internal SSRF source reaches go2rtc."""
     cleaned = (url or "").strip()
     if not cleaned or len(cleaned) > 2048 or _FORBIDDEN_GO2RTC_RE.search(cleaned):
@@ -100,7 +108,7 @@ def is_safe_go2rtc_source(url: str) -> bool:
         parsed = urlparse(base_url)
     except Exception:
         return False
-    if not parsed.hostname or _is_blocked_ssrf_hostname(parsed.hostname):
+    if not parsed.hostname or _is_blocked_ssrf_hostname(parsed.hostname, go2rtc_ips=go2rtc_ips):
         return False
     return True
 
@@ -136,34 +144,40 @@ async def sync_all_streams(retries: int = 1, force: bool = False) -> None:
         await _sync_all_streams_locked(retries=retries, force=force)
 
 
-async def _sync_all_streams_locked(retries: int = 1, force: bool = False) -> None:
+def _collect_desired_streams() -> Dict[str, str]:
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE enabled = 1"
         ).fetchall()
 
+    go2rtc_ips = _resolve_go2rtc_ips()
     desired: Dict[str, str] = {}
     for row in rows:
         cid = row["id"]
         main_url = decrypt_secret(row["rtsp_url"])
         sub_url = decrypt_secret(row["rtsp_sub_url"])
         if main_url:
-            if is_safe_go2rtc_source(main_url):
+            if is_safe_go2rtc_source(main_url, go2rtc_ips=go2rtc_ips):
                 desired[stream_name_for(cid, "main")] = main_url
             else:
                 logger.warning("Skipping unsafe main stream URL for camera id=%s", cid)
         if sub_url:
-            if is_safe_go2rtc_source(sub_url):
+            if is_safe_go2rtc_source(sub_url, go2rtc_ips=go2rtc_ips):
                 desired[stream_name_for(cid, "sub")] = sub_url
             else:
                 logger.warning("Skipping unsafe sub stream URL for camera id=%s", cid)
+    return desired
+
+
+async def _sync_all_streams_locked(retries: int = 1, force: bool = False) -> None:
+    desired = await asyncio.to_thread(_collect_desired_streams)
 
     for attempt in range(retries):
         try:
             removed = 0
             updated = 0
             unchanged = 0
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
                 # Fetch existing streams in go2rtc
                 resp = await client.get(f"{GO2RTC_URL}/api/streams")
                 resp.raise_for_status()

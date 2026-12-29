@@ -38,7 +38,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   const arch = {
@@ -2339,8 +2340,8 @@
       advanceAfterClipEnd();
     });
 
-    // Archive tab visibility: pause playback while tab is hidden (so you don't miss footage),
-    // but keep the stream warm for instant resume when returning to the tab.
+    // Archive tab visibility: pause immediately when hidden; if hidden >20s, tear down
+    // the backend archive stream/ffmpeg slot and resume cleanly from the exact second on return.
     document.addEventListener("visibilitychange", () => {
       const viewArch = $("#view-archive");
       const isArchiveVisible = Boolean(viewArch && !viewArch.classList.contains("hidden"));
@@ -2352,16 +2353,25 @@
           arch.bgResumeWasPlaying = wasPlaying;
           arch.bgResumeSec = arch.currentSec !== null ? Math.floor(arch.currentSec) : arch.playStartSec;
           if (wasPlaying) video.pause();
+          clearBgArchiveTimer();
+          arch.bgPauseTimer = setTimeout(() => {
+            arch.bgPauseTimer = null;
+            if (!document.hidden) return;
+            stopVideo(true);
+          }, 20000);
         }
-      } else if (arch.bgResumeSec !== null) {
-        const resumeSec = arch.bgResumeSec;
-        const shouldPlay = arch.bgResumeWasPlaying;
-        arch.bgResumeSec = null;
-        arch.bgResumeWasPlaying = false;
-        if (arch.playStartSec !== null && video.src) {
-          if (shouldPlay) video.play().catch(() => {});
-        } else if (shouldPlay && arch.selectedCamId) {
-          playFromSecond(resumeSec, false);
+      } else {
+        clearBgArchiveTimer();
+        if (arch.bgResumeSec !== null) {
+          const resumeSec = arch.bgResumeSec;
+          const shouldPlay = arch.bgResumeWasPlaying;
+          arch.bgResumeSec = null;
+          arch.bgResumeWasPlaying = false;
+          if (arch.playStartSec !== null && video.src) {
+            if (shouldPlay) video.play().catch(() => {});
+          } else if (shouldPlay && arch.selectedCamId) {
+            playFromSecond(resumeSec, false);
+          }
         }
       }
     });
