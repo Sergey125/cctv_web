@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from fastapi import Cookie, Depends, HTTPException, status
+from fastapi import Cookie, Depends, HTTPException, Request, status
 
 from db import SECRET_KEY, get_db, row_to_dict
 
@@ -22,9 +22,108 @@ _USER_LAST_DB_SEEN: Dict[int, float] = {}
 _USER_LOGGED_OUT: Dict[int, float] = {}
 _DIRTY_SEEN_UIDS: Set[int] = set()
 
-# Exact revoked session tokens (sha256(token) -> exp_unix) so logout invalidates the cookie
-# immediately on the server without kicking the user's other logged-in devices.
+# Per-device session presence & revocation tracking
+_SESSION_LAST_SEEN: Dict[str, Tuple[int, float]] = {}   # jti -> (uid, wall_ts)
+_SESSION_LAST_DB_SEEN: Dict[str, float] = {}            # jti -> last flush ts
+_DIRTY_SEEN_JTIS: Set[str] = set()
+_KNOWN_ACTIVE_JTIS: Set[str] = set()
+
+# Exact revoked session tokens / JTIs so logout & per-device kick take effect immediately
 _REVOKED_TOKENS: Dict[str, int] = {}
+_REVOKED_JTIS: Dict[str, int] = {}
+
+_CLIENT_IP_RESOLVER: Optional[Callable[[Request], str]] = None
+
+
+def set_client_ip_resolver(fn: Callable[[Request], str]) -> None:
+    global _CLIENT_IP_RESOLVER
+    _CLIENT_IP_RESOLVER = fn
+
+
+def _resolve_request_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    if _CLIENT_IP_RESOLVER is not None:
+        try:
+            return _CLIENT_IP_RESOLVER(request) or ""
+        except Exception:
+            pass
+    return request.client.host if (request.client and request.client.host) else ""
+
+
+def parse_user_agent(ua: str) -> Tuple[str, str]:
+    """Return (human_readable_device_label, device_type['mobile'|'tablet'|'desktop'])."""
+    raw = (ua or "").strip()
+    if not raw:
+        return ("Браузер · Неизвестная ОС", "desktop")
+    low = raw.lower()
+
+    # OS & device type
+    if "iphone" in low:
+        os_name, dev_type = "iPhone", "mobile"
+    elif "ipad" in low:
+        os_name, dev_type = "iPad", "tablet"
+    elif "android" in low:
+        if "mobile" in low:
+            os_name, dev_type = "Android", "mobile"
+        else:
+            os_name, dev_type = "Android Tablet", "tablet"
+    elif "windows nt 10.0" in low:
+        os_name, dev_type = "Windows 10/11", "desktop"
+    elif "windows nt 6.3" in low:
+        os_name, dev_type = "Windows 8.1", "desktop"
+    elif "windows nt 6.1" in low:
+        os_name, dev_type = "Windows 7", "desktop"
+    elif "windows" in low:
+        os_name, dev_type = "Windows", "desktop"
+    elif "mac os x" in low or "macintosh" in low:
+        os_name, dev_type = "macOS", "desktop"
+    elif "cros" in low:
+        os_name, dev_type = "ChromeOS", "desktop"
+    elif "linux" in low or "x11" in low:
+        os_name, dev_type = "Linux", "desktop"
+    else:
+        os_name, dev_type = "Устройство", "desktop"
+
+    # Browser detection (order matters because Chrome/Safari tokens appear in many UAs)
+    if "yabrowser/" in low:
+        br = "Яндекс Браузер"
+    elif "edg/" in low or "edga/" in low or "edgios/" in low:
+        br = "Edge"
+    elif "opr/" in low or "opera" in low:
+        br = "Opera"
+    elif "vivaldi/" in low:
+        br = "Vivaldi"
+    elif "samsungbrowser/" in low:
+        br = "Samsung Internet"
+    elif "firefox/" in low or "fxios/" in low:
+        br = "Firefox"
+    elif "crios/" in low or "chrome/" in low or "chromium/" in low:
+        br = "Chrome"
+    elif "safari/" in low:
+        br = "Safari"
+    elif "curl/" in low:
+        br = "curl"
+    else:
+        br = "Браузер"
+
+    return (f"{br} · {os_name}", dev_type)
+
+
+def _token_jti_from_payload(token: str, payload: Dict[str, Any]) -> str:
+    j = str(payload.get("jti") or "").strip()
+    if j:
+        return j
+    return "leg_" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def extract_token_jti(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    payload = _verify_session_payload(token)
+    if not payload:
+        return None
+    return _token_jti_from_payload(token, payload)
 
 # Event-driven in-memory auth & camera permission caches (eliminates synchronous SQLite load
 # across hundreds of concurrent WebSocket streams while keeping instant revocation on mutation).
@@ -56,30 +155,220 @@ def invalidate_auth_cache() -> None:
             pass
 
 
-def revoke_single_token(token: Optional[str]) -> None:
-    if not token:
-        return
+def _recompute_user_online_after_session_end(user_id: int) -> None:
+    uid = int(user_id)
+    now = time.time()
+    best_ts = 0.0
+    for _j, (suid, sts) in list(_SESSION_LAST_SEEN.items()):
+        if suid == uid and sts > best_ts:
+            best_ts = sts
+    if best_ts > 0.0 and (now - best_ts) <= _ONLINE_WINDOW_SEC:
+        _USER_LAST_SEEN[uid] = best_ts
+        _USER_LOGGED_OUT.pop(uid, None)
+    else:
+        _USER_LAST_SEEN.pop(uid, None)
+        _USER_LOGGED_OUT[uid] = now
+
+
+def register_user_session(
+    token: str,
+    user_id: int,
+    ip: str = "",
+    user_agent: str = "",
+    adopt_only: bool = False,
+) -> Optional[str]:
+    """Persist a per-device session record for a newly issued (or adopted) session cookie."""
     payload = _verify_session_payload(token)
     if not payload:
-        return
+        return None
+    uid = int(user_id)
+    jti = _token_jti_from_payload(token, payload)
+    tv = int(payload.get("tv", 1) or 1)
+    exp = int(payload.get("exp", int(time.time()) + 3600))
+    clean_ip = str(ip or "")[:64]
+    clean_ua = str(user_agent or "")[:512]
+    dev_label, dev_type = parse_user_agent(clean_ua)
+    now = time.time()
+    try:
+        with get_db() as conn:
+            if adopt_only:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_sessions
+                        (jti, user_id, token_version, ip, user_agent, device_label, device_type, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (jti, uid, tv, clean_ip, clean_ua, dev_label, dev_type, exp),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO user_sessions
+                        (jti, user_id, token_version, ip, user_agent, device_label, device_type, created_at, last_seen_at, expires_at, revoked_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, NULL)
+                    """,
+                    (jti, uid, tv, clean_ip, clean_ua, dev_label, dev_type, exp),
+                )
+                # Keep at most 60 active sessions per user
+                conn.execute(
+                    """
+                    DELETE FROM user_sessions
+                    WHERE user_id = ? AND revoked_at IS NULL AND jti NOT IN (
+                        SELECT jti FROM user_sessions
+                        WHERE user_id = ? AND revoked_at IS NULL
+                        ORDER BY last_seen_at DESC LIMIT 60
+                    )
+                    """,
+                    (uid, uid),
+                )
+    except Exception:
+        return None
+    _KNOWN_ACTIVE_JTIS.add(jti)
+    _SESSION_LAST_SEEN[jti] = (uid, now)
+    _SESSION_LAST_DB_SEEN[jti] = now
+    _USER_LAST_SEEN[uid] = now
+    _USER_LOGGED_OUT.pop(uid, None)
+    return jti
+
+
+def ensure_session_tracked(
+    token: Optional[str],
+    user_id: int,
+    ip: str = "",
+    user_agent: str = "",
+) -> Optional[str]:
+    """O(1) fast-path presence update; auto-adopts pre-upgrade cookies into user_sessions once."""
+    if not token:
+        touch_user_seen(user_id)
+        return None
+    jti = extract_token_jti(token)
+    if not jti:
+        touch_user_seen(user_id)
+        return None
+    if jti not in _KNOWN_ACTIVE_JTIS:
+        register_user_session(token, user_id, ip=ip, user_agent=user_agent, adopt_only=True)
+    touch_user_seen(user_id, jti=jti)
+    return jti
+
+
+def revoke_single_token(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    payload = _verify_session_payload(token)
+    if not payload:
+        return None
     now_i = int(time.time())
     exp_i = int(payload.get("exp", now_i + 60))
-    if exp_i <= now_i:
-        return
-    tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    _REVOKED_TOKENS[tok_hash] = exp_i
-    if len(_REVOKED_TOKENS) > 4096:
-        prune_revoked_tokens()
+    jti = _token_jti_from_payload(token, payload)
+    uid = int(payload["uid"])
+    if exp_i > now_i:
+        tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        _REVOKED_TOKENS[tok_hash] = exp_i
+        _REVOKED_JTIS[jti] = exp_i
+        if len(_REVOKED_TOKENS) > 4096 or len(_REVOKED_JTIS) > 4096:
+            prune_revoked_tokens()
+    _SESSION_LAST_SEEN.pop(jti, None)
+    _SESSION_LAST_DB_SEEN.pop(jti, None)
+    _KNOWN_ACTIVE_JTIS.discard(jti)
+    _DIRTY_SEEN_JTIS.discard(jti)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = datetime('now') WHERE jti = ? AND revoked_at IS NULL",
+                (jti,),
+            )
+    except Exception:
+        pass
+    _recompute_user_online_after_session_end(uid)
     invalidate_auth_cache()
+    return jti
+
+
+def revoke_user_session_by_jti(user_id: int, jti: str) -> Optional[Dict[str, Any]]:
+    """Revoke ONE specific device session for a user; leaves all other devices untouched."""
+    uid = int(user_id)
+    clean_jti = (jti or "").strip()
+    if not clean_jti or len(clean_jti) > 64:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            """
+            SELECT jti, ip, device_label, expires_at, revoked_at
+            FROM user_sessions
+            WHERE jti = ? AND user_id = ?
+            """,
+            (clean_jti, uid),
+        ).fetchone()
+        if not row or row["revoked_at"] is not None:
+            return None
+        conn.execute(
+            "UPDATE user_sessions SET revoked_at = datetime('now') WHERE jti = ? AND user_id = ?",
+            (clean_jti, uid),
+        )
+        info = {
+            "jti": row["jti"],
+            "ip": row["ip"],
+            "device_label": row["device_label"],
+            "expires_at": int(row["expires_at"] or 0),
+        }
+    now_i = int(time.time())
+    _REVOKED_JTIS[clean_jti] = max(info["expires_at"], now_i + 300)
+    _SESSION_LAST_SEEN.pop(clean_jti, None)
+    _SESSION_LAST_DB_SEEN.pop(clean_jti, None)
+    _KNOWN_ACTIVE_JTIS.discard(clean_jti)
+    _DIRTY_SEEN_JTIS.discard(clean_jti)
+    _recompute_user_online_after_session_end(uid)
+    invalidate_auth_cache()
+    return info
+
+
+def revoke_other_user_sessions(user_id: int, keep_jti: Optional[str]) -> int:
+    """Revoke every active device session of user_id except keep_jti."""
+    uid = int(user_id)
+    now_i = int(time.time())
+    revoked_rows: List[Tuple[str, int]] = []
+    with get_db() as conn:
+        if keep_jti:
+            rows = conn.execute(
+                "SELECT jti, expires_at FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL AND jti != ?",
+                (uid, keep_jti),
+            ).fetchall()
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL AND jti != ?",
+                (uid, keep_jti),
+            )
+        else:
+            rows = conn.execute(
+                "SELECT jti, expires_at FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL",
+                (uid,),
+            ).fetchall()
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                (uid,),
+            )
+        for r in rows:
+            revoked_rows.append((str(r["jti"]), int(r["expires_at"] or 0)))
+    for rjti, rexp in revoked_rows:
+        _REVOKED_JTIS[rjti] = max(rexp, now_i + 300)
+        _SESSION_LAST_SEEN.pop(rjti, None)
+        _SESSION_LAST_DB_SEEN.pop(rjti, None)
+        _KNOWN_ACTIVE_JTIS.discard(rjti)
+        _DIRTY_SEEN_JTIS.discard(rjti)
+    if revoked_rows:
+        _recompute_user_online_after_session_end(uid)
+        invalidate_auth_cache()
+    return len(revoked_rows)
 
 
 def prune_revoked_tokens() -> None:
     now_i = int(time.time())
     for k in [k for k, exp_i in _REVOKED_TOKENS.items() if exp_i <= now_i]:
         _REVOKED_TOKENS.pop(k, None)
+    for k in [k for k, exp_i in _REVOKED_JTIS.items() if exp_i <= now_i]:
+        _REVOKED_JTIS.pop(k, None)
 
 
-def touch_user_seen(user_id: int) -> None:
+def touch_user_seen(user_id: int, jti: Optional[str] = None) -> None:
     """O(1) non-blocking presence update; batched to SQLite off the event loop by flush_dirty_user_seen."""
     uid = int(user_id)
     now = time.time()
@@ -88,25 +377,40 @@ def touch_user_seen(user_id: int) -> None:
     if now - _USER_LAST_DB_SEEN.get(uid, 0.0) >= _SEEN_DB_INTERVAL_SEC:
         _USER_LAST_DB_SEEN[uid] = now
         _DIRTY_SEEN_UIDS.add(uid)
+    if jti:
+        _SESSION_LAST_SEEN[jti] = (uid, now)
+        if now - _SESSION_LAST_DB_SEEN.get(jti, 0.0) >= _SEEN_DB_INTERVAL_SEC:
+            _SESSION_LAST_DB_SEEN[jti] = now
+            _DIRTY_SEEN_JTIS.add(jti)
 
 
 def flush_dirty_user_seen() -> int:
-    """Batch-persist dirty last_seen_at timestamps in one single SQLite transaction."""
-    if not _DIRTY_SEEN_UIDS:
+    """Batch-persist dirty last_seen_at timestamps (users + sessions) in one single SQLite transaction."""
+    if not _DIRTY_SEEN_UIDS and not _DIRTY_SEEN_JTIS:
         return 0
-    batch = set(_DIRTY_SEEN_UIDS)
-    _DIRTY_SEEN_UIDS.difference_update(batch)
-    uids = list(batch)
-    if not uids:
+    uid_batch = set(_DIRTY_SEEN_UIDS)
+    _DIRTY_SEEN_UIDS.difference_update(uid_batch)
+    jti_batch = set(_DIRTY_SEEN_JTIS)
+    _DIRTY_SEEN_JTIS.difference_update(jti_batch)
+    uids = list(uid_batch)
+    jtis = list(jti_batch)
+    if not uids and not jtis:
         return 0
     try:
-        placeholders = ",".join("?" for _ in uids)
         with get_db() as conn:
-            conn.execute(
-                f"UPDATE users SET last_seen_at = datetime('now') WHERE id IN ({placeholders})",
-                uids,
-            )
-        return len(uids)
+            if uids:
+                placeholders = ",".join("?" for _ in uids)
+                conn.execute(
+                    f"UPDATE users SET last_seen_at = datetime('now') WHERE id IN ({placeholders})",
+                    uids,
+                )
+            if jtis:
+                jplaceholders = ",".join("?" for _ in jtis)
+                conn.execute(
+                    f"UPDATE user_sessions SET last_seen_at = datetime('now') WHERE jti IN ({jplaceholders}) AND revoked_at IS NULL",
+                    jtis,
+                )
+        return len(uids) + len(jtis)
     except Exception:
         return 0
 
@@ -158,15 +462,164 @@ def revoke_user_sessions(user_id: int) -> None:
     """Immediately invalidate all active session cookies for a user."""
     uid = int(user_id)
     mark_user_offline(uid)
+    for j in [j for j, (suid, _) in list(_SESSION_LAST_SEEN.items()) if suid == uid]:
+        _SESSION_LAST_SEEN.pop(j, None)
+        _SESSION_LAST_DB_SEEN.pop(j, None)
+        _KNOWN_ACTIVE_JTIS.discard(j)
+        _DIRTY_SEEN_JTIS.discard(j)
     try:
         with get_db() as conn:
             conn.execute(
                 "UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?",
                 (uid,),
             )
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                (uid,),
+            )
     except Exception:
         pass
     invalidate_auth_cache()
+
+
+def mark_user_sessions_revoked_in_db(user_id: int) -> None:
+    """Mark existing session rows as revoked (e.g. after password change bumps token_version)."""
+    uid = int(user_id)
+    for j in [j for j, (suid, _) in list(_SESSION_LAST_SEEN.items()) if suid == uid]:
+        _SESSION_LAST_SEEN.pop(j, None)
+        _SESSION_LAST_DB_SEEN.pop(j, None)
+        _KNOWN_ACTIVE_JTIS.discard(j)
+        _DIRTY_SEEN_JTIS.discard(j)
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE user_sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL",
+                (uid,),
+            )
+    except Exception:
+        pass
+
+
+def list_user_sessions(
+    user_id: int,
+    current_jti: Optional[str] = None,
+    stream_counts: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Return all active (non-revoked, non-expired) per-device sessions for a user."""
+    uid = int(user_id)
+    now_wall = time.time()
+    now_i = int(now_wall)
+    sc = stream_counts or {}
+    with get_db() as conn:
+        urow = conn.execute(
+            "SELECT COALESCE(token_version, 1) AS token_version, is_active FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if not urow or not urow["is_active"]:
+            return []
+        cur_tv = int(urow["token_version"] or 1)
+        rows = conn.execute(
+            """
+            SELECT jti, ip, user_agent, device_label, device_type, created_at, last_seen_at, expires_at
+            FROM user_sessions
+            WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? AND token_version = ?
+            ORDER BY last_seen_at DESC, created_at DESC
+            """,
+            (uid, now_i, cur_tv),
+        ).fetchall()
+
+    eff_ttl = resolve_user_ttl_seconds(uid)
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        jti = str(r["jti"])
+        if jti in _REVOKED_JTIS and _REVOKED_JTIS[jti] > now_i:
+            continue
+        created_str = str(r["created_at"] or "")
+        # Filter out sessions expired under dynamically shortened user/role TTL
+        eff_exp = int(r["expires_at"] or 0)
+        if created_str:
+            try:
+                c_dt = datetime.strptime(created_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                dyn_exp = int(c_dt.timestamp()) + eff_ttl
+                if dyn_exp <= now_i:
+                    continue
+                eff_exp = min(eff_exp, dyn_exp)
+            except Exception:
+                pass
+
+        mem_entry = _SESSION_LAST_SEEN.get(jti)
+        mem_ts = mem_entry[1] if mem_entry else None
+        last_seen_str = str(r["last_seen_at"] or created_str)
+        if mem_ts is not None:
+            mem_iso = datetime.fromtimestamp(mem_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            if mem_iso > last_seen_str:
+                last_seen_str = mem_iso
+        active_streams = int(sc.get(jti, 0))
+        is_on = active_streams > 0
+        if not is_on and mem_ts is not None:
+            is_on = (now_wall - mem_ts) <= _ONLINE_WINDOW_SEC
+        if not is_on and last_seen_str:
+            try:
+                s_dt = datetime.strptime(last_seen_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                is_on = (now_wall - s_dt.timestamp()) <= _ONLINE_WINDOW_SEC
+            except Exception:
+                pass
+
+        out.append(
+            {
+                "jti": jti,
+                "ip": str(r["ip"] or ""),
+                "user_agent": str(r["user_agent"] or ""),
+                "device_label": str(r["device_label"] or "Браузер"),
+                "device_type": str(r["device_type"] or "desktop"),
+                "created_at": created_str,
+                "last_seen_at": last_seen_str,
+                "expires_at": datetime.fromtimestamp(eff_exp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "is_current": bool(current_jti and jti == current_jti),
+                "is_online": is_on,
+                "active_streams": active_streams,
+            }
+        )
+    out.sort(key=lambda s: (0 if s["is_current"] else 1, 0 if s["is_online"] else 1, -(1 if s["last_seen_at"] else 0)))
+    return out
+
+
+def get_active_session_counts() -> Dict[int, Dict[str, Any]]:
+    """Return active non-revoked session counts & latest device/IP per user_id in one SQL query."""
+    now_i = int(time.time())
+    res: Dict[int, Dict[str, Any]] = {}
+    try:
+        with get_db() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.user_id, s.jti, s.ip, s.device_label, s.last_seen_at
+                FROM user_sessions s
+                INNER JOIN users u ON u.id = s.user_id
+                WHERE u.is_active = 1
+                  AND s.revoked_at IS NULL
+                  AND s.expires_at > ?
+                  AND s.token_version = COALESCE(u.token_version, 1)
+                ORDER BY s.last_seen_at DESC, s.created_at DESC
+                """,
+                (now_i,),
+            ).fetchall()
+        for r in rows:
+            jti = str(r["jti"])
+            if jti in _REVOKED_JTIS and _REVOKED_JTIS[jti] > now_i:
+                continue
+            uid = int(r["user_id"])
+            entry = res.get(uid)
+            if entry is None:
+                res[uid] = {
+                    "count": 1,
+                    "last_ip": str(r["ip"] or ""),
+                    "last_device": str(r["device_label"] or ""),
+                }
+            else:
+                entry["count"] += 1
+    except Exception:
+        pass
+    return res
 
 
 def create_session_token(
@@ -245,6 +698,12 @@ def _verify_session_payload(token: Optional[str]) -> Optional[Dict[str, Any]]:
         payload = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
         if int(payload.get("exp", 0)) < int(time.time()):
             return None
+        jti = _token_jti_from_payload(token, payload)
+        rev_jti_exp = _REVOKED_JTIS.get(jti)
+        if rev_jti_exp is not None:
+            if rev_jti_exp > int(time.time()):
+                return None
+            _REVOKED_JTIS.pop(jti, None)
         payload["uid"] = int(payload["uid"])
         return payload
     except Exception:
@@ -313,6 +772,16 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         tok_tv = int(payload.get("tv", 1) or 1)
         if tok_tv != cur_tv:
             return None
+        jti = _token_jti_from_payload(token, payload)
+        sess_row = conn.execute(
+            "SELECT revoked_at FROM user_sessions WHERE jti = ?",
+            (jti,),
+        ).fetchone()
+        if sess_row is not None:
+            if sess_row["revoked_at"] is not None:
+                _REVOKED_JTIS[jti] = max(int(payload.get("exp", now_wall + 60)), now_wall + 60)
+                return None
+            _KNOWN_ACTIVE_JTIS.add(jti)
         # Enforce updated session TTL dynamically on sessions issued with 'iat'
         eff_exp = int(payload.get("exp", now_wall + 60))
         tok_iat = payload.get("iat")
@@ -391,12 +860,18 @@ def load_user_by_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def get_current_user(
+    request: Request,
     cctv_session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> Dict[str, Any]:
     user = load_user_by_token(cctv_session)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Требуется авторизация")
-    touch_user_seen(int(user["id"]))
+    ensure_session_tracked(
+        cctv_session,
+        int(user["id"]),
+        ip=_resolve_request_ip(request),
+        user_agent=request.headers.get("user-agent", ""),
+    )
     return user
 
 

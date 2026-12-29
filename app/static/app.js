@@ -18,6 +18,9 @@
     bgPauseTimer: null,
     bgPausedTour: false,
     bgSuspended: false,
+    bwMode: ["auto", "live", "eco"].includes(localStorage.getItem("cctv_bw_mode"))
+      ? localStorage.getItem("cctv_bw_mode")
+      : "auto",
     fsSlotIdx: null,
     fsAutoHdSlot: null,
     cellObserver: null,
@@ -791,6 +794,14 @@
   }
   wirePasswordEyes(document);
 
+  const mySessionsBtn = $("#btn-my-sessions");
+  if (mySessionsBtn) {
+    mySessionsBtn.addEventListener("click", () => {
+      if (!state.user) return;
+      openUserSessionsModal(state.user.id, state.user.username, true);
+    });
+  }
+
   $("#btn-change-pass").addEventListener("click", () => {
     openModal(
       window.CctvI18n.t("Смена пароля", "Change password"),
@@ -1029,19 +1040,160 @@
     closeMobileFocusViewer();
   }
 
+  // ---------- Bandwidth Saver (Auto-SD in small tiles + Eco 1fps mode + Warm GOP background pause) ----------
+  function isSlowConnection() {
+    try {
+      const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (!conn) return false;
+      if (conn.saveData) return true;
+      return ["slow-2g", "2g", "3g"].includes(String(conn.effectiveType || "").toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  function shouldUseEcoForDesktopSlot(slotIdx) {
+    if (state.fsSlotIdx === slotIdx) return false; // Fullscreen is ALWAYS smooth live video
+    if (state.gridSize === 1) return false; // 1x1 single camera is ALWAYS live
+    if (state.recorders.has(slotIdx)) return false; // Active local recording must stay live
+    if (state.bwMode === "eco") return true;
+    if (state.bwMode === "auto") return state.gridSize >= 4 || isSlowConnection();
+    return false;
+  }
+
+  function shouldUseEcoForMobileCard() {
+    if (state.bwMode === "eco") return true;
+    if (state.bwMode === "auto") return isSlowConnection();
+    return false;
+  }
+
+  function getEffectiveDesktopQuality(slotIdx, cam, slot) {
+    if (!cam || !cam.has_sub) return "main";
+    if (!canUseHd()) return "sub";
+    if (state.bwMode !== "live") {
+      if (state.fsSlotIdx === slotIdx) {
+        if (slot && slot.fsQualityOverride) return slot.fsQualityOverride;
+        return "main"; // Auto-HD on fullscreen
+      }
+      if (state.gridSize >= 2 && !(slot && slot.manualHd)) {
+        return "sub"; // Auto-SD on small grid tiles
+      }
+    }
+    return slot && slot.quality === "main" ? "main" : "sub";
+  }
+
+  function syncBandwidthUiControls() {
+    const sel = $("#bw-mode-select");
+    if (sel && sel.value !== state.bwMode) sel.value = state.bwMode;
+    const mobBtn = $("#mob-bw-btn");
+    if (mobBtn) {
+      const icon = state.bwMode === "eco" ? "📉" : state.bwMode === "live" ? "⚡" : "🌿";
+      mobBtn.textContent = icon;
+      mobBtn.classList.toggle("active", state.bwMode === "eco");
+      mobBtn.title =
+        state.bwMode === "eco"
+          ? window.CctvI18n.t("Трафик: Эконом 1к/с (нажмите для смены)", "Bandwidth: Eco 1fps (tap to switch)")
+          : state.bwMode === "live"
+          ? window.CctvI18n.t("Трафик: Живой поток (нажмите для смены)", "Bandwidth: Live stream (tap to switch)")
+          : window.CctvI18n.t("Трафик: Авто (нажмите для смены)", "Bandwidth: Auto (tap to switch)");
+    }
+  }
+
+  function applyBandwidthModeToAllPlayers() {
+    syncBandwidthUiControls();
+    let stagger = 0;
+    for (const [slotIdx, player] of state.players.entries()) {
+      const slot = state.slots[slotIdx];
+      const cam = slot ? state.cameraMap.get(slot.cameraId) : null;
+      if (!slot || !cam) continue;
+      const wantEco = shouldUseEcoForDesktopSlot(slotIdx);
+      const wantQ = getEffectiveDesktopQuality(slotIdx, cam, slot);
+      const entry = state.cellMap.get(slotIdx);
+      if (entry) {
+        const lbl = wantQ === "sub" ? "SD" : "HD";
+        if (entry.qBtn) entry.qBtn.textContent = lbl;
+        if (entry.hoverQBtn) {
+          entry.hoverQBtn.textContent = lbl;
+          entry.hoverQBtn.classList.toggle("is-hd", wantQ === "main");
+        }
+      }
+      if (player.quality !== wantQ) player.setQuality(wantQ);
+      if (player.ecoMode !== wantEco) player.setEcoMode(wantEco, stagger++ * 35);
+    }
+    const wantMobEco = shouldUseEcoForMobileCard();
+    let mStagger = 0;
+    for (const player of mobState.players.values()) {
+      if (player.ecoMode !== wantMobEco) player.setEcoMode(wantMobEco, mStagger++ * 35);
+    }
+  }
+
+  function setBandwidthMode(mode, notify = true) {
+    if (!["auto", "live", "eco"].includes(mode)) return;
+    state.bwMode = mode;
+    try { localStorage.setItem("cctv_bw_mode", mode); } catch {}
+    if (mode !== "live") {
+      // Clear per-tile manual HD flags when switching into Auto/Eco so Auto-SD takes effect immediately
+      for (const s of state.slots) {
+        if (s) delete s.manualHd;
+      }
+    }
+    applyBandwidthModeToAllPlayers();
+    if (notify) {
+      const label =
+        mode === "eco"
+          ? window.CctvI18n.t("Экономный трафик: 1 к/с в сетке (живое видео в полном экране)", "Eco traffic: 1fps in grid (live video in fullscreen)")
+          : mode === "live"
+          ? window.CctvI18n.t("Режим «Живой»: плавный поток на всех камерах", "Live mode: smooth video on all cameras")
+          : window.CctvI18n.t("Режим «Авто»: Авто-SD в сетке, HD в полном экране, 1 к/с на 4×4+", "Auto mode: Auto-SD in grid, HD in fullscreen, 1fps on 4×4+");
+      showToast(label);
+    }
+  }
+
+  const bwModeSelect = $("#bw-mode-select");
+  if (bwModeSelect) {
+    bwModeSelect.value = state.bwMode;
+    bwModeSelect.addEventListener("change", () => setBandwidthMode(bwModeSelect.value, true));
+  }
+  const mobBwBtn = $("#mob-bw-btn");
+  if (mobBwBtn) {
+    mobBwBtn.addEventListener("click", () => {
+      const next = state.bwMode === "auto" ? "eco" : state.bwMode === "eco" ? "live" : "auto";
+      setBandwidthMode(next, true);
+    });
+  }
+  syncBandwidthUiControls();
+  try {
+    const netConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (netConn && typeof netConn.addEventListener === "function") {
+      netConn.addEventListener("change", () => {
+        if (state.bwMode === "auto") applyBandwidthModeToAllPlayers();
+      });
+    }
+  } catch {}
+
   // Keep all active grid streams warm across fullscreen enter/exit so exiting fullscreen is instant
-  // with ZERO camera reconnecting; quality (SD/HD) is switched on-demand right inside the fullscreen bar.
+  // with ZERO camera reconnecting; fullscreen promotes only the focused camera to live HD if in Eco/Auto-SD.
   function syncLiveFullscreenState() {
     const fsEl = document.fullscreenElement || document.querySelector(".cell-video-wrap.is-pseudo-fs");
     const fsCell = fsEl ? fsEl.closest(".grid-cell") : null;
     const newFsSlot = fsCell ? Number(fsCell.dataset.slotIdx) : null;
+    const prevFsSlot = state.fsSlotIdx;
     if (newFsSlot !== null && !Number.isNaN(newFsSlot)) {
+      if (prevFsSlot !== newFsSlot && state.slots[newFsSlot]) {
+        delete state.slots[newFsSlot].fsQualityOverride;
+      }
       state.fsSlotIdx = newFsSlot;
       for (const t of state.offscreenTimers.values()) clearTimeout(t);
       state.offscreenTimers.clear();
     } else {
+      if (prevFsSlot !== null && state.slots[prevFsSlot]) {
+        delete state.slots[prevFsSlot].fsQualityOverride;
+      }
       state.fsSlotIdx = null;
       state.fsAutoHdSlot = null;
+    }
+    if (prevFsSlot !== state.fsSlotIdx) {
+      applyBandwidthModeToAllPlayers();
     }
   }
 
@@ -1060,11 +1212,52 @@
     }
   });
 
-  // Keep live streams running warm in the background (player.js continuously trims old buffer >10s
-  // to keep RAM flat) so restoring a minimized browser / switching back is ALWAYS instant (0ms)!
+  // Server-side Warm GOP Hub + Background Traffic Pause:
+  // - Quick Alt-Tab (<12s): stays live (0ms).
+  // - Minimized >12s: suspends client WS so client bandwidth drops to 0 Mbps while server holds
+  //   the stream warm with its latest keyframe GOP -> instant ~0.2-0.4s resume when window restores!
   document.addEventListener("visibilitychange", () => {
-    if (!state.user || document.hidden) return;
-    if (state.activeView === "live") {
+    if (!state.user) return;
+    if (document.hidden) {
+      clearTimeout(state.bgPauseTimer);
+      state.bgPauseTimer = setTimeout(() => {
+        state.bgPauseTimer = null;
+        if (!document.hidden || !state.user || state.activeView !== "live") return;
+        state.bgSuspended = true;
+        for (const [slotIdx, player] of state.players.entries()) {
+          if (state.recorders.has(slotIdx)) continue; // keep active local recording alive
+          player.suspend("bg");
+        }
+        for (const player of mobState.players.values()) {
+          player.suspend("bg");
+        }
+        if (mobFocus.player) {
+          mobFocus.player.suspend("bg");
+        }
+        updateMobileLiveCounter();
+      }, 12000);
+      return;
+    }
+
+    clearTimeout(state.bgPauseTimer);
+    state.bgPauseTimer = null;
+    if (state.activeView !== "live") return;
+
+    if (state.bgSuspended) {
+      state.bgSuspended = false;
+      let idx = 0;
+      for (const player of state.players.values()) {
+        player.resume("bg", idx++ * 20);
+      }
+      let mIdx = 0;
+      for (const player of mobState.players.values()) {
+        player.resume("bg", mIdx++ * 20);
+      }
+      if (mobFocus.player) {
+        mobFocus.player.resume("bg", 0);
+      }
+      updateMobileLiveCounter();
+    } else {
       for (const player of state.players.values()) {
         if (typeof player.nudgeOnVisible === "function") player.nudgeOnVisible(true);
       }
@@ -1207,9 +1400,11 @@
             if (!player) {
               const initQ = cardEntry.cam.has_sub ? "sub" : "main";
               player = new window.CCTVPlayer(cardEntry.video, camId, initQ, cardEntry.updateStatus);
+              player.ecoMode = shouldUseEcoForMobileCard();
               mobState.players.set(camId, player);
               player.start(stagger++ * 55);
             } else if (player.suspended) {
+              player.ecoMode = shouldUseEcoForMobileCard();
               player.resume("offscreen", stagger++ * 45);
             }
           } else {
@@ -1581,9 +1776,14 @@
     });
 
     muteBtn.addEventListener("click", () => {
-      video.muted = !video.muted;
-      muteBtn.textContent = video.muted ? "🔇" : "🔊";
-      muteBtn.classList.toggle("active", !video.muted);
+      const wantAudio = video.muted;
+      if (mobFocus.player && typeof mobFocus.player.setAudioEnabled === "function") {
+        mobFocus.player.setAudioEnabled(wantAudio);
+      } else {
+        video.muted = !wantAudio;
+      }
+      muteBtn.textContent = wantAudio ? "🔊" : "🔇";
+      muteBtn.classList.toggle("active", wantAudio);
       bumpChromeAutoHide();
     });
 
@@ -2702,8 +2902,8 @@
       }
 
       const isPlaying = Boolean(slot.playing);
-      const effectiveQ = !canUseHd() && cam.has_sub ? "sub" : slot.quality;
-      slot.quality = effectiveQ;
+      const effectiveQ = getEffectiveDesktopQuality(slotIdx, cam, slot);
+      const wantEco = shouldUseEcoForDesktopSlot(slotIdx);
       const qLabel = effectiveQ === "sub" ? "SD" : "HD";
 
       // Case 2: Same camera is already mounted in this slot -> reconcile ONLY this slot in-place!
@@ -2744,11 +2944,15 @@
             existing.pauseBtn.classList.remove("active-state");
           }
           const newPlayer = new window.CCTVPlayer(existing.video, cam.id, effectiveQ, existing.updateStatus);
+          newPlayer.ecoMode = wantEco;
           state.players.set(slotIdx, newPlayer);
           newPlayer.start(startStaggerIdx++ * 65);
         } else if (isPlaying && activePlayer) {
           if (activePlayer.quality !== effectiveQ) {
             activePlayer.setQuality(effectiveQ);
+          }
+          if (activePlayer.ecoMode !== wantEco) {
+            activePlayer.setEcoMode(wantEco, 0);
           }
           if (existing.psBtn) {
             existing.psBtn.innerHTML = "&#9632;";
@@ -2976,6 +3180,15 @@
 
       cell.querySelector(".btn-h-snap").addEventListener("click", (e) => {
         e.stopPropagation();
+        const curPlayer = state.players.get(slotIdx);
+        if (curPlayer && curPlayer.ecoMode && curPlayer.ecoObjectUrl) {
+          const a = document.createElement("a");
+          a.href = curPlayer.ecoObjectUrl;
+          a.download = `${safeName(cam.name)}_${fileStamp()}.jpg`;
+          a.click();
+          showToast(`${window.CctvI18n.t("Снимок сохранён:", "Snapshot saved:")} ${cam.name}`);
+          return;
+        }
         if (!video.videoWidth || !video.videoHeight) {
           if (video.poster && video.poster.startsWith("data:image/")) {
             const a = document.createElement("a");
@@ -3080,13 +3293,19 @@
         }
       });
 
-      // --- Audio Mute / Unmute ---
+      // --- Audio Mute / Unmute (Video-only while muted to save bandwidth & go2rtc audio CPU) ---
       const muteBtn = cell.querySelector(".btn-h-mute");
       muteBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        video.muted = !video.muted;
-        muteBtn.innerHTML = video.muted ? "&#128263;" : "&#128266;";
-        muteBtn.classList.toggle("active-state", !video.muted);
+        const wantAudio = video.muted;
+        const activePlayer = state.players.get(slotIdx);
+        if (activePlayer && typeof activePlayer.setAudioEnabled === "function") {
+          activePlayer.setAudioEnabled(wantAudio);
+        } else {
+          video.muted = !wantAudio;
+        }
+        muteBtn.innerHTML = wantAudio ? "&#128266;" : "&#128263;";
+        muteBtn.classList.toggle("active-state", wantAudio);
       });
 
       const updateStatus = (status, text) => {
@@ -3136,6 +3355,7 @@
 
       if (isPlaying) {
         const player = new window.CCTVPlayer(video, cam.id, effectiveQ, updateStatus);
+        player.ecoMode = wantEco;
         state.players.set(slotIdx, player);
         player.start(startStaggerIdx++ * 65);
       }
@@ -3153,16 +3373,23 @@
         e.stopPropagation();
         const curSlot = state.slots[slotIdx];
         if (!curSlot) return;
-        curSlot.quality = curSlot.quality === "sub" ? "main" : "sub";
-        const lbl = curSlot.quality === "sub" ? "SD" : "HD";
+        const curPlayer = state.players.get(slotIdx);
+        const currentEffQ = curPlayer ? curPlayer.quality : getEffectiveDesktopQuality(slotIdx, cam, curSlot);
+        const nextQ = currentEffQ === "sub" ? "main" : "sub";
+        if (state.fsSlotIdx === slotIdx) {
+          curSlot.fsQualityOverride = nextQ;
+        } else {
+          curSlot.quality = nextQ;
+          curSlot.manualHd = nextQ === "main";
+          saveLayout();
+        }
+        const lbl = nextQ === "sub" ? "SD" : "HD";
         if (qBtn) qBtn.textContent = lbl;
         if (hoverQBtn) {
           hoverQBtn.textContent = lbl;
-          hoverQBtn.classList.toggle("is-hd", curSlot.quality === "main");
+          hoverQBtn.classList.toggle("is-hd", nextQ === "main");
         }
-        saveLayout();
-        const curPlayer = state.players.get(slotIdx);
-        if (curPlayer) curPlayer.setQuality(curSlot.quality);
+        if (curPlayer) curPlayer.setQuality(nextQ);
         renderSidebar();
       };
 
@@ -5511,6 +5738,10 @@
       const tooltipParts = [];
       if (loginFull) tooltipParts.push(`${window.CctvI18n.t("Последний вход:", "Last login:")} ${loginFull}`);
       if (seenFull) tooltipParts.push(`${window.CctvI18n.t("Активность:", "Last active:")} ${seenFull}`);
+      if (u.last_session_device || u.last_session_ip) {
+        tooltipParts.push(`${window.CctvI18n.t("Устройство:", "Device:")} ${[u.last_session_device, u.last_session_ip].filter(Boolean).join(" · ")}`);
+      }
+      const sessCnt = Number(u.active_sessions_count || 0);
       const activityTip = tooltipParts.join("\n");
       const activitySub = isOnline
         ? (u.last_login_at
@@ -5539,11 +5770,13 @@
         <td data-label="${esc(window.CctvI18n.t("Статус", "Status"))}"><div class="td-badges-wrap">${u.is_active ? window.CctvI18n.t("<span class=\"badge green\">Активен</span>", "<span class=\"badge green\">Active</span>") : window.CctvI18n.t("<span class=\"badge red\">Отключён</span>", "<span class=\"badge red\">Disabled</span>")} ${hdBadge} ${archBadge} ${auditBadge} ${statsBadge} ${renBadge} ${ttlBadge}</div></td>
         <td data-label="${esc(window.CctvI18n.t("Камеры", "Cameras"))}"><div class="td-badges-wrap">${accessText}</div></td>
         <td class="td-actions">
+          <button class="btn small btn-sessions" title="${esc(window.CctvI18n.t("Посмотреть все активные устройства и выйти на конкретном", "View active devices and sign out of a specific device"))}">💻 ${window.CctvI18n.t("Устройства", "Devices")}${sessCnt > 0 ? ` (${sessCnt})` : ""}</button>
           <button class="btn small btn-edit">${window.CctvI18n.t("Права / Изменить", "Permissions / Edit")}</button>
           ${u.id !== state.user.id ? `<button class="btn small btn-revoke" title="${window.CctvI18n.t("Завершить все активные сессии пользователя", "Revoke all active sessions for this user")}">${window.CctvI18n.t("Выгнать", "Kick")}</button>` : ""}
           ${u.id !== state.user.id ? window.CctvI18n.t("<button class=\"btn small danger btn-del\">Удалить</button>", "<button class=\"btn small danger btn-del\">Delete</button>") : ""}
         </td>
       `;
+      tr.querySelector(".btn-sessions").onclick = () => openUserSessionsModal(u.id, u.username, false);
       tr.querySelector(".btn-edit").onclick = () => openUserModal(u);
       const revBtn = tr.querySelector(".btn-revoke");
       if (revBtn) {
@@ -5576,6 +5809,163 @@
     }
   }
 
+  async function openUserSessionsModal(targetUserId, targetUsername, isSelfMode = false) {
+    const title = isSelfMode
+      ? window.CctvI18n.t("Мои активные устройства", "My active devices")
+      : `${window.CctvI18n.t("Активные устройства:", "Active devices:")} ${targetUsername}`;
+    openModal(
+      title,
+      `<div class="muted small-text" style="padding:18px 0;text-align:center">${window.CctvI18n.t("Загрузка списка устройств...", "Loading active devices...")}</div>`
+    );
+
+    async function refreshSessionsBody() {
+      const modalBody = $("#modal-body");
+      if (!modalBody) return;
+      try {
+        const url = isSelfMode ? "/api/me/sessions" : `/api/security/users/${targetUserId}/sessions`;
+        const data = await api(url);
+        const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+        const canRevoke = isSelfMode || Boolean(data.can_revoke);
+
+        const iconFor = (dtype) => (dtype === "mobile" ? "📱" : dtype === "tablet" ? "📟" : "💻");
+        let listHtml = "";
+        if (sessions.length === 0) {
+          listHtml = `<div class="muted small-text" style="padding:20px 0;text-align:center">${window.CctvI18n.t("Активных сессий нет (пользователь не входил или все сессии завершены)", "No active sessions found")}</div>`;
+        } else {
+          listHtml = `<div class="sessions-list">${sessions
+            .map((s) => {
+              const curBadge = s.is_current
+                ? `<span class="badge blue">${window.CctvI18n.t("Текущее устройство", "This device")}</span>`
+                : "";
+              const onBadge = `<span class="user-online-pill ${s.is_online ? "online" : "offline"}"><i class="u-dot"></i>${s.is_online ? window.CctvI18n.t("Онлайн", "Online") : window.CctvI18n.t("Офлайн", "Offline")}</span>`;
+              const streamBadge =
+                Number(s.active_streams || 0) > 0
+                  ? `<span class="badge cyan">📹 ${s.active_streams} ${window.CctvI18n.t("пот.", "str.")}</span>`
+                  : "";
+              const revokeBtn = canRevoke
+                ? `<button type="button" class="btn small danger btn-revoke-one-sess" data-jti="${esc(s.jti)}" data-dev="${esc(s.device_label)}" data-ip="${esc(s.ip)}" data-current="${s.is_current ? "1" : "0"}">${window.CctvI18n.t("Выйти на этом устройстве", "Sign out this device")}</button>`
+                : "";
+              return `
+                <div class="session-card ${s.is_current ? "is-current" : ""} ${s.is_online ? "is-online" : ""}" title="${esc(s.user_agent || "")}">
+                  <div class="session-card-top">
+                    <div class="session-dev-title">
+                      <span class="session-dev-icon">${iconFor(s.device_type)}</span>
+                      <span>${esc(s.device_label || window.CctvI18n.t("Браузер", "Browser"))}</span>
+                      ${curBadge}
+                      ${onBadge}
+                      ${streamBadge}
+                    </div>
+                    ${revokeBtn}
+                  </div>
+                  <div class="session-meta-grid">
+                    <div class="session-meta-item">IP: <b>${esc(s.ip || "—")}</b></div>
+                    <div class="session-meta-item">${window.CctvI18n.t("Вход:", "Signed in:")} <b>${esc(fmtLocalDateTime(s.created_at, true) || "—")}</b></div>
+                    <div class="session-meta-item">${window.CctvI18n.t("Активность:", "Last active:")} <b>${esc(s.is_online ? window.CctvI18n.t("сейчас", "now") : (fmtRelativeSeen(s.last_seen_at) || "—"))}</b></div>
+                    <div class="session-meta-item">${window.CctvI18n.t("Истекает:", "Expires:")} <b>${esc(fmtLocalDateTime(s.expires_at, false) || "—")}</b></div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")}</div>`;
+        }
+
+        const canKickOthersSelf = isSelfMode && sessions.length > 1;
+        const canKickAllAdmin = !isSelfMode && canRevoke && sessions.length > 0 && Number(targetUserId) !== Number(state.user.id);
+        modalBody.innerHTML = `
+          <p class="muted small-text" style="margin:0 0 12px">
+            ${window.CctvI18n.t(
+              "Список устройств с активным входом. При выходе на конкретном устройстве его живые потоки и сессия завершатся мгновенно, не затрагивая остальные устройства.",
+              "Active logged-in devices. Signing out a specific device disconnects its live streams and session immediately without affecting other devices."
+            )}
+          </p>
+          ${listHtml}
+          <div class="sessions-modal-footer">
+            <span class="muted small-text">${window.CctvI18n.t("Всего устройств:", "Total devices:")} <b>${sessions.length}</b></span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn small" id="btn-sess-refresh">↻ ${window.CctvI18n.t("Обновить", "Refresh")}</button>
+              ${canKickOthersSelf ? `<button type="button" class="btn small danger" id="btn-sess-revoke-others">${window.CctvI18n.t("Выйти на остальных устройствах", "Sign out other devices")}</button>` : ""}
+              ${canKickAllAdmin ? `<button type="button" class="btn small danger" id="btn-sess-revoke-all">${window.CctvI18n.t("Выгнать со всех устройств", "Sign out all devices")}</button>` : ""}
+              <button type="button" class="btn small" id="btn-sess-close">${window.CctvI18n.t("Закрыть", "Close")}</button>
+            </div>
+          </div>
+        `;
+
+        const refBtn = modalBody.querySelector("#btn-sess-refresh");
+        if (refBtn) refBtn.onclick = () => refreshSessionsBody();
+        const closeBtn = modalBody.querySelector("#btn-sess-close");
+        if (closeBtn) closeBtn.onclick = () => closeModal();
+
+        modalBody.querySelectorAll(".btn-revoke-one-sess").forEach((btn) => {
+          btn.onclick = async () => {
+            const jti = btn.dataset.jti;
+            const dev = btn.dataset.dev || "";
+            const ip = btn.dataset.ip || "";
+            const isCur = btn.dataset.current === "1";
+            const msg = isCur
+              ? window.CctvI18n.t("Завершить сессию на текущем устройстве? Потребуется повторный вход.", "Sign out of this current device? You will need to sign in again.")
+              : `${window.CctvI18n.t("Выйти на устройстве «", "Sign out device “")}${dev}${ip ? ` (${ip})` : ""}${window.CctvI18n.t("»?", "”?")}`;
+            if (!confirm(msg)) return;
+            try {
+              const ep = isSelfMode
+                ? `/api/me/sessions/${encodeURIComponent(jti)}/revoke`
+                : `/api/admin/users/${targetUserId}/sessions/${encodeURIComponent(jti)}/revoke`;
+              const res = await api(ep, { method: "POST" });
+              if (res && res.signed_out_current) {
+                closeModal();
+                showLogin();
+                return;
+              }
+              showToast(window.CctvI18n.t("Устройство отключено", "Device signed out"));
+              await refreshSessionsBody();
+              if (state.user && state.user.role === "admin") {
+                state.adminUsers = await api("/api/admin/users").catch(() => state.adminUsers);
+                renderAdminUsers();
+                if (!$("#admin-tab-security").classList.contains("hidden")) loadSecurityView("admin");
+              }
+            } catch (err) {
+              alert(window.CctvI18n.error(err.message));
+            }
+          };
+        });
+
+        const revOthersBtn = modalBody.querySelector("#btn-sess-revoke-others");
+        if (revOthersBtn) {
+          revOthersBtn.onclick = async () => {
+            if (!confirm(window.CctvI18n.t("Завершить сессии на всех остальных устройствах кроме текущего?", "Sign out of all other devices except this one?"))) return;
+            try {
+              await api("/api/me/sessions/revoke-others", { method: "POST" });
+              showToast(window.CctvI18n.t("Остальные устройства отключены", "Other devices signed out"));
+              await refreshSessionsBody();
+            } catch (err) {
+              alert(window.CctvI18n.error(err.message));
+            }
+          };
+        }
+
+        const revAllBtn = modalBody.querySelector("#btn-sess-revoke-all");
+        if (revAllBtn) {
+          revAllBtn.onclick = async () => {
+            if (!confirm(`${window.CctvI18n.t("Завершить все сессии пользователя «", "Sign out all devices for “")}${targetUsername}${window.CctvI18n.t("»?", "”?")}`)) return;
+            try {
+              await api(`/api/admin/users/${targetUserId}/revoke-sessions`, { method: "POST" });
+              showToast(window.CctvI18n.t("Все сессии пользователя завершены", "All user sessions revoked"));
+              await refreshSessionsBody();
+              state.adminUsers = await api("/api/admin/users").catch(() => state.adminUsers);
+              renderAdminUsers();
+              if (!$("#admin-tab-security").classList.contains("hidden")) loadSecurityView("admin");
+            } catch (err) {
+              alert(window.CctvI18n.error(err.message));
+            }
+          };
+        }
+      } catch (err) {
+        modalBody.innerHTML = `<div class="error-msg">${esc(window.CctvI18n.error(err.message))}</div>`;
+      }
+    }
+
+    await refreshSessionsBody();
+  }
+
   const AUDIT_ACTION_LABELS = {
     initial_setup: ["Первичная настройка", "Initial setup"],
     setup_import: ["Восстановление бэкапа", "Setup backup import"],
@@ -5584,6 +5974,7 @@
     login_locked: ["Блокировка перебора", "Brute-force lockout"],
     logout: ["Выход", "Sign out"],
     password_change: ["Смена пароля", "Password changed"],
+    session_revoked: ["Выход с устройства", "Device signed out"],
     sessions_revoked: ["Сброс сессий", "Sessions revoked"],
     user_create: ["Создан пользователь", "User created"],
     user_update: ["Изменён пользователь", "User updated"],
@@ -5684,14 +6075,23 @@
               const sub = u.last_login_at
                 ? `${window.CctvI18n.t("Вход:", "Login:")} ${fmtLocalDateTime(u.last_login_at)}`
                 : window.CctvI18n.t("Не заходил", "Never");
+              const devCnt = Number(u.active_sessions_count || 0);
+              const devInfo = [u.last_session_device, u.last_session_ip].filter(Boolean).join(" · ");
+              const tip = [full || u.username, sub, devInfo, window.CctvI18n.t("Нажмите, чтобы посмотреть устройства", "Click to inspect devices")].filter(Boolean).join(" — ");
               return `
-                <div class="sec-online-chip ${on ? "online" : ""}" title="${esc(full || u.username)} — ${esc(sub)}">
+                <button type="button" class="sec-online-chip ${on ? "online" : ""}" data-uid="${u.id}" data-uname="${esc(u.username)}" title="${esc(tip)}">
                   <span class="user-online-pill ${on ? "online" : "offline"}"><i class="u-dot"></i>${on ? window.CctvI18n.t("Онлайн", "Online") : window.CctvI18n.t("Офлайн", "Offline")}</span>
                   <b>${esc(u.username)}</b>
+                  <span class="sec-dev-pill">💻 ${devCnt}</span>
                   <span class="muted">${esc(sub)}</span>
-                </div>`;
+                </button>`;
             })
             .join("");
+          onlineEl.querySelectorAll(".sec-online-chip[data-uid]").forEach((chip) => {
+            chip.addEventListener("click", () => {
+              openUserSessionsModal(Number(chip.dataset.uid), chip.dataset.uname || "", false);
+            });
+          });
         }
       }
 

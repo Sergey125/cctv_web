@@ -21,6 +21,13 @@ class CCTVPlayer {
     this.destroyed = false;
     this.suspendReasons = new Set();
     this.pausedByUser = false;
+    this.audioEnabled = false;
+    this.ecoMode = false;
+    this.ecoIntervalMs = 1500;
+    this.ecoTimer = null;
+    this.ecoAbort = null;
+    this.ecoObjectUrl = null;
+    this.ecoImgEl = null;
     this.reconnectTimer = null;
     this.startDelayTimer = null;
     this.watchdogTimer = null;
@@ -80,6 +87,10 @@ class CCTVPlayer {
     if (this.destroyed || this.suspended || this.pausedByUser) return;
     clearTimeout(this.startDelayTimer);
     this.startDelayTimer = null;
+    if (this.ecoMode) {
+      this._startEcoLoop(delayMs);
+      return;
+    }
     if (delayMs > 0) {
       this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
       this.startDelayTimer = setTimeout(() => {
@@ -91,9 +102,138 @@ class CCTVPlayer {
     }
   }
 
+  _ensureEcoImg() {
+    if (this.ecoImgEl && this.ecoImgEl.parentNode) return this.ecoImgEl;
+    const parent = this.video && this.video.parentElement;
+    if (!parent) return null;
+    const img = document.createElement("img");
+    img.className = "eco-snap-img";
+    img.alt = "";
+    img.draggable = false;
+    this.video.insertAdjacentElement("afterend", img);
+    this.ecoImgEl = img;
+    return img;
+  }
+
+  _stopEcoLoop(removeImg = false) {
+    clearTimeout(this.ecoTimer);
+    this.ecoTimer = null;
+    if (this.ecoAbort) {
+      try { this.ecoAbort.abort(); } catch {}
+      this.ecoAbort = null;
+    }
+    if (removeImg) {
+      if (this.ecoImgEl && this.ecoImgEl.parentNode) {
+        this.ecoImgEl.remove();
+      }
+      this.ecoImgEl = null;
+      if (this.ecoObjectUrl) {
+        URL.revokeObjectURL(this.ecoObjectUrl);
+        this.ecoObjectUrl = null;
+      }
+    }
+  }
+
+  _startEcoLoop(delayMs = 0) {
+    if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode || document.hidden) return;
+    this._stopEcoLoop(false);
+    this.cleanupConnection(true);
+    const img = this._ensureEcoImg();
+    if (img && !img.src && this.video && this.video.poster) {
+      img.src = this.video.poster;
+    }
+    if (!img || !img.src) {
+      this.onStatus("connecting", window.CctvI18n.t("Эконом 1к/с...", "Eco 1fps..."));
+    }
+    const tick = async () => {
+      this.ecoTimer = null;
+      if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode || document.hidden) return;
+      const ctrl = new AbortController();
+      this.ecoAbort = ctrl;
+      let nextDelay = this.ecoIntervalMs;
+      try {
+        const res = await fetch(
+          `/api/snapshot/${this.cameraId}?quality=${encodeURIComponent(this.quality)}&t=${Date.now()}`,
+          { credentials: "same-origin", cache: "no-store", signal: ctrl.signal }
+        );
+        if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode) return;
+        if (res.status === 401) {
+          this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
+          return;
+        }
+        if (res.status === 403) {
+          this.onStatus("error", window.CctvI18n.t("Нет доступа к камере", "No access to this camera"));
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (this.destroyed || this.suspended || this.pausedByUser || !this.ecoMode) return;
+        const url = URL.createObjectURL(blob);
+        const targetImg = this._ensureEcoImg();
+        if (targetImg) {
+          const prevUrl = this.ecoObjectUrl;
+          this.ecoObjectUrl = url;
+          targetImg.src = url;
+          if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+        } else {
+          URL.revokeObjectURL(url);
+        }
+        this.clearPoster();
+        this.onStatus("online", "");
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        nextDelay = 4000;
+        if (!this.ecoObjectUrl) {
+          this.onStatus("error", window.CctvI18n.t("Нет кадра — повтор...", "No frame — retrying..."));
+        }
+      } finally {
+        if (this.ecoAbort === ctrl) this.ecoAbort = null;
+      }
+      if (!this.destroyed && !this.suspended && !this.pausedByUser && this.ecoMode && !document.hidden) {
+        this.ecoTimer = setTimeout(tick, nextDelay);
+      }
+    };
+    if (delayMs > 0) {
+      this.ecoTimer = setTimeout(tick, delayMs);
+    } else {
+      tick();
+    }
+  }
+
+  setEcoMode(enabled, delayMs = 0) {
+    const want = Boolean(enabled);
+    if (this.ecoMode === want) return;
+    this.ecoMode = want;
+    if (want) {
+      this.captureFrozenFrame();
+      this.cleanupConnection(true);
+      if (!this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
+        this._startEcoLoop(delayMs);
+      }
+    } else {
+      this._stopEcoLoop(true);
+      if (!this.destroyed && !this.suspended && !this.pausedByUser && !document.hidden) {
+        this.start(delayMs);
+      }
+    }
+  }
+
+  setAudioEnabled(enabled) {
+    const want = Boolean(enabled);
+    if (this.video) this.video.muted = !want;
+    if (this.audioEnabled === want) return;
+    this.audioEnabled = want;
+    // Re-negotiate MSE codecs so muted tiles consume zero audio bandwidth & zero go2rtc audio transcoding
+    if (!this.destroyed && !this.suspended && !this.pausedByUser && !this.ecoMode && this.ws) {
+      this.captureFrozenFrame();
+      this._connect();
+    }
+  }
+
   _connect() {
-    if (this.destroyed || this.suspended || this.pausedByUser) return;
+    if (this.destroyed || this.suspended || this.pausedByUser || this.ecoMode) return;
     if (document.hidden) return;
+    this._stopEcoLoop(true);
     this.cleanupConnection(true);
     this.onStatus("connecting", window.CctvI18n.t("Подключение...", "Connecting..."));
 
@@ -123,16 +263,16 @@ class CCTVPlayer {
     ws.onopen = () => {
       if (this.destroyed || this.ws !== ws) return;
       this.lastDataAt = Date.now();
-      const codecs = [
+      const candidateCodecs = [
         "avc1.640029",
         "avc1.64002A",
         "avc1.640033",
         "hvc1.1.6.L153.B0",
-        "mp4a.40.2",
-        "mp4a.40.5",
-        "flac",
-        "opus",
-      ]
+      ];
+      if (this.audioEnabled) {
+        candidateCodecs.push("mp4a.40.2", "mp4a.40.5", "flac", "opus");
+      }
+      const codecs = candidateCodecs
         .filter((c) => {
           try {
             return MS.isTypeSupported(`video/mp4; codecs="${c}"`);
@@ -344,7 +484,7 @@ class CCTVPlayer {
     }
     this.objectUrl = URL.createObjectURL(ms);
     this.video.src = this.objectUrl;
-    this.video.muted = true;
+    this.video.muted = !this.audioEnabled;
     this.video.playsInline = true;
     this.video.playbackRate = 1.0;
 
@@ -444,8 +584,14 @@ class CCTVPlayer {
     const end = this.video.buffered.end(this.video.buffered.length - 1);
     const start = this.video.buffered.start(0);
 
-    // While tab is briefly hidden (warm-keep window <60s) or paused, keep SourceBuffer lean so it
-    // never overflows quota and snaps instantaneously to live on tab restore!
+    // Warm GOP Hub fast-start: buffered media may begin at non-zero tfdt (e.g. 120.0s).
+    // Jump immediately onto the buffered GOP before readyState stalls at currentTime=0!
+    if (!document.hidden && !this.pausedByUser && this.video.currentTime < start - 0.05) {
+      this.video.currentTime = Math.max(start, end - 0.35);
+      this._tryAutoPlay();
+    }
+
+    // While tab is briefly hidden (grace window before background suspend) or paused, keep SourceBuffer lean
     if (document.hidden || this.video.paused) {
       if (end - start > 10) {
         try {
@@ -491,6 +637,12 @@ class CCTVPlayer {
    */
   nudgeOnVisible(forceReconnectIfClosed = false) {
     if (this.destroyed || this.suspended || this.pausedByUser || document.hidden) return;
+    if (this.ecoMode) {
+      if (!this.ecoTimer && !this.ecoAbort) {
+        this._startEcoLoop(0);
+      }
+      return;
+    }
     if (!this.ws || this.ws.readyState >= 2) {
       if (forceReconnectIfClosed || this.reconnectTimer) {
         this.reconnectDelay = 2000;
@@ -513,9 +665,13 @@ class CCTVPlayer {
   pauseLive() {
     if (this.destroyed || this.pausedByUser) return;
     this.pausedByUser = true;
-    // Keep full-res frozen frame on manual pause so user can still take a crisp snapshot
-    this.captureFrozenFrame(0, 0.9);
-    this.cleanupConnection(true);
+    if (this.ecoMode) {
+      this._stopEcoLoop(false);
+    } else {
+      // Keep full-res frozen frame on manual pause so user can still take a crisp snapshot
+      this.captureFrozenFrame(0, 0.9);
+      this.cleanupConnection(true);
+    }
     this.onStatus("paused", window.CctvI18n.t("Пауза", "Paused"));
   }
 
@@ -536,8 +692,12 @@ class CCTVPlayer {
     this.suspendReasons.add(reason);
     if (wasSuspended) return;
     if (!this.pausedByUser) {
-      this.captureFrozenFrame();
-      this.cleanupConnection(true);
+      if (this.ecoMode) {
+        this._stopEcoLoop(false);
+      } else {
+        this.captureFrozenFrame();
+        this.cleanupConnection(true);
+      }
       const label =
         reason === "occluded"
           ? window.CctvI18n.t("Скрыто", "Hidden")
@@ -560,13 +720,17 @@ class CCTVPlayer {
       this.onStatus("paused", window.CctvI18n.t("Пауза", "Paused"));
       return;
     }
+    if (this.ecoMode) {
+      if (!this.ecoTimer && !this.ecoAbort) this._startEcoLoop(delayMs);
+      return;
+    }
     if (!this.ws && !this.startDelayTimer) {
       this.start(delayMs);
     }
   }
 
   scheduleReconnect() {
-    if (this.destroyed || this.suspended || this.pausedByUser || document.hidden) return;
+    if (this.destroyed || this.suspended || this.pausedByUser || this.ecoMode || document.hidden) return;
     clearTimeout(this.reconnectTimer);
     // Add +/-20% jitter so multiple cameras never reconnect on the exact same tick
     const jitter = 0.8 + Math.random() * 0.4;
@@ -581,6 +745,10 @@ class CCTVPlayer {
     if (this.quality === quality) return;
     this.quality = quality;
     if (this.destroyed || this.suspended || this.pausedByUser) return;
+    if (this.ecoMode) {
+      this._startEcoLoop(0);
+      return;
+    }
     this.captureFrozenFrame();
     this._connect();
   }
@@ -626,6 +794,7 @@ class CCTVPlayer {
     this.destroyed = true;
     this.suspendReasons.clear();
     this.pausedByUser = false;
+    this._stopEcoLoop(true);
     this.cleanupConnection(false);
   }
 }

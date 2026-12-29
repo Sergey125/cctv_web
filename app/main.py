@@ -40,22 +40,31 @@ from archive import (
 from auth import (
     SESSION_COOKIE_NAME,
     create_session_token,
+    ensure_session_tracked,
+    extract_token_jti,
     flush_dirty_user_seen,
+    get_active_session_counts,
     get_auth_cache_gen,
     get_current_user,
     invalidate_auth_cache,
     is_user_online,
+    list_user_sessions,
     load_user_by_token,
     mark_user_offline,
+    mark_user_sessions_revoked_in_db,
     prune_revoked_tokens,
     record_user_login,
     register_auth_invalidation_hook,
+    register_user_session,
     require_admin,
     require_audit_access,
     require_server_stats_access,
     resolve_user_ttl_seconds,
+    revoke_other_user_sessions,
     revoke_single_token,
+    revoke_user_session_by_jti,
     revoke_user_sessions,
+    set_client_ip_resolver,
     touch_user_seen,
     user_can_archive_camera,
     user_can_download_camera,
@@ -67,6 +76,7 @@ from db import (
     build_rtsp_url,
     cleanup_old_audit_log,
     cleanup_old_event_cache,
+    cleanup_old_sessions,
     decrypt_secret,
     encrypt_secret,
     get_db,
@@ -79,6 +89,7 @@ from db import (
     verify_password,
 )
 from go2rtc import GO2RTC_URL, go2rtc_ws_url, stream_name_for, sync_all_streams
+from stream_hub import stream_hub_manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("cctv.app")
@@ -132,11 +143,20 @@ _SNAPSHOT_CACHE: Dict[str, Tuple[float, bytes]] = {}
 _SNAPSHOT_LOCKS: Dict[str, asyncio.Lock] = {}
 
 # Active WebSocket sessions watched by ONE global background loop (replaces N per-stream DB watchdogs)
-# sid -> (token, uid, camera_id, use_quality, has_sub, revoke_event)
+# sid -> (token, jti, uid, camera_id, use_quality, has_sub, revoke_event)
 _WS_SESSION_SEQ = 0
-_ACTIVE_WS_SESSIONS: Dict[int, Tuple[Optional[str], int, int, str, bool, asyncio.Event]] = {}
+_ACTIVE_WS_SESSIONS: Dict[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event]] = {}
 _AUTH_INVALIDATE_EVENT: Optional[asyncio.Event] = None
 _AUTH_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _active_ws_counts_by_jti() -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for _sid, entry in list(_ACTIVE_WS_SESSIONS.items()):
+        jti = entry[1]
+        if jti:
+            counts[jti] = counts.get(jti, 0) + 1
+    return counts
 
 
 def _on_auth_cache_invalidated() -> None:
@@ -178,11 +198,11 @@ def _get_camera_stream_meta(camera_id: int) -> Optional[Tuple[bool, bool]]:
 
 
 def _sweep_active_ws_sessions(
-    snapshot: List[Tuple[int, Tuple[Optional[str], int, int, str, bool, asyncio.Event]]],
+    snapshot: List[Tuple[int, Tuple[Optional[str], Optional[str], int, int, str, bool, asyncio.Event]]],
 ) -> List[asyncio.Event]:
     """Re-verify all active WebSockets using cached auth/permissions; returns revoke events to fire."""
     to_revoke: List[asyncio.Event] = []
-    for _sid, (tok, _uid, cam_id, uq, has_sub, rev_ev) in snapshot:
+    for _sid, (tok, _jti, _uid, cam_id, uq, has_sub, rev_ev) in snapshot:
         if rev_ev.is_set():
             continue
         refreshed = load_user_by_token(tok)
@@ -234,6 +254,7 @@ async def _background_housekeeping_loop():
                 cleanup_expired_export_jobs(force_all=False)
                 cleanup_old_event_cache()
                 cleanup_old_audit_log()
+                cleanup_old_sessions()
                 prune_archive_caches()
                 prune_revoked_tokens()
                 now_m = time.monotonic()
@@ -260,9 +281,11 @@ async def _background_housekeeping_loop():
 async def lifespan(app: FastAPI):
     global _AUTH_INVALIDATE_EVENT, _AUTH_EVENT_LOOP
     init_db()
+    set_client_ip_resolver(_client_ip_for_rate_limit)
     cleanup_expired_export_jobs(force_all=True)
     cleanup_old_event_cache()
     cleanup_old_audit_log()
+    cleanup_old_sessions()
     _AUTH_EVENT_LOOP = asyncio.get_running_loop()
     _AUTH_INVALIDATE_EVENT = asyncio.Event()
     # Sync streams to go2rtc in background with retries on startup
@@ -282,6 +305,10 @@ async def lifespan(app: FastAPI):
                 pass
         _AUTH_INVALIDATE_EVENT = None
         _AUTH_EVENT_LOOP = None
+        try:
+            await stream_hub_manager.shutdown()
+        except Exception:
+            pass
         try:
             await asyncio.to_thread(flush_dirty_user_seen)
         except Exception:
@@ -1013,10 +1040,12 @@ def initial_setup(body: InitialSetupRequest, request: Request, response: Respons
         )
         uid = cur.lastrowid
 
+    client_ip = _client_ip_for_rate_limit(request)
     record_user_login(uid)
-    record_audit_event("initial_setup", user_id=uid, username=body.username.strip(), ip=_client_ip_for_rate_limit(request))
+    record_audit_event("initial_setup", user_id=uid, username=body.username.strip(), ip=client_ip)
     ttl_sec = resolve_user_ttl_seconds(uid)
     token = create_session_token(uid, ttl_seconds=ttl_sec)
+    register_user_session(token, uid, ip=client_ip, user_agent=request.headers.get("user-agent", ""))
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -1160,6 +1189,7 @@ def login(body: LoginRequest, request: Request, response: Response):
         password_hash=row["password_hash"],
         token_version=int(row["token_version"]),
     )
+    register_user_session(token, int(row["id"]), ip=client_ip, user_agent=request.headers.get("user-agent", ""))
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -1185,7 +1215,6 @@ def logout(request: Request, response: Response):
     user = load_user_by_token(token)
     revoke_single_token(token)
     if user:
-        mark_user_offline(int(user["id"]))
         record_audit_event("logout", user_id=int(user["id"]), username=user["username"], ip=_client_ip_for_rate_limit(request))
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", secure=_is_https_request(request), samesite="lax")
     return {"ok": True}
@@ -1199,6 +1228,55 @@ def auth_ping(_=Depends(get_current_user)):
 @app.get("/api/auth/me")
 def me(user=Depends(get_current_user)):
     return user
+
+
+@app.get("/api/me/sessions")
+def get_my_sessions(request: Request, user=Depends(get_current_user)):
+    cur_jti = extract_token_jti(request.cookies.get(SESSION_COOKIE_NAME))
+    return {
+        "user_id": int(user["id"]),
+        "username": user["username"],
+        "sessions": list_user_sessions(
+            int(user["id"]),
+            current_jti=cur_jti,
+            stream_counts=_active_ws_counts_by_jti(),
+        ),
+    }
+
+
+@app.post("/api/me/sessions/revoke-others")
+def revoke_my_other_sessions(request: Request, user=Depends(get_current_user)):
+    cur_jti = extract_token_jti(request.cookies.get(SESSION_COOKIE_NAME))
+    revoked_count = revoke_other_user_sessions(int(user["id"]), keep_jti=cur_jti)
+    record_audit_event(
+        "sessions_revoked",
+        user_id=int(user["id"]),
+        username=user["username"],
+        ip=_client_ip_for_rate_limit(request),
+        target=user["username"],
+        detail=f"other_devices={revoked_count}",
+    )
+    return {"ok": True, "revoked": revoked_count}
+
+
+@app.post("/api/me/sessions/{jti}/revoke")
+def revoke_my_single_session(jti: str, request: Request, response: Response, user=Depends(get_current_user)):
+    cur_jti = extract_token_jti(request.cookies.get(SESSION_COOKIE_NAME))
+    info = revoke_user_session_by_jti(int(user["id"]), jti)
+    if not info:
+        raise HTTPException(status_code=404, detail="Сессия не найдена или уже завершена")
+    signed_out_current = bool(cur_jti and info["jti"] == cur_jti)
+    if signed_out_current:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", secure=_is_https_request(request), samesite="lax")
+    record_audit_event(
+        "session_revoked",
+        user_id=int(user["id"]),
+        username=user["username"],
+        ip=_client_ip_for_rate_limit(request),
+        target=user["username"],
+        detail=f"{info['device_label']} ({info['ip']})",
+    )
+    return {"ok": True, "signed_out_current": signed_out_current}
 
 
 @app.post("/api/auth/change-password")
@@ -1221,12 +1299,14 @@ def change_password(body: ChangePasswordRequest, request: Request, response: Res
             "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
             (new_hash, next_tv, user["id"]),
         )
+    mark_user_sessions_revoked_in_db(int(user["id"]))
     invalidate_auth_cache()
     _clear_login_failures(client_ip, rl_key)
     record_audit_event("password_change", user_id=user["id"], username=user["username"], ip=client_ip)
     # Re-issue session cookie for current browser while invalidating all other sessions
     ttl_sec = resolve_user_ttl_seconds(user["id"])
     token = create_session_token(user["id"], ttl_seconds=ttl_sec, password_hash=new_hash, token_version=next_tv)
+    register_user_session(token, int(user["id"]), ip=client_ip, user_agent=request.headers.get("user-agent", ""))
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
@@ -1750,66 +1830,169 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     sname = stream_name_for(camera_id, use_quality)
     upstream_url = go2rtc_ws_url(sname)
 
+    ws_client_ip = peer
+    if peer and _is_trusted_proxy_ip(peer):
+        for hdr in ("x-real-ip", "x-forwarded-for"):
+            raw_ip = (websocket.headers.get(hdr) or "").split(",")[0].strip()
+            if raw_ip:
+                try:
+                    ws_client_ip = str(ipaddress.ip_address(raw_ip))
+                    break
+                except ValueError:
+                    pass
+
     await websocket.accept()
     _ACTIVE_WS_STREAMS += 1
     _ACTIVE_WS_PER_USER[uid] = _ACTIVE_WS_PER_USER.get(uid, 0) + 1
     _WS_SESSION_SEQ += 1
     sid = _WS_SESSION_SEQ
     revoke_ev = asyncio.Event()
-    _ACTIVE_WS_SESSIONS[sid] = (token, uid, camera_id, use_quality, has_sub, revoke_ev)
-    touch_user_seen(uid)
+    ws_jti = ensure_session_tracked(
+        token,
+        uid,
+        ip=ws_client_ip,
+        user_agent=websocket.headers.get("user-agent", ""),
+    )
+    _ACTIVE_WS_SESSIONS[sid] = (token, ws_jti, uid, camera_id, use_quality, has_sub, revoke_ev)
     last_ws_touch = time.monotonic()
     revoked_close = False
 
     try:
-        async with websockets.connect(
-            upstream_url,
-            max_size=16 * 1024 * 1024,
-            max_queue=32,
-            compression=None,
-            open_timeout=8.0,
-            ping_interval=20.0,
-            ping_timeout=10.0,
-        ) as upstream:
-            async def client_to_upstream():
-                try:
-                    while True:
-                        msg = await websocket.receive()
-                        if msg["type"] == "websocket.disconnect":
-                            break
-                        if msg.get("text") is not None:
-                            await asyncio.wait_for(upstream.send(msg["text"]), timeout=8.0)
-                        elif msg.get("bytes") is not None:
-                            await asyncio.wait_for(upstream.send(msg["bytes"]), timeout=8.0)
-                except (WebSocketDisconnect, Exception):
-                    pass
+        # Receive initial handshake from client (standard MSE JSON: {"type":"mse","value":"..."})
+        first_msg_task = asyncio.create_task(websocket.receive())
+        rev_wait_task = asyncio.create_task(revoke_ev.wait())
+        done_init, pending_init = await asyncio.wait(
+            {first_msg_task, rev_wait_task},
+            timeout=8.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for p in pending_init:
+            p.cancel()
+        if pending_init:
+            await asyncio.gather(*pending_init, return_exceptions=True)
 
-            async def upstream_to_client():
-                nonlocal last_ws_touch
-                try:
-                    while True:
-                        msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
-                        now_m = time.monotonic()
-                        if now_m - last_ws_touch >= 30.0:
-                            last_ws_touch = now_m
-                            touch_user_seen(uid)
-                        if isinstance(msg, bytes):
-                            await asyncio.wait_for(websocket.send_bytes(msg), timeout=10.0)
-                        else:
-                            await asyncio.wait_for(websocket.send_text(msg), timeout=10.0)
-                except Exception:
-                    pass
+        if revoke_ev.is_set():
+            revoked_close = True
+            return
+        if first_msg_task not in done_init:
+            return
+        first_msg = first_msg_task.result()
+        if first_msg.get("type") == "websocket.disconnect":
+            return
 
-            t1 = asyncio.create_task(client_to_upstream())
-            t2 = asyncio.create_task(upstream_to_client())
-            t3 = asyncio.create_task(revoke_ev.wait())
-            done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
-            if revoke_ev.is_set():
-                revoked_close = True
-            for p in pending:
-                p.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+        mse_codecs: Optional[str] = None
+        if first_msg.get("text"):
+            try:
+                parsed_first = json.loads(first_msg["text"])
+                if (
+                    isinstance(parsed_first, dict)
+                    and parsed_first.get("type") == "mse"
+                    and isinstance(parsed_first.get("value"), str)
+                    and parsed_first["value"].strip()
+                ):
+                    mse_codecs = parsed_first["value"].strip()
+            except Exception:
+                pass
+
+        if mse_codecs is not None:
+            # Shared Warm GOP Hub path: 1 upstream WS per (stream, codecs) + instant keyframe resume
+            hub = stream_hub_manager.get_or_create(sname, mse_codecs, is_main=(use_quality == "main"))
+            sub_q = hub.subscribe()
+            try:
+                async def watch_client_disconnect():
+                    try:
+                        while True:
+                            msg = await websocket.receive()
+                            if msg["type"] == "websocket.disconnect":
+                                break
+                    except (WebSocketDisconnect, Exception):
+                        pass
+
+                async def hub_to_client():
+                    nonlocal last_ws_touch
+                    try:
+                        while True:
+                            item = await asyncio.wait_for(sub_q.get(), timeout=22.0)
+                            if item is None:
+                                break
+                            now_m = time.monotonic()
+                            if now_m - last_ws_touch >= 30.0:
+                                last_ws_touch = now_m
+                                touch_user_seen(uid, jti=ws_jti)
+                            if isinstance(item, bytes):
+                                await asyncio.wait_for(websocket.send_bytes(item), timeout=10.0)
+                            else:
+                                await asyncio.wait_for(websocket.send_text(str(item)), timeout=10.0)
+                    except Exception:
+                        pass
+
+                t1 = asyncio.create_task(watch_client_disconnect())
+                t2 = asyncio.create_task(hub_to_client())
+                t3 = asyncio.create_task(revoke_ev.wait())
+                done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
+                if revoke_ev.is_set():
+                    revoked_close = True
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                hub.unsubscribe(sub_q)
+        else:
+            # Direct transparent proxy fallback for any non-MSE WebSocket protocol
+            async with websockets.connect(
+                upstream_url,
+                max_size=16 * 1024 * 1024,
+                max_queue=32,
+                compression=None,
+                open_timeout=8.0,
+                ping_interval=20.0,
+                ping_timeout=10.0,
+            ) as upstream:
+                if first_msg.get("text") is not None:
+                    await asyncio.wait_for(upstream.send(first_msg["text"]), timeout=8.0)
+                elif first_msg.get("bytes") is not None:
+                    await asyncio.wait_for(upstream.send(first_msg["bytes"]), timeout=8.0)
+
+                async def client_to_upstream():
+                    try:
+                        while True:
+                            msg = await websocket.receive()
+                            if msg["type"] == "websocket.disconnect":
+                                break
+                            if msg.get("text") is not None:
+                                await asyncio.wait_for(upstream.send(msg["text"]), timeout=8.0)
+                            elif msg.get("bytes") is not None:
+                                await asyncio.wait_for(upstream.send(msg["bytes"]), timeout=8.0)
+                    except (WebSocketDisconnect, Exception):
+                        pass
+
+                async def upstream_to_client():
+                    nonlocal last_ws_touch
+                    try:
+                        while True:
+                            msg = await asyncio.wait_for(upstream.recv(), timeout=20.0)
+                            now_m = time.monotonic()
+                            if now_m - last_ws_touch >= 30.0:
+                                last_ws_touch = now_m
+                                touch_user_seen(uid, jti=ws_jti)
+                            if isinstance(msg, bytes):
+                                await asyncio.wait_for(websocket.send_bytes(msg), timeout=10.0)
+                            else:
+                                await asyncio.wait_for(websocket.send_text(msg), timeout=10.0)
+                    except Exception:
+                        pass
+
+                t1 = asyncio.create_task(client_to_upstream())
+                t2 = asyncio.create_task(upstream_to_client())
+                t3 = asyncio.create_task(revoke_ev.wait())
+                done, pending = await asyncio.wait({t1, t2, t3}, return_when=asyncio.FIRST_COMPLETED)
+                if revoke_ev.is_set():
+                    revoked_close = True
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
     except Exception as exc:
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
@@ -2720,6 +2903,7 @@ async def update_recorder(
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (recorder_id,)).fetchone()
 
     invalidate_auth_cache()
+    stream_hub_manager.close_all_hubs()
     await sync_all_streams()
     record_audit_event("recorder_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"rec#{recorder_id} ({clean_host})")
     return _sanitize_recorder(dict(rec))
@@ -2732,6 +2916,7 @@ async def delete_recorder(recorder_id: int, request: Request, current_admin=Depe
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Регистратор не найден")
     invalidate_auth_cache()
+    stream_hub_manager.close_all_hubs()
     await sync_all_streams()
     record_audit_event("recorder_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"rec#{recorder_id}")
     return {"ok": True}
@@ -3226,6 +3411,8 @@ async def auto_detect_channels(
                 deleted += int(cur.rowcount or 0)
 
     invalidate_auth_cache()
+    if deleted or updated:
+        stream_hub_manager.close_all_hubs()
     await sync_all_streams()
     record_audit_event(
         "recorder_sync_channels",
@@ -3396,6 +3583,7 @@ async def admin_update_camera(camera_id: int, body: CameraIn, request: Request, 
         )
         cam = conn.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
     invalidate_auth_cache()
+    stream_hub_manager.close_camera_hubs(camera_id)
     await sync_all_streams()
     record_audit_event("camera_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"cam#{camera_id} ({body.name.strip()})")
     return _sanitize_camera(dict(cam))
@@ -3423,6 +3611,7 @@ async def admin_delete_camera(camera_id: int, request: Request, current_admin=De
             raise HTTPException(status_code=404, detail="Камера не найдена")
         cname = row["name"] if row else f"cam#{camera_id}"
     invalidate_auth_cache()
+    stream_hub_manager.close_camera_hubs(camera_id)
     await sync_all_streams()
     record_audit_event("camera_delete", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=f"cam#{camera_id} ({cname})")
     return {"ok": True}
@@ -3604,11 +3793,16 @@ def admin_list_users(_=Depends(require_admin)):
             arch_map.setdefault(p["user_id"], []).append(p["camera_id"])
         if p["allow_download"]:
             dl_map.setdefault(p["user_id"], []).append(p["camera_id"])
+    sess_counts = get_active_session_counts()
     for u in users:
         u["camera_ids"] = perm_map.get(u["id"], [])
         u["archive_camera_ids"] = arch_map.get(u["id"], [])
         u["download_camera_ids"] = dl_map.get(u["id"], [])
         u["is_online"] = is_user_online(u["id"], u.get("last_seen_at"))
+        sc = sess_counts.get(int(u["id"]))
+        u["active_sessions_count"] = sc["count"] if sc else 0
+        u["last_session_ip"] = sc["last_ip"] if sc else ""
+        u["last_session_device"] = sc["last_device"] if sc else ""
     return users
 
 
@@ -3753,6 +3947,7 @@ def admin_update_user(user_id: int, body: UserUpdate, request: Request, current_
         target_uname = user["username"]
     if should_revoke:
         mark_user_offline(user_id)
+        mark_user_sessions_revoked_in_db(user_id)
     invalidate_auth_cache()
     record_audit_event("user_update", user_id=current_admin["id"], username=current_admin["username"], ip=_client_ip_for_rate_limit(request), target=target_uname, detail="revoked_sessions" if should_revoke else "")
     return {"ok": True}
@@ -3774,6 +3969,62 @@ def admin_revoke_user_sessions(user_id: int, request: Request, current_admin=Dep
         target=uname,
     )
     return {"ok": True}
+
+
+@app.get("/api/security/users/{user_id}/sessions")
+def security_list_user_sessions(user_id: int, request: Request, current_user=Depends(require_audit_access)):
+    with get_db() as conn:
+        user = conn.execute(
+            "SELECT id, username, first_name, last_name, is_active FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    if not user:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    cur_jti = extract_token_jti(request.cookies.get(SESSION_COOKIE_NAME)) if int(current_user["id"]) == int(user_id) else None
+    full_name = " ".join(p for p in (user["first_name"], user["last_name"]) if p).strip()
+    return {
+        "user_id": int(user["id"]),
+        "username": user["username"],
+        "full_name": full_name,
+        "is_active": bool(user["is_active"]),
+        "can_revoke": current_user["role"] == "admin",
+        "sessions": list_user_sessions(
+            int(user_id),
+            current_jti=cur_jti,
+            stream_counts=_active_ws_counts_by_jti(),
+        ),
+    }
+
+
+@app.post("/api/admin/users/{user_id}/sessions/{jti}/revoke")
+def admin_revoke_single_user_session(
+    user_id: int,
+    jti: str,
+    request: Request,
+    response: Response,
+    current_admin=Depends(require_admin),
+):
+    with get_db() as conn:
+        user = conn.execute("SELECT id, username FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+        uname = user["username"]
+    cur_jti = extract_token_jti(request.cookies.get(SESSION_COOKIE_NAME)) if int(current_admin["id"]) == int(user_id) else None
+    info = revoke_user_session_by_jti(int(user_id), jti)
+    if not info:
+        raise HTTPException(status_code=404, detail="Сессия не найдена или уже завершена")
+    signed_out_current = bool(cur_jti and info["jti"] == cur_jti)
+    if signed_out_current:
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", secure=_is_https_request(request), samesite="lax")
+    record_audit_event(
+        "session_revoked",
+        user_id=current_admin["id"],
+        username=current_admin["username"],
+        ip=_client_ip_for_rate_limit(request),
+        target=uname,
+        detail=f"{info['device_label']} ({info['ip']})",
+    )
+    return {"ok": True, "signed_out_current": signed_out_current}
 
 
 @app.delete("/api/admin/users/{user_id}")
@@ -3822,8 +4073,13 @@ def security_list_online_users(_=Depends(require_audit_access)):
                 """
             ).fetchall()
         )
+    sess_counts = get_active_session_counts()
     for u in rows:
         u["is_online"] = is_user_online(u["id"], u.get("last_seen_at"))
+        sc = sess_counts.get(int(u["id"]))
+        u["active_sessions_count"] = sc["count"] if sc else 0
+        u["last_session_ip"] = sc["last_ip"] if sc else ""
+        u["last_session_device"] = sc["last_device"] if sc else ""
     return rows
 
 
@@ -3994,6 +4250,7 @@ async def admin_import_settings(body: BackupImportPayload, request: Request, res
             password_hash=restored_admin["password_hash"],
             token_version=int(restored_admin["token_version"]),
         )
+        register_user_session(new_tok, int(restored_admin["id"]), ip=client_ip, user_agent=request.headers.get("user-agent", ""))
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=new_tok,
@@ -4055,6 +4312,7 @@ async def _perform_backup_import(body: BackupImportPayload):
             bf = None
 
     with get_db() as conn:
+        conn.execute("DELETE FROM user_sessions")
         conn.execute("DELETE FROM user_layouts")
         conn.execute("DELETE FROM user_camera_aliases")
         conn.execute("DELETE FROM user_camera_permissions")
@@ -4299,6 +4557,7 @@ async def _perform_backup_import(body: BackupImportPayload):
             )
 
     invalidate_auth_cache()
+    stream_hub_manager.close_all_hubs()
     await sync_all_streams()
     return {
         "ok": True,

@@ -3,13 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
   <meta name="theme-color" content="#0f1117" />
   <title>CCTV Web — Мониторинг</title>
   <link rel="icon" href="/favicon.ico?v=16" sizes="any" />
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=16" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=16" />
   <link rel="manifest" href="/static/manifest.json?v=16" />
-  <link rel="stylesheet" href="/static/style.css?v=41" />
+  <link rel="stylesheet" href="/static/style.css?v=42" />
 </head>
 <body>
   <!-- First-run Setup View -->
@@ -176,6 +177,7 @@
                 <span id="mob-live-count" class="mob-live-counter">● 0</span>
               </div>
               <div class="mob-subbar-right">
+                <button type="button" class="mob-pill-btn" id="mob-bw-btn" title="Режим трафика: Авто / Живой / Эконом 1к/с">🌿</button>
                 <button type="button" class="mob-pill-btn" id="mob-cols-btn" title="1 или 2 колонки">⊞</button>
                 <button type="button" class="mob-pill-btn" id="mob-live-pause-all" title="Пауза / Старт всех камер">⏸</button>
               </div>
@@ -214,6 +216,11 @@
           </div>
 
           <div class="grid-bar-right">
+            <select id="bw-mode-select" class="bar-select" title="Режим трафика: Авто-SD в мелких плитках, Живой или Эконом 1 к/с">
+              <option value="auto">🌿 Авто</option>
+              <option value="live">⚡ Живой</option>
+              <option value="eco">📉 Эконом 1к/с</option>
+            </select>
             <select id="views-select" class="bar-select" title="Сохранённые виды (раскладки)">
               <option value="">— Виды —</option>
             </select>
@@ -397,6 +404,10 @@
           <div class="setting-control">
             <span class="setting-label">Пароль учётной записи</span>
             <button type="button" class="btn" id="btn-change-pass">Сменить пароль</button>
+          </div>
+          <div class="setting-control">
+            <span class="setting-label">Сессии и устройства</span>
+            <button type="button" class="btn" id="btn-my-sessions">💻 Активные устройства</button>
           </div>
         </div>
       </section>
@@ -632,9 +643,9 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/i18n.js?v=12"></script>
-  <script src="/static/player.js?v=33"></script>
+  <script src="/static/i18n.js?v=13"></script>
+  <script src="/static/player.js?v=34"></script>
   <script src="/static/archive.js?v=45"></script>
-  <script src="/static/app.js?v=54"></script>
+  <script src="/static/app.js?v=55"></script>
 </body>
 </html>

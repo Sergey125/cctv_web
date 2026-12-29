@@ -17,7 +17,7 @@
 
 ## О проекте
 
-**CCTV Web** объединяет видеорегистраторы разных производителей и отдельные IP-камеры в единый современный веб-интерфейс с ролями, правами доступа, прямым просмотром и выгрузкой архива, лентой событий от регистратора и встроенным шифрованием **HTTPS/WSS** — без плагинов ActiveX/Flash, без лицензий за каналы и без записи видео на диск сервера.
+**CCTV Web** — бесплатный self-hosted веб-сервер видеонаблюдения (**VMS / NVR-клиент**) на **FastAPI**, **go2rtc** и **Docker**. Он объединяет видеорегистраторы разных производителей (**Tantos / Qualvision**, **«Линия» / DevLine**, **AltCam / Longse**, **Hikvision / HiWatch**, **Dahua / RVi**, **XM / XMEye**, **Uniview** и др.) и отдельные RTSP IP-камеры в единый современный веб-интерфейс (включая мобильную версию в стиле **Frigate NVR**) с ролями, контролем активных устройств, прямым просмотром и выгрузкой архива, лентой событий от регистратора и встроенным шифрованием **HTTPS/WSS** — без плагинов ActiveX/Internet Explorer, без лицензий за каналы и без записи видео на диск сервера.
 
 ### Карта разделов (Sitemap)
 
@@ -92,20 +92,21 @@
   * свободный период «С — По» + быстрые пресеты (`+1/+5/+15/+30 мин`, `+1 час`, `Весь день`, `Сегодня`, `Вчера`, `3 дня`, `7 дней`);
   * режим **без фрагментов** (склейка в один цельный `.mp4` без перекодирования через `ffmpeg -c copy -movflags +faststart`), по 1 файлу на день либо нарезкой по `5 / 10 / 15 / 30 мин` (ZIP при нескольких файлах);
   * универсальный выбор **качества видео** (**Исходное / HD**, **720p**, **SD / 480p**, **360p**) на любых регистраторах.
-* **Живой мониторинг и оптимизация «как в игре» (работает только то, на что смотрят):**
-  * гибкая сетка `1×1` — `6×6` с точечным обновлением ячеек (включение/выключение одной камеры не перезапускает соседние потоки), группы камер, `drag-and-drop`, сохранённые **«Виды»** и **«Карусель / Тур»**;
-  * **Occlusion Culling + Auto-LOD:** при развороте одной камеры на весь экран все скрытые за ней камеры сетки мгновенно усыпляются (0% CPU/GPU/трафика), а выбранная камера сама переключается на HD (если разрешено);
-  * **Frustum Culling и лёгкий фон:** плитки вне экрана (через 2.5 с) и скрытые вкладки браузера (через 3 с в мониторинге и 5 с в архиве) отключаются от регистраторов, оставляя лёгкий стоп-кадр без чёрного экрана; **честная пауза (`⏸`)** полностью снимает нагрузку с сети и сохраняет чёткий кадр для снимка 📷.
-* **Роли, аудит и матрица прав доступа (RBAC):**
+* **Живой мониторинг, мобильная версия в стиле Frigate и оптимизация под 20–50+ пользователей:**
+  * гибкая сетка `1×1` — `6×6` с точечным обновлением ячеек, переключением `SD` ↔ `HD` в полном экране без переподключения соседних камер, штампом даты/времени в углу по регистратору/камерам, группами, `drag-and-drop`, сохранёнными **«Видами»** и **«Каруселью / Туром»**;
+  * **мобильная версия в стиле Frigate NVR:** нижняя панель навигации (`Камеры` / `Архив` / `Настройки`), лента камер `16:9` (1 или 2 колонки), свайпы, `pinch-to-zoom`, мобильный архив с `ManagedMediaSource` для iPhone Safari и мобильная админка;
+  * **мгновенный возврат после сворачивания браузера** (потоки держатся тёплыми с обрезкой буфера `> 10с`), универсальное **«Обновить каналы»** с живой проверкой `RTSP 200 OK` и безопасным удалением пропавших каналов, а также высоконагруженный движок (до **600 одновременных WebSocket-потоков**, событийный кэш прав и снимков, глобальный наблюдатель сессий `< 0.1 с`);
+  * **круговые индикаторы нагрузки самого CCTV Web** (ЦП %, ОЗУ, сеть ↓/↑ из `cgroup` + `/proc/net/dev`) прямо в шапке с назначаемым правом `allow_server_stats`.
+* **Роли, активные устройства, аудит и матрица прав доступа (RBAC):**
   * 4 готовые роли из коробки (**Наблюдатель (SD)**, **Охрана (HD + Архив)**, **Руководитель (Полный + MP4)**, **Служба безопасности (Аудит)**) и 5 быстрых профилей в 1 клик;
   * **3 галочки на каждую камеру («Просмотр», «Архив», «Скачивание»)** + групповые переключатели на регистратор и на все камеры;
-  * назначаемое право **«Журнал безопасности (Аудит)»** — даёт пользователю доступ «только чтение» к статусу защиты, онлайну пользователей и журналу событий без админ-прав;
-  * **статус Онлайн и время последнего входа** в списке пользователей, кнопка **«Выгнать»** (мгновенный отзыв сессий), индивидуальное **время жизни сессии** поверх роли, защита общей сетки (локальные изменения у себя), переименование камер (*запрещено / личное / общее*), двуязычный интерфейс **RU / EN** и встроенная проверка обновлений для админа.
-* **Максимальная безопасность из коробки (v1.3.3):**
+  * назначаемое право **«Журнал безопасности (Аудит)»** — даёт пользователю доступ «только чтение» к статусу защиты, онлайну пользователей, активным устройствам и журналу событий без админ-прав;
+  * **контроль активных устройств и сессий:** видно все входы пользователя (устройство, браузер, ОС, IP-адрес, статус Онлайн, число активных потоков, время входа) с возможностью **выйти именно на конкретном устройстве** (его потоки и сессия закрываются мгновенно `< 0.1 с`, остальные устройства продолжают работать), плюс кнопка **«Выгнать»** со всех устройств сразу, индивидуальное время жизни сессии, защита общей сетки, переименование камер (*запрещено / личное / общее*), двуязычный интерфейс **RU / EN** и встроенная проверка обновлений.
+* **Максимальная безопасность из коробки (v1.3.5):**
   * **всё общение клиент ↔ сервер зашифровано по HTTPS + WSS (TLS 1.2/1.3)** с автогенерацией ECDSA P-256 сертификата (двойной режим на порту `:8080` + выделенный порт `:8443`, `307`-редирект с HTTP и блокировка открытых HTTP POST/WS);
-  * `Secure` + `HttpOnly` + `SameSite=Lax` + HMAC-SHA256 cookie, `HSTS`, `Content-Security-Policy` (`script-src 'self'`), `X-Frame-Options: DENY`, защита от CSRF и CSWSH (`Origin`), скрытые `/docs` и `Server`, валидация URL (блокировка `exec:` в `go2rtc`);
-  * пароли пользователей — `PBKDF2-HMAC-SHA256` (120 000 итераций), секреты регистраторов — `Fernet` AES+HMAC, бэкапы — **только зашифрованные с паролем**;
-  * **журнал безопасности** (входы, ошибки, блокировки перебора, скачивания архива, бэкапы, изменения прав) и запуск контейнера **без прав `root`** (`uid=1000`, `CapEff=0`, `no-new-privileges: true`, `cap_drop: ALL`).
+  * `Secure` + `HttpOnly` + `SameSite=Lax` + HMAC-SHA256 cookie с уникальным `jti`, `HSTS`, `Content-Security-Policy` (`script-src 'self'`), `X-Frame-Options: DENY`, защита от CSRF, CSWSH (`Origin`), chunked-обхода лимита тела (`413`) и DNS/числового SSRF, скрытые `/docs` и `Server`, блокировка `exec:` в `go2rtc`;
+  * пароли пользователей — `PBKDF2-HMAC-SHA256` (120 000 итераций), секреты регистраторов — `Fernet` AES+HMAC, бэкапы с выбором защиты паролем (PBKDF2 + Fernet) и прогресс-баром восстановления;
+  * **журнал безопасности** (входы, ошибки, блокировки перебора, выходы с устройств, скачивания архива, бэкапы, изменения прав) и запуск контейнера **без прав `root`** (`uid=1000`, `CapEff=0`, `no-new-privileges: true`, `cap_drop: ALL`).
 
 ---
 
@@ -291,8 +292,8 @@ server {
 **CCTV Web** is a lightweight, hardened, self-hosted web VMS (Video Management System) built with **FastAPI**, **go2rtc**, and **Docker** that unifies IP cameras and NVRs from multiple vendors into a single modern browser interface — no ActiveX/IE plugins, no per-channel licenses, **zero server-side video storage**, and **enforced HTTPS/WSS encryption out of the box**.
 
 * **Direct NVR Archive & Recorder Events (Frigate-style UI):** calendar, interactive `24h / 6h / 2h` vertical timeline, **Timeline | Events** tab driven natively by recorder events (**Motion / Alarm / Smart**) with disk-cached thumbnails (no server AI overhead), automatic empty-gap skipping, buffering stall watchdog, speed (`0.5×–4×`), and lossless **single-file MP4 or batch multi-camera ZIP/MP4 export** with selectable video quality (**Original/HD, 720p, SD/480p, 360p**) for **Tantos / Qualvision (`:34567`)**, **AltCam / Longse**, **DevLine / Линия**, **Hikvision (ISAPI)**, and **Dahua (CGI)**.
-* **Game-Engine-Style Live Optimization:** `1×1`–`6×6` grid with in-place cell reconciliation, **Fullscreen Occlusion Culling + Auto-LOD** (hibernates hidden grid cameras and promotes the fullscreen feed to HD), **Frustum Culling** (`IntersectionObserver`), 3-second lightweight background hibernate with frozen preview frame, and true zero-bandwidth pause (`⏸`).
-* **Hardened Security (v1.3.3):** built-in **HTTPS + WSS (TLS 1.2/1.3)** with auto-generated ECDSA P-256 certificates (dual-mode on `:8080` + dedicated `:8443`, automatic `307` HTTP→HTTPS redirect, blocked plaintext POST/WS), strict CSP (`script-src 'self'`), HSTS, `Secure`/`HttpOnly`/`SameSite=Lax` cookies, CSRF & WebSocket `Origin` checks, disabled public Swagger `/docs`, password-encrypted-only backups (PBKDF2 + Fernet), non-root container (`uid=1000`, `CapEff=0`), **Security Audit Log**, 1-click session revocation, and a dedicated read-only **Security Officer (Audit)** RBAC role.
+* **Frigate-Style Mobile UI & High-Concurrency Live Streaming:** `1×1`–`6×6` desktop grid, Frigate-style mobile feed (`16:9` cards, bottom tabs, swipe + pinch-to-zoom focus viewer, iOS Safari `ManagedMediaSource`), zero-reconnect fullscreen `SD/HD` toggle, per-recorder/camera corner date/time OSD, universal live `RTSP 200 OK` channel sync, container CPU/RAM/network gauges, and high-concurrency backend supporting up to **600 concurrent live WebSocket streams**.
+* **Hardened Security & Per-Device Session Control (v1.3.5):** built-in **HTTPS + WSS (TLS 1.2/1.3)** with auto-generated ECDSA P-256 certificates (dual-mode on `:8080` + dedicated `:8443`, automatic `307` HTTP→HTTPS redirect, blocked plaintext POST/WS), strict CSP (`script-src 'self'`), HSTS, `Secure`/`HttpOnly`/`SameSite=Lax` cookies with unique `jti`, CSRF/CSWSH & DNS/numeric SSRF guards, chunked `413` body-limit protection, non-root container (`uid=1000`, `CapEff=0`), **Security Audit Log**, **Active Devices & Per-Device Remote Logout** (see browser, OS, IP, online state, and live stream count per device and revoke any single device in `< 0.1s`), and a read-only **Security Officer (Audit)** RBAC role.
 * **Granular RBAC & Bilingual UI:** per-camera **View / Archive / Download** checkboxes, online user presence & last-login tracking, per-user session TTL override, camera groups, and **Russian / English** interface switcher.
 
 ### Quick start (Docker Compose)

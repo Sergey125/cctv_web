@@ -59,10 +59,11 @@ services:
       - TLS_EXTRA_HOSTS=${TLS_EXTRA_HOSTS:-}
       # SECRET_KEY генерируется автоматически в /data/.secret_key (при желании можно задать вручную)
       - SECRET_KEY=${SECRET_KEY:-}
-      # Лимиты высокой нагрузки (одновременные живые WebSocket-потоки и процессы архива)
+      # Лимиты высокой нагрузки (одновременные живые WebSocket-потоки, тёплый GOP-буфер и процессы архива)
       - MAX_WS_TOTAL=${MAX_WS_TOTAL:-600}
       - MAX_WS_PER_USER=${MAX_WS_PER_USER:-64}
       - MAX_ARCHIVE_FFMPEG=${MAX_ARCHIVE_FFMPEG:-6}
+      - WARM_STREAM_TTL_SEC=${WARM_STREAM_TTL_SEC:-180}
     volumes:
       - cctv_data:/data
     networks:

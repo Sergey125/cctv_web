@@ -3,26 +3,113 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CCTV Web v1.3.5 — Защищённый веб-сервер видеонаблюдения (VMS) с прямым архивом NVR</title>
-  <meta name="description" content="Лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Встроенный HTTPS/WSS (TLS 1.2/1.3), прямой архив и события с Tantos/Qualvision, AltCam/Longse, Линия/DevLine, Hikvision и Dahua без ActiveX и без записи на сервер." />
-  <meta name="keywords" content="видеонаблюдение, VMS, NVR, CCTV Web, Tantos архив браузер, Qualvision 34567, AltCam Longse, Линия DevLine, Hikvision, Dahua, RTSP, go2rtc, HTTPS, WSS, Docker, Portainer, Dockge, Frigate timeline, self-hosted" />
-  <meta property="og:title" content="CCTV Web v1.3.5 — Hardened Self-Hosted Web VMS & Direct NVR Archive" />
-  <meta property="og:description" content="Объединение видеорегистраторов (Tantos, AltCam, Линия, Hikvision, Dahua) и IP-камер в одном HTTPS/WSS веб-интерфейсе с прямым архивом, событиями, ролями и журналом аудита." />
+  <title>CCTV Web — Бесплатный веб-сервер видеонаблюдения (VMS / NVR) в браузере | Tantos, Линия, AltCam, Hikvision, Dahua</title>
+  <meta name="description" content="Бесплатный self-hosted веб-клиент видеонаблюдения (VMS) в Docker на go2rtc и FastAPI. Просмотр IP-камер и прямого архива Tantos (Qualvision), Линия (DevLine), AltCam (Longse), Hikvision, Dahua, XM в браузере и на телефоне без ActiveX и без записи на сервер, HTTPS/WSS, роли, аудит и контроль устройств." />
+  <meta name="keywords" content="видеонаблюдение в браузере, просмотр камер без ActiveX, веб сервер видеонаблюдения, бесплатный VMS Docker, self-hosted NVR web UI, веб клиент регистратора, Tantos архив браузер, Qualvision 34567, Линия DevLine веб интерфейс, AltCam Longse архив, Hikvision ISAPI, Dahua CGI, XM XMEye, HiWatch, Uniview, RTSP web viewer, go2rtc web interface, альтернатива Frigate без записи на диск, мобильное видеонаблюдение iPhone Android, Docker Portainer Dockge Raspberry Pi, HTTPS WSS CCTV, контроль активных устройств и сессий" />
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1" />
+  <meta name="author" content="Sergey125" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta property="og:site_name" content="CCTV Web" />
+  <meta property="og:locale" content="ru_RU" />
+  <meta property="og:locale:alternate" content="en_US" />
+  <meta property="og:title" content="CCTV Web v1.3.5 — Бесплатный self-hosted веб-клиент видеонаблюдения (VMS) и архив NVR в браузере" />
+  <meta property="og:description" content="Объединение видеорегистраторов Tantos, Линия (DevLine), AltCam, Hikvision, Dahua, XM и IP-камер в одном HTTPS/WSS веб-интерфейсе с мобильной версией в стиле Frigate, прямым архивом, событиями, ролями и контролем устройств." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://sergey125.github.io/cctv_web/" />
   <meta property="og:image" content="https://sergey125.github.io/cctv_web/screenshot-live.png" />
+  <meta property="og:image:alt" content="CCTV Web v1.3.5 — Веб-интерфейс видеонаблюдения и прямого архива NVR" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="CCTV Web v1.3.5 — Self-Hosted Web VMS &amp; Direct NVR Archive" />
+  <meta name="twitter:description" content="Free Docker web viewer for IP cameras &amp; NVRs (Tantos, DevLine, AltCam, Hikvision, Dahua) with Frigate-style mobile UI, direct NVR archive, built-in HTTPS/WSS &amp; RBAC." />
+  <meta name="twitter:image" content="https://sergey125.github.io/cctv_web/screenshot-live.png" />
   <link rel="canonical" href="https://sergey125.github.io/cctv_web/" />
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "CCTV Web",
-    "softwareVersion": "1.3.5",
-    "applicationCategory": "SecurityApplication",
-    "operatingSystem": "Linux, Docker",
-    "license": "https://opensource.org/licenses/MIT",
-    "url": "https://github.com/Sergey125/cctv_web",
-    "description": "Hardened self-hosted web VMS for IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine, Hikvision, Dahua) with built-in HTTPS/WSS TLS, direct NVR archive & events playback, audit log, go2rtc & Docker."
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "CCTV Web",
+        "alternateName": ["CCTV Web VMS", "go2rtc Web UI & NVR Archive Viewer"],
+        "softwareVersion": "1.3.5",
+        "applicationCategory": "SecurityApplication",
+        "applicationSubCategory": "Video Surveillance / Web VMS / NVR Client",
+        "operatingSystem": "Linux, Docker, Raspberry Pi (amd64, arm64), Windows, macOS, Android, iOS",
+        "inLanguage": ["ru", "en"],
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://sergey125.github.io/cctv_web/",
+        "codeRepository": "https://github.com/Sergey125/cctv_web",
+        "downloadUrl": "https://github.com/Sergey125/cctv_web/releases",
+        "screenshot": [
+          "https://sergey125.github.io/cctv_web/screenshot-live.png",
+          "https://sergey125.github.io/cctv_web/screenshot-archive.png",
+          "https://sergey125.github.io/cctv_web/screenshot-events.png",
+          "https://sergey125.github.io/cctv_web/screenshot-roles.png",
+          "https://sergey125.github.io/cctv_web/screenshot-security.png"
+        ],
+        "keywords": "CCTV, VMS, NVR, DVR, RTSP, go2rtc, видеонаблюдение в браузере, просмотр камер без ActiveX, Tantos, Qualvision, AltCam, Longse, Линия, DevLine, Hikvision, Dahua, XM, Frigate alternative, self-hosted, Docker, HTTPS, WSS, RBAC",
+        "featureList": [
+          "Прямой просмотр и скачивание архива NVR без записи на диск сервера (Tantos, AltCam, Линия/DevLine, Hikvision, Dahua)",
+          "Лента событий движения, тревоги и смарт-аналитики от регистратора в стиле Frigate",
+          "Мобильная версия в стиле Frigate NVR с pinch-to-zoom, свайпами и поддержкой iPhone Safari",
+          "Встроенное шифрование HTTPS/WSS (TLS 1.2/1.3) и изоляция non-root Docker",
+          "Роли RBAC, контроль активных устройств с точечным выходом, журнал аудита и мониторинг нагрузки сервера",
+          "Высоконагруженный режим до 600 одновременных WebSocket-потоков"
+        ],
+        "description": "Free hardened self-hosted web VMS for IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine/Линия, Hikvision, Dahua, XM) with built-in HTTPS/WSS TLS, Frigate-style mobile UI, direct NVR archive & events playback, per-device session control, audit log, go2rtc & Docker."
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "Как смотреть камеры и архив Tantos, Линия (DevLine), AltCam, Hikvision и Dahua в браузере без ActiveX и Internet Explorer?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "CCTV Web разворачивается в Docker за 1 минуту на базе go2rtc и FastAPI. Сервер подключается к регистраторам по RTSP и их нативным протоколам архива (Tantos/Qualvision :34567, AltCam/Longse API, Линия/DevLine RPC, Hikvision ISAPI, Dahua CGI) и отдаёт живое видео и архив напрямую в Chrome, Firefox, Edge и Safari по защищённому HTTPS/WSS без плагинов ActiveX и клиентских программ."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Записывает ли CCTV Web видео на диск сервера и нужен ли мощный процессор или GPU?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Нет. CCTV Web не дублирует архив на сервер (0 байт под видеозаписи) и не перекодирует H.264/H.265 в реальном времени (режим copy). Вся запись остаётся на ваших регистраторах, а удаление записей заблокировано. В простое система потребляет около 60 МБ ОЗУ и работает даже на Raspberry Pi 4/5 или слабом мини-ПК."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Чем CCTV Web отличается от Frigate, ZoneMinder и Shinobi?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Frigate, ZoneMinder и Shinobi требуют терабайты дисков под серверную запись и серьёзные ресурсы CPU/GPU/Coral. CCTV Web создан для объектов, где уже стоят видеорегистраторы разных брендов: он объединяет их в единый веб-интерфейс с мобильной лентой и таймлайном в стиле Frigate, использует встроенную детекцию движения самого регистратора и не требует серверного хранилища."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Удобно ли пользоваться CCTV Web с телефона (iPhone и Android)?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Да. В версии 1.3.5 добавлен мобильный интерфейс в стиле Frigate NVR: нижняя панель навигации, прокручиваемая лента камер 16:9 в 1 или 2 колонки, полноэкранный просмотр со свайпами, pinch-to-zoom двумя пальцами, переключение SD/HD, закреплённый плеер архива с сенсорной перемоткой и поддержка iPhone Safari (ManagedMediaSource)."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Как защищён доступ, роли пользователей и контроль подключённых устройств?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Весь трафик шифруется по HTTPS/WSS (TLS 1.2/1.3) с автогенерацией сертификата, включены HSTS, CSP, защита от CSRF/SSRF и запуск без прав root (uid=1000). Для каждой камеры отдельно назначаются права Просмотр, Архив и Скачивание, ведётся журнал безопасности, а администратор и пользователь видят список всех активных устройств (IP, браузер, ОС, онлайн) и могут завершить сессию на любом конкретном устройстве."
+            }
+          }
+        ]
+      }
+    ]
   }
   </script>
   <style>
@@ -31,8 +118,8 @@
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
     .wrap { max-width: 1100px; margin: 0 auto; padding: 36px 20px 64px; }
     header { text-align: center; padding: 28px 0 36px; border-bottom: 1px solid var(--border); }
-    header h1 { margin: 12px 0 10px; font-size: 2.4rem; letter-spacing: -0.02em; }
-    header p { max-width: 760px; margin: 0 auto 22px; color: var(--muted); font-size: 1.08rem; }
+    header h1 { margin: 12px 0 10px; font-size: 2.35rem; letter-spacing: -0.02em; }
+    header p { max-width: 790px; margin: 0 auto 22px; color: var(--muted); font-size: 1.06rem; }
     .cta { display: inline-flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
     .btn { display: inline-block; padding: 11px 20px; border-radius: 10px; text-decoration: none; font-weight: 600; font-size: 0.96rem; border: 1px solid var(--border); color: var(--text); background: var(--surface); }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -41,6 +128,8 @@
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
     .card h3 { margin: 0 0 8px; font-size: 1.05rem; color: var(--cyan); }
     .card p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+    .pill-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 8px; }
+    .pill { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; font-size: 0.86rem; color: #cbd5e1; }
     .shots { display: grid; gap: 22px; }
     figure { margin: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
     figure img { width: 100%; display: block; }
@@ -49,6 +138,9 @@
     table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 0.92rem; }
     th, td { border: 1px solid var(--border); padding: 8px 10px; text-align: left; }
     th { background: var(--surface); }
+    details.faq { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+    details.faq summary { cursor: pointer; font-weight: 600; color: var(--text); }
+    details.faq p { margin: 10px 0 0; color: var(--muted); font-size: 0.94rem; }
     footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); text-align: center; color: var(--muted); font-size: 0.9rem; }
     footer a { color: var(--cyan); text-decoration: none; }
   </style>
@@ -57,73 +149,112 @@
   <div class="wrap">
     <header>
       <h1>CCTV Web <span style="font-size:1.1rem;color:var(--cyan);font-weight:600">v1.3.5</span></h1>
-      <p>Лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS) на FastAPI, go2rtc и Docker. Объединяет регистраторы Tantos, AltCam, Линия (DevLine), Hikvision, Dahua и IP-камеры в одном окне браузера — со встроенным HTTPS/WSS, прямым архивом, лентой событий и журналом безопасности.</p>
+      <p>Бесплатный, лёгкий и защищённый self-hosted веб-сервер видеонаблюдения (VMS / NVR-клиент) на <strong>FastAPI</strong>, <strong>go2rtc</strong> и <strong>Docker</strong>. Объединяет регистраторы <strong>Tantos (Qualvision)</strong>, <strong>Линия (DevLine)</strong>, <strong>AltCam (Longse)</strong>, <strong>Hikvision</strong>, <strong>Dahua</strong>, <strong>XM / XMEye</strong> и IP-камеры в одном окне браузера и на смартфоне — без ActiveX, без записи видео на сервер, со встроенным HTTPS/WSS, прямым архивом и контролем устройств.</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/Sergey125/cctv_web">Открыть на GitHub</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web/releases">Релизы (v1.3.5)</a>
         <a class="btn" href="https://github.com/Sergey125/cctv_web#способы-развёртывания">Быстрый старт (Docker)</a>
-        <a class="btn" href="#english-quick-start" lang="en">English instructions</a>
+        <a class="btn" href="#faq">Частые вопросы (FAQ)</a>
+        <a class="btn" href="#english-quick-start" lang="en">English Overview</a>
       </div>
     </header>
 
-    <h2>Ключевые возможности</h2>
+    <h2>Ключевые возможности CCTV Web v1.3.5</h2>
     <div class="grid">
       <div class="card">
-        <h3>Встроенное шифрование HTTPS / WSS</h3>
-        <p>TLS 1.2/1.3 с автогенерацией ECDSA P-256 сертификата из коробки (двойной режим на :8080 + порт :8443), Secure-cookie, CSP, HSTS, CSRF/WS Origin защита, non-root контейнер (uid=1000) и только зашифрованные бэкапы.</p>
+        <h3>Мобильная версия в стиле Frigate NVR</h3>
+        <p>Нижняя панель навигации под большой палец, прокручиваемая лента камер 16:9 (1 или 2 колонки), полноэкранный просмотр со свайпами и pinch-to-zoom, переключение SD/HD везде и нативная работа на iPhone Safari (ManagedMediaSource) и Android.</p>
       </div>
       <div class="card">
-        <h3>Архив и лента событий в стиле Frigate</h3>
-        <p>Календарь, вертикальная шкала времени (24ч/6ч/2ч), вкладка «События» (движение / тревога / смарт от регистратора с кэшем превью), автопропуск пустоты и выгрузка цельного MP4 без фрагментов с выбором качества (HD / 720p / 480p / 360p).</p>
+        <h3>Прямой архив NVR и лента событий</h3>
+        <p>Календарь, вертикальная шкала (24ч/6ч/2ч), вкладка «События» (движение / тревога / смарт с регистратора с кэшем превью), автопропуск пустых участков и выгрузка цельного MP4 без фрагментов с выбором качества (HD / 720p / 480p / 360p) — 0 байт записи на сервер.</p>
       </div>
       <div class="card">
-        <h3>Оптимизация «как в игре»</h3>
-        <p>Работает только то, на что смотрят: Occlusion Culling + Auto-LOD в полном экране, Frustum Culling для скрытых плиток, лёгкий фон со стоп-кадром через 3 с и честная пауза с 0% трафика (~60 МБ RAM в простое).</p>
+        <h3>Встроенное шифрование HTTPS / WSS и контроль устройств</h3>
+        <p>TLS 1.2/1.3 с автогенерацией ECDSA P-256 сертификата из коробки (:8443 + двойной режим :8080), Secure-cookie, CSP, HSTS, защита от CSRF/SSRF, non-root контейнер (uid=1000), просмотр всех активных устройств пользователя (IP, браузер, ОС) и удалённый выход с конкретного устройства.</p>
       </div>
       <div class="card">
-        <h3>Роли, онлайн-статус и аудит</h3>
-        <p>4 стартовые роли включая «Служба безопасности (Аудит)», 3 галочки на камеру («Просмотр», «Архив», «Скачивание»), статус Онлайн, отзыв сессий («Выгнать»), журнал событий и двуязычный интерфейс RU / EN.</p>
+        <h3>Высокая нагрузка, роли и мониторинг</h3>
+        <p>Оптимизация под 20–50+ одновременных пользователей (до 600 WebSocket-потоков), мгновенный возврат камер после сворачивания браузера, дата/время поверх видео, 4 роли (включая «Служба безопасности (Аудит)»), индикаторы ЦП/ОЗУ/сети контейнера в шапке и RU/EN интерфейс.</p>
       </div>
     </div>
 
-    <h2>Скриншоты интерфейса (v1.3.3)</h2>
+    <h2>Поддерживаемые регистраторы и камеры (19 пресетов без ActiveX)</h2>
+    <p>Работает с любыми RTSP-камерами и видеорегистраторами — включая универсальный автопоиск каналов с проверкой живого <code>RTSP 200 OK</code> и удалением нерабочих каналов:</p>
+    <div class="pill-list">
+      <span class="pill">Tantos / Qualvision (:34567 + архив)</span>
+      <span class="pill">Линия / DevLine (:9784 + архив + превью)</span>
+      <span class="pill">AltCam / Longse (API + архив + события)</span>
+      <span class="pill">Hikvision / HiWatch / Ezviz (ISAPI + архив)</span>
+      <span class="pill">Dahua / RVi / IMOU (CGI + архив)</span>
+      <span class="pill">XM / Xiongmai / XMEye</span>
+      <span class="pill">Uniview (UNV) / Space Technology</span>
+      <span class="pill">TVT / Raysharp / Polyvision</span>
+      <span class="pill">TRASSIR / ActiveCam / Reolink / TP-Link / Axis / Wisenet / Tiandy / Novicam</span>
+    </div>
+
+    <h2>Скриншоты интерфейса (v1.3.5)</h2>
     <div class="shots">
       <figure>
-        <img src="screenshot-live.png" alt="CCTV Web v1.3.3 — Живой мониторинг 2x2 с деревом регистраторов и камер" loading="lazy" />
-        <figcaption>Мониторинг в реальном времени: дерево регистраторов слева, сетка 2×2 (1×1 — 6×6), переключение SD/HD и сохранённые «Виды».</figcaption>
+        <img src="screenshot-live.png" alt="CCTV Web v1.3.5 — Веб-мониторинг IP-камер 2x2 с деревом регистраторов и переключением SD/HD" loading="lazy" />
+        <figcaption>Мониторинг в реальном времени: дерево регистраторов слева, сетка 1×1 — 6×6, переключение SD/HD (включая полный экран без переподключений), штамп даты/времени и сохранённые «Виды».</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-archive.png" alt="CCTV Web v1.3.3 — Прямой просмотр архива в стиле Frigate с календарём и шкалой времени" loading="lazy" />
-        <figcaption>Архив в стиле Frigate: календарь, вертикальный таймлайн, автопропуск пустоты, переходы по событиям ◀ / ▶ и пакетная выгрузка по датам.</figcaption>
+        <img src="screenshot-archive.png" alt="CCTV Web v1.3.5 — Прямой просмотр архива NVR в стиле Frigate с календарём и шкалой времени" loading="lazy" />
+        <figcaption>Прямой архив в стиле Frigate: календарь, вертикальный таймлайн, автопропуск пустоты, переходы по событиям ◀ / ▶ и пакетная выгрузка по датам в цельный MP4 или ZIP.</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-events.png" alt="CCTV Web v1.3.3 — Лента событий от регистратора с превью-кадрами" loading="lazy" />
-        <figcaption>Лента событий от регистратора (Движение / Тревога / Смарт) с кэшированием превью-кадров на диске и переходом в 1 клик.</figcaption>
+        <img src="screenshot-events.png" alt="CCTV Web v1.3.5 — Лента событий движения и тревоги с регистратора с превью-кадрами" loading="lazy" />
+        <figcaption>Лента событий от регистратора (Движение / Тревога / Смарт) с кэшированием превью-кадров на диске (без серверного ИИ) и переходом к записи в 1 клик.</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-roles.png" alt="CCTV Web v1.3.3 — Роли, матрица прав и роль Служба безопасности (Аудит)" loading="lazy" />
-        <figcaption>Конструктор ролей: 3 галочки на камеру («Просмотр», «Архив», «Скачивание»), 5 профилей и отдельное право на журнал безопасности.</figcaption>
+        <img src="screenshot-roles.png" alt="CCTV Web v1.3.5 — Роли доступа RBAC, матрица прав по камерам и роль Служба безопасности" loading="lazy" />
+        <figcaption>Конструктор ролей RBAC: 3 галочки на каждую камеру («Просмотр», «Архив», «Скачивание»), права на журнал аудита и мониторинг нагрузки сервера.</figcaption>
       </figure>
       <figure>
-        <img src="screenshot-security.png" alt="CCTV Web v1.3.3 — Панель безопасности, онлайн-активность и журнал аудита" loading="lazy" />
-        <figcaption>Вкладка «Безопасность»: статус HTTPS/WSS, non-root контейнера, CSP/CSRF, онлайн-активность пользователей и журнал аудита.</figcaption>
+        <img src="screenshot-security.png" alt="CCTV Web v1.3.5 — Панель безопасности, активные устройства пользователей и журнал аудита" loading="lazy" />
+        <figcaption>Вкладка «Безопасность»: статус HTTPS/WSS, non-root изоляции, онлайн-активность, список активных устройств с точечным выходом и журнал аудита.</figcaption>
       </figure>
     </div>
 
     <h2>Развёртывание за 1 минуту (Docker Compose / Dockge / Portainer)</h2>
-    <p><strong>Архитектура Docker-образа:</strong> <code>linux/amd64</code> и <code>linux/arm64</code> (Raspberry Pi 4/5 64-bit). Встроенный HTTPS/WSS работает сразу на <code>https://&lt;IP&gt;:8443</code> и в двойном режиме на <code>https://&lt;IP&gt;:8080</code>.</p>
+    <p><strong>Архитектура Docker-образа:</strong> <code>linux/amd64</code> и <code>linux/arm64</code> (Raspberry Pi 4/5 64-bit, x86 мини-ПК, Linux-серверы). Встроенный HTTPS/WSS работает сразу на <code>https://&lt;IP&gt;:8443</code> и в двойном режиме на <code>https://&lt;IP&gt;:8080</code>.</p>
 <pre>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
 docker compose up -d</pre>
 
+    <section id="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">Частые вопросы (FAQ)</h2>
+      <details class="faq" open>
+        <summary>Как смотреть камеры и архив Tantos, Линия (DevLine), AltCam, Hikvision и Dahua в браузере без ActiveX?</summary>
+        <p>CCTV Web запускается в Docker на базе <code>go2rtc</code> и FastAPI. Сервер подключается к регистраторам по RTSP и нативным протоколам архива (Tantos/Qualvision <code>:34567</code>, AltCam/Longse API, Линия/DevLine RPC, Hikvision ISAPI, Dahua CGI) и отдаёт живое видео и архив напрямую в Chrome, Firefox, Edge и Safari по защищённому HTTPS/WSS без плагинов ActiveX, Internet Explorer и установки десктопных программ.</p>
+      </details>
+      <details class="faq">
+        <summary>Записывает ли CCTV Web видео на диск сервера и нужен ли мощный CPU / GPU?</summary>
+        <p>Нет. Видеоархив остаётся на самих регистраторах (0 байт записи на сервере), а потоки транслируются без перекодирования (<code>copy</code>). В простое контейнер потребляет ~60 МБ ОЗУ и спокойно работает на Raspberry Pi 4/5 или старом мини-ПК.</p>
+      </details>
+      <details class="faq">
+        <summary>Чем CCTV Web отличается от Frigate, ZoneMinder и Shinobi?</summary>
+        <p>Frigate, ZoneMinder и Shinobi рассчитаны на запись видео на сервер и серверную видеоаналитику (нужны терабайты дисков и GPU/Coral). CCTV Web решает другую задачу: объединяет уже установленные регистраторы разных марок в удобный современный веб-интерфейс (с мобильным дизайном и шкалой времени в стиле Frigate), использует нативные события самих регистраторов и не тратит диски сервера.</p>
+      </details>
+      <details class="faq">
+        <summary>Удобно ли смотреть камеры с телефона (iPhone / Android)?</summary>
+        <p>Да — в v1.3.5 встроен мобильный интерфейс в стиле Frigate NVR с нижней панелью навигации, лентой камер 16:9 (1 или 2 колонки), свайпами между камерами, зумом двумя пальцами, переключением SD/HD и полноценным мобильным архивом (включая iPhone Safari через ManagedMediaSource).</p>
+      </details>
+      <details class="faq">
+        <summary>Можно ли посмотреть, с каких устройств вошёл пользователь, и разлогинить конкретное устройство?</summary>
+        <p>Да. Администратор в разделах «Пользователи» и «Безопасность», а сам пользователь в «Личных настройках → Активные устройства» видят список всех входов (устройство, браузер, ОС, IP, онлайн и число открытых потоков) и могут завершить сессию на одном конкретном устройстве — его живые потоки закроются мгновенно (&lt; 0.1 с), не затрагивая остальные устройства.</p>
+      </details>
+    </section>
+
     <section id="english-quick-start" lang="en" aria-labelledby="english-start-heading">
-      <h2 id="english-start-heading">English Installation &amp; Overview</h2>
-      <p><strong>CCTV Web v1.3.5</strong> unifies IP cameras and NVRs (Tantos/Qualvision, AltCam/Longse, DevLine, Hikvision, Dahua) into a single hardened browser VMS with built-in <strong>HTTPS/WSS (TLS 1.2/1.3)</strong>, Frigate-style direct NVR archive &amp; native events feed, lossless single-file MP4 export, game-engine-style stream culling, non-root Docker isolation, and a dedicated read-only <strong>Security Officer (Audit)</strong> RBAC role.</p>
+      <h2 id="english-start-heading">English Overview &amp; Quick Start (Self-Hosted Web VMS / NVR Client)</h2>
+      <p><strong>CCTV Web v1.3.5</strong> is an open-source, lightweight, hardened self-hosted web VMS &amp; multi-vendor NVR client built with <strong>FastAPI</strong>, <strong>go2rtc</strong>, and <strong>Docker</strong>. It replaces legacy ActiveX/IE recorder plugins for <strong>Tantos/Qualvision</strong>, <strong>DevLine (Линия)</strong>, <strong>AltCam/Longse</strong>, <strong>Hikvision</strong>, <strong>Dahua</strong>, <strong>XM/XMEye</strong>, and generic RTSP IP cameras — with <strong>zero server-side recording</strong>, built-in <strong>HTTPS/WSS (TLS 1.2/1.3)</strong>, Frigate-style mobile UI &amp; direct NVR archive/events playback, lossless single-file MP4 export, high-concurrency scaling (up to 600 live streams), per-device session management with instant remote logout, server resource gauges, and granular RBAC.</p>
       <div style="overflow-x:auto"><table><thead><tr><th scope="col">Parameter</th><th scope="col">Minimum (up to 10 cameras)</th><th scope="col">Recommended (10–30 cameras)</th><th scope="col">Large setup (30–64 cameras)</th></tr></thead><tbody><tr><th scope="row">CPU</th><td>1–2 cores (x86-64 / ARM64)</td><td>2–4 cores</td><td>4+ cores</td></tr><tr><th scope="row">RAM</th><td>512 MB (~60 MB idle)</td><td>1–2 GB</td><td>2–4 GB</td></tr><tr><th scope="row">Storage</th><td>~1 GB for images &amp; SQLite</td><td>2–4 GB</td><td>5+ GB</td></tr><tr><th scope="row">Network</th><td>100 Mbps LAN</td><td>1 Gbps LAN</td><td>1 Gbps LAN</td></tr></tbody></table></div>
       <pre><code>mkdir -p "$HOME/cctv-web" &amp;&amp; cd "$HOME/cctv-web"
 curl -fsSLo compose.yaml https://raw.githubusercontent.com/Sergey125/cctv_web/main/compose.yaml
 docker compose up -d</code></pre>
-      <p>Open <code>https://&lt;server-ip&gt;:8443</code> (or <code>http://&lt;server-ip&gt;:8080</code>, which automatically redirects to HTTPS). Backups are always password-encrypted via PBKDF2-SHA256 + Fernet.</p>
+      <p>Open <code>https://&lt;server-ip&gt;:8443</code> (or <code>http://&lt;server-ip&gt;:8080</code>, which automatically redirects to HTTPS). Backups support PBKDF2-SHA256 + Fernet password encryption.</p>
     </section>
 
     <footer>

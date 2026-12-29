@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -386,6 +387,22 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_security_audit_ts
                 ON security_audit_log(ts DESC);
+
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                jti TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_version INTEGER NOT NULL DEFAULT 1,
+                ip TEXT NOT NULL DEFAULT '',
+                user_agent TEXT NOT NULL DEFAULT '',
+                device_label TEXT NOT NULL DEFAULT '',
+                device_type TEXT NOT NULL DEFAULT 'desktop',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+                expires_at INTEGER NOT NULL,
+                revoked_at TEXT DEFAULT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_user_active
+                ON user_sessions(user_id, revoked_at, expires_at);
             """
         )
 
@@ -645,5 +662,22 @@ def cleanup_old_audit_log(max_days: int = 90, max_rows: int = 5000) -> None:
                     "DELETE FROM security_audit_log WHERE id IN (SELECT id FROM security_audit_log ORDER BY id ASC LIMIT ?)",
                     (overflow,),
                 )
+    except Exception:
+        pass
+
+
+def cleanup_old_sessions(max_revoked_days: int = 14) -> None:
+    """Prune expired and old revoked per-device sessions from SQLite."""
+    try:
+        cutoff_exp = int(time.time()) - 86400
+        with get_db() as conn:
+            conn.execute(
+                """
+                DELETE FROM user_sessions
+                WHERE expires_at < ?
+                   OR (revoked_at IS NOT NULL AND revoked_at < datetime('now', ?))
+                """,
+                (cutoff_exp, f"-{int(max_revoked_days)} days"),
+            )
     except Exception:
         pass
