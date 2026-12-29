@@ -1282,7 +1282,7 @@
         }
         updateMobileLiveCounter();
       },
-      { root: feed, rootMargin: "140px 0px", threshold: 0.05 }
+      { root: feed, rootMargin: "30px 0px", threshold: 0.05 }
     );
     return mobState.observer;
   }
@@ -1897,6 +1897,18 @@
     const mobNav = $("#mobile-bottom-nav");
     if (mobNav) mobNav.classList.add("mob-nav-hidden");
 
+    // In dense 2-col mode (>4 active background cards), pause excess background streams while
+    // focusing one camera so HD playback gets full mobile bandwidth & smooth decoding.
+    const activeFeedEntries = Array.from(mobState.players.entries()).filter(
+      ([, p]) => !p.destroyed && !p.suspended && !p.pausedByUser
+    );
+    if (activeFeedEntries.length > 4) {
+      for (const [, p] of activeFeedEntries.slice(4)) {
+        p.suspend("focus");
+      }
+      updateMobileLiveCounter();
+    }
+
     // Seed frozen poster from existing feed card if available so open feels instant with zero black flash!
     const feedCard = mobState.cards.get(cam.id);
     if (feedCard && feedCard.video && feedCard.video.videoWidth > 0) {
@@ -1948,6 +1960,13 @@
     }
     const mobNav = $("#mobile-bottom-nav");
     if (mobNav) mobNav.classList.remove("mob-nav-hidden");
+    let resumeStagger = 0;
+    for (const p of mobState.players.values()) {
+      if (p.suspendReasons && p.suspendReasons.has("focus")) {
+        p.resume("focus", resumeStagger++ * 50);
+      }
+    }
+    updateMobileLiveCounter();
   }
 
   // Seamless desktop <-> mobile switch if viewport crosses 760px (never close active focus viewer on phone rotation!)
@@ -3867,6 +3886,13 @@
           ? `<span class="badge gray" title="${esc(rec.archive_note || "")}">${window.CctvI18n.t("Только живой", "Live only")}</span>`
           : `<span class="badge gray">${window.CctvI18n.t("Архив: не проверен", "Archive not checked")}</span>`;
 
+      const clkCnt = Number(rec.clock_enabled_count || 0);
+      const camCnt = Number(rec.camera_count || 0);
+      const clockBadge =
+        clkCnt > 0
+          ? `<span class="badge blue" title="${esc(window.CctvI18n.t("Дата и время в углу видео", "Corner date & time overlay"))}">🕒 ${clkCnt}/${camCnt}</span>`
+          : "";
+
       const card = document.createElement("div");
       card.className = "rec-card";
       card.innerHTML = `
@@ -3874,6 +3900,7 @@
           <h3>${esc(rec.name)}</h3>
           <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">
             ${archBadge}
+            ${clockBadge}
             <span class="badge blue">${rec.camera_count} ${window.CctvI18n.t("кан.", "channels")}</span>
           </div>
         </div>
@@ -4143,6 +4170,22 @@
             <input type="text" name="custom_sub_tpl" value="${esc(rec ? rec.custom_sub_tpl : "")}" placeholder="rtsp://{user}:{pass}@{host}:{port}/ch{ch}/sub" />
           </label>
         </div>
+        <label class="perm-item" style="margin-top:10px">
+          <input type="checkbox" id="rec-show-clock-cb" ${
+            isEdit
+              ? (Number(rec.camera_count || 0) > 0
+                  ? Number(rec.clock_enabled_count || 0) >= Number(rec.camera_count || 0)
+                  : Boolean(rec.show_clock))
+                ? "checked"
+                : ""
+              : ""
+          } />
+          <span>${window.CctvI18n.t("🕒 Показывать дату и время в углу на всех камерах этого регистратора", "🕒 Show date & time in the corner on all cameras of this recorder")}${
+            isEdit && Number(rec.clock_enabled_count || 0) > 0 && Number(rec.clock_enabled_count || 0) < Number(rec.camera_count || 0)
+              ? ` <span class="muted small-text">(${rec.clock_enabled_count} ${window.CctvI18n.t("из", "of")} ${rec.camera_count})</span>`
+              : ""
+          }</span>
+        </label>
         <div class="modal-actions">
           <button type="button" class="btn" id="cancel-modal">${window.CctvI18n.t("Отмена", "Cancel")}</button>
           <button type="submit" class="btn primary">${window.CctvI18n.t("Сохранить", "Save")}</button>
@@ -4200,6 +4243,22 @@
           };
         }
 
+        const recClockCb = body.querySelector("#rec-show-clock-cb");
+        let recClockTouched = !isEdit;
+        if (recClockCb) {
+          if (
+            isEdit &&
+            Number(rec.clock_enabled_count || 0) > 0 &&
+            Number(rec.clock_enabled_count || 0) < Number(rec.camera_count || 0)
+          ) {
+            recClockCb.indeterminate = true;
+          }
+          recClockCb.onchange = () => {
+            recClockTouched = true;
+            recClockCb.indeterminate = false;
+          };
+        }
+
         body.querySelector("#rec-form").onsubmit = async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
@@ -4213,6 +4272,7 @@
             vendor_preset: fd.get("vendor_preset"),
             custom_main_tpl: fd.get("custom_main_tpl") || "",
             custom_sub_tpl: fd.get("custom_sub_tpl") || "",
+            show_clock: recClockCb && recClockTouched ? Boolean(recClockCb.checked) : null,
           };
           try {
             let savedRec = null;
@@ -4227,7 +4287,8 @@
               showToast(`${window.CctvI18n.t("Регистратор добавлен •", "Recorder added •")} ${savedRec.archive_note || ""}`);
             }
             closeModal();
-            loadAdminData();
+            await Promise.all([loadAdminData(), loadCameras()]);
+            if (state.activeView === "live") renderAllLive();
           } catch (err) {
             alert(window.CctvI18n.error(err.message));
           }
@@ -4372,12 +4433,14 @@
       groups.get(key).push(cam);
     }
     let listHtml = "";
+    let grpIdx = 0;
     for (const [grpName, cams] of groups.entries()) {
+      const gId = grpIdx++;
       const itemsHtml = cams
         .map(
           (c) => `
-          <label class="perm-item" style="margin:0;padding:6px 10px;border-bottom:1px solid rgba(255,255,255,0.05)">
-            <input type="checkbox" class="clock-osd-cb" value="${c.id}" ${c.show_clock ? "checked" : ""} />
+          <label class="perm-item" style="margin:0;padding:6px 10px 6px 26px;border-bottom:1px solid rgba(255,255,255,0.05)">
+            <input type="checkbox" class="clock-osd-cb" data-grp="${gId}" value="${c.id}" ${c.show_clock ? "checked" : ""} />
             <span style="flex:1">${esc(c.name)}</span>
             <span class="muted small-text">#${c.channel}</span>
           </label>`
@@ -4385,7 +4448,11 @@
         .join("");
       listHtml += `
         <div class="perm-group-block" style="margin-bottom:10px">
-          <div style="font-size:12px;font-weight:600;color:var(--muted);padding:6px 10px;background:rgba(255,255,255,0.03);border-bottom:1px solid var(--border)">${esc(grpName)}</div>
+          <label class="perm-item" style="margin:0;font-size:12.5px;font-weight:600;color:var(--text);padding:7px 10px;background:rgba(255,255,255,0.04);border-bottom:1px solid var(--border)">
+            <input type="checkbox" class="clock-osd-grp-cb" data-grp="${gId}" />
+            <span style="flex:1">${esc(grpName)}</span>
+            <span class="muted small-text clock-osd-grp-cnt" data-grp="${gId}"></span>
+          </label>
           <div>${itemsHtml}</div>
         </div>
       `;
@@ -4396,7 +4463,7 @@
       `
       <form id="clock-osd-form">
         <p class="muted small-text" style="margin-bottom:10px">
-          ${window.CctvI18n.t("Выберите камеры, на которых в правом верхнем углу видео будет выводиться текущая дата и время (и время записи в архиве). Изменения применяются сразу без переподключения потоков.", "Select cameras that will display the current date and time in the top-right corner of the video (and recording time in Archive). Changes apply immediately without reconnecting streams.")}
+          ${window.CctvI18n.t("Выберите регистратор целиком или отдельные камеры — в правом верхнем углу видео будет выводиться текущая дата и время (и время записи в архиве). Изменения применяются сразу без переподключения потоков.", "Select a whole recorder or individual cameras — the current date and time will appear in the top-right corner of the video (and recording time in Archive). Changes apply immediately without reconnecting streams.")}
         </p>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
           <span id="clock-osd-counter" class="small-text muted"></span>
@@ -4417,15 +4484,32 @@
       (body) => {
         body.querySelector("#cancel-modal").onclick = closeModal;
         const cbs = Array.from(body.querySelectorAll(".clock-osd-cb"));
+        const grpCbs = Array.from(body.querySelectorAll(".clock-osd-grp-cb"));
         const counter = body.querySelector("#clock-osd-counter");
         const updateCounter = () => {
           const cnt = cbs.filter((cb) => cb.checked).length;
           if (counter) {
             counter.textContent = `${window.CctvI18n.t("Выбрано:", "Selected:")} ${cnt} ${window.CctvI18n.t("из", "of")} ${cbs.length}`;
           }
+          for (const gcb of grpCbs) {
+            const gId = gcb.dataset.grp;
+            const children = cbs.filter((c) => c.dataset.grp === gId);
+            const onCnt = children.filter((c) => c.checked).length;
+            gcb.checked = children.length > 0 && onCnt === children.length;
+            gcb.indeterminate = onCnt > 0 && onCnt < children.length;
+            const gCntEl = body.querySelector(`.clock-osd-grp-cnt[data-grp="${gId}"]`);
+            if (gCntEl) gCntEl.textContent = `${onCnt}/${children.length}`;
+          }
         };
         updateCounter();
         cbs.forEach((cb) => cb.addEventListener("change", updateCounter));
+        grpCbs.forEach((gcb) =>
+          gcb.addEventListener("change", () => {
+            const gId = gcb.dataset.grp;
+            cbs.filter((c) => c.dataset.grp === gId).forEach((c) => (c.checked = gcb.checked));
+            updateCounter();
+          })
+        );
         body.querySelector("#btn-clock-select-all").onclick = () => {
           cbs.forEach((cb) => (cb.checked = true));
           updateCounter();

@@ -44,11 +44,13 @@ from auth import (
     is_user_online,
     load_user_by_token,
     mark_user_offline,
+    prune_revoked_tokens,
     record_user_login,
     require_admin,
     require_audit_access,
     require_server_stats_access,
     resolve_user_ttl_seconds,
+    revoke_single_token,
     revoke_user_sessions,
     touch_user_seen,
     user_can_archive_camera,
@@ -126,6 +128,7 @@ async def _background_housekeeping_loop():
                 cleanup_old_event_cache()
                 cleanup_old_audit_log()
                 prune_archive_caches()
+                prune_revoked_tokens()
                 now = time.time()
                 cutoff = now - _LOGIN_WINDOW_SEC
                 for store in (_LOGIN_FAILURES_IP_USER, _LOGIN_FAILURES_IP):
@@ -340,6 +343,71 @@ def _build_https_redirect_url(request: Request) -> Optional[str]:
     return f"https://{safe_host}{safe_path}{qs}"
 
 
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class _ChunkedBodyLimitMiddleware:
+    """Pure ASGI body-size guard so Transfer-Encoding: chunked cannot bypass _MAX_JSON_BODY_BYTES."""
+
+    def __init__(self, asgi_app, max_bytes: int):
+        self.asgi_app = asgi_app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.asgi_app(scope, receive, send)
+            return
+        total = 0
+        too_large = False
+        sent_413 = False
+
+        async def _limited_receive():
+            nonlocal total, too_large
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                total += len(msg.get("body") or b"")
+                if total > self.max_bytes:
+                    too_large = True
+                    raise _PayloadTooLargeError()
+            return msg
+
+        async def _guarded_send(message):
+            nonlocal sent_413
+            if too_large:
+                if not sent_413:
+                    sent_413 = True
+                    resp = JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": "Слишком большой размер запроса"},
+                    )
+                    await resp(scope, receive, send)
+                return
+            await send(message)
+
+        try:
+            await self.asgi_app(scope, _limited_receive, _guarded_send)
+        except _PayloadTooLargeError:
+            if not sent_413:
+                sent_413 = True
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={"detail": "Слишком большой размер запроса"},
+                )
+                await resp(scope, receive, send)
+
+
+app.add_middleware(_ChunkedBodyLimitMiddleware, max_bytes=_MAX_JSON_BODY_BYTES)
+
+
+@app.exception_handler(_PayloadTooLargeError)
+async def _payload_too_large_handler(_request: Request, _exc: _PayloadTooLargeError):
+    return JSONResponse(
+        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        content={"detail": "Слишком большой размер запроса"},
+    )
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     peer = request.client.host if (request.client and request.client.host) else ""
@@ -369,7 +437,7 @@ async def security_middleware(request: Request, call_next):
             content={"detail": "Требуется защищённое HTTPS-соединение. Передача данных в открытом виде запрещена."},
         )
 
-    # Bound request payload size on write methods against memory/SQLite DoS
+    # Fast Content-Length check on write methods (chunked bodies are bounded by _ChunkedBodyLimitMiddleware)
     if request.method in ("POST", "PUT", "PATCH"):
         cl_raw = request.headers.get("content-length")
         if cl_raw:
@@ -410,6 +478,7 @@ async def security_middleware(request: Request, call_next):
 
 
 _HOST_VALID_RE = re.compile(r"^[a-zA-Z0-9.\-:]+$")
+_NUMERIC_OR_OCTAL_IP_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+|0[0-7]+\..*)$", re.I)
 _FORBIDDEN_STREAM_RE = re.compile(r"[\r\n\x00`|;$]|(^|[,\s])(exec|echo|expr|file|bubble):", re.I)
 _BLOCKED_SSRF_HOSTS = frozenset({
     "localhost",
@@ -422,19 +491,42 @@ _BLOCKED_SSRF_HOSTS = frozenset({
 })
 
 
+def _is_blocked_ip_addr(ip: Any) -> bool:
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
 def _is_blocked_ssrf_host(host: str) -> bool:
     h = (host or "").strip().strip("[]").rstrip(".").lower()
     if not h:
         return True
     if h in _BLOCKED_SSRF_HOSTS or h.endswith(".localhost"):
         return True
+    if _NUMERIC_OR_OCTAL_IP_RE.match(h):
+        return True
     try:
         ip = ipaddress.ip_address(h)
-        if getattr(ip, "ipv4_mapped", None) is not None:
-            ip = ip.ipv4_mapped  # type: ignore[assignment]
-        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            return True
+        return _is_blocked_ip_addr(ip)
     except ValueError:
+        pass
+    # Also resolve DNS names so aliases pointing to loopback, cloud metadata, or go2rtc cannot bypass SSRF guards
+    try:
+        go2rtc_ips = set()
+        g_host = urlparse(GO2RTC_URL).hostname
+        if g_host:
+            for info in socket.getaddrinfo(g_host, None, type=socket.SOCK_STREAM):
+                go2rtc_ips.add(info[4][0])
+        for info in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
+            raw_ip = info[4][0]
+            if raw_ip in go2rtc_ips:
+                return True
+            try:
+                if _is_blocked_ip_addr(ipaddress.ip_address(raw_ip)):
+                    return True
+            except ValueError:
+                pass
+    except OSError:
         pass
     return False
 
@@ -565,6 +657,7 @@ class RecorderIn(BaseModel):
     vendor_preset: str = "xm"
     custom_main_tpl: str = ""
     custom_sub_tpl: str = ""
+    show_clock: Optional[bool] = None
 
 
 class GenerateChannelsRequest(BaseModel):
@@ -957,6 +1050,7 @@ def login(body: LoginRequest, request: Request, response: Response):
 def logout(request: Request, response: Response):
     token = request.cookies.get(SESSION_COOKIE_NAME)
     user = load_user_by_token(token)
+    revoke_single_token(token)
     if user:
         mark_user_offline(int(user["id"]))
         record_audit_event("logout", user_id=int(user["id"]), username=user["username"], ip=_client_ip_for_rate_limit(request))
@@ -1479,6 +1573,11 @@ async def get_system_metrics(_=Depends(require_server_stats_access)):
     return payload
 
 
+_MAX_WS_PER_USER = max(4, int(os.environ.get("MAX_WS_PER_USER", "64")))
+_MAX_WS_TOTAL = max(16, int(os.environ.get("MAX_WS_TOTAL", "256")))
+_ACTIVE_WS_PER_USER: Dict[int, int] = {}
+
+
 @app.websocket("/api/ws/{camera_id}")
 async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Query(default="sub")):
     if _HTTPS_ENABLED and not _ALLOW_INSECURE_HTTP and not _is_https_ws(websocket):
@@ -1507,6 +1606,12 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         await websocket.close(code=4404, reason="Camera not found")
         return
 
+    uid = int(user["id"])
+    global _ACTIVE_WS_STREAMS
+    if _ACTIVE_WS_STREAMS >= _MAX_WS_TOTAL or _ACTIVE_WS_PER_USER.get(uid, 0) >= _MAX_WS_PER_USER:
+        await websocket.close(code=4429, reason="Too many active streams")
+        return
+
     # Enforce allow_hd permission on server side
     can_hd = user["role"] == "admin" or bool(user.get("allow_hd", 1))
     effective_quality = quality if can_hd else "sub"
@@ -1515,9 +1620,8 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
     upstream_url = go2rtc_ws_url(sname)
 
     await websocket.accept()
-    global _ACTIVE_WS_STREAMS
     _ACTIVE_WS_STREAMS += 1
-    uid = int(user["id"])
+    _ACTIVE_WS_PER_USER[uid] = _ACTIVE_WS_PER_USER.get(uid, 0) + 1
     touch_user_seen(uid)
     last_ws_touch = time.monotonic()
     revoked_close = False
@@ -1588,6 +1692,11 @@ async def proxy_camera_ws(websocket: WebSocket, camera_id: int, quality: str = Q
         logger.debug("WS proxy closed for cam %s: %s", camera_id, exc)
     finally:
         _ACTIVE_WS_STREAMS = max(0, _ACTIVE_WS_STREAMS - 1)
+        cur_u = _ACTIVE_WS_PER_USER.get(uid, 0) - 1
+        if cur_u <= 0:
+            _ACTIVE_WS_PER_USER.pop(uid, None)
+        else:
+            _ACTIVE_WS_PER_USER[uid] = cur_u
         try:
             if revoked_close:
                 await websocket.close(code=4401, reason="Session revoked")
@@ -2254,7 +2363,9 @@ def list_recorders(_=Depends(require_admin)):
     with get_db() as conn:
         rows = conn.execute(
             """
-            SELECT r.*, COUNT(c.id) AS camera_count
+            SELECT r.*,
+                   COUNT(c.id) AS camera_count,
+                   COALESCE(SUM(CASE WHEN c.show_clock = 1 THEN 1 ELSE 0 END), 0) AS clock_enabled_count
             FROM recorders r
             LEFT JOIN cameras c ON c.recorder_id = r.id
             GROUP BY r.id
@@ -2285,9 +2396,9 @@ async def create_recorder(body: RecorderIn, request: Request, current_admin=Depe
             """
             INSERT INTO recorders (
                 name, host, rtsp_port, username, password, vendor_preset,
-                custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note
+                custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note, show_clock
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 body.name.strip(),
@@ -2301,6 +2412,7 @@ async def create_recorder(body: RecorderIn, request: Request, current_admin=Depe
                 probe["archive_support"],
                 probe["archive_driver"],
                 probe["archive_note"],
+                1 if body.show_clock else 0,
             ),
         )
         rec = conn.execute("SELECT * FROM recorders WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -2369,29 +2481,57 @@ async def update_recorder(
     )
 
     with get_db() as conn:
-        conn.execute(
-            """
-            UPDATE recorders
-            SET name = ?, host = ?, rtsp_port = ?, username = ?, password = ?,
-                vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?,
-                archive_support = ?, archive_driver = ?, archive_note = ?
-            WHERE id = ?
-            """,
-            (
-                body.name.strip(),
-                clean_host,
-                body.rtsp_port,
-                body.username,
-                enc_pass,
-                body.vendor_preset,
-                clean_main_tpl,
-                clean_sub_tpl,
-                probe["archive_support"],
-                probe["archive_driver"],
-                probe["archive_note"],
-                recorder_id,
-            ),
-        )
+        if body.show_clock is not None:
+            sc_val = 1 if body.show_clock else 0
+            conn.execute(
+                """
+                UPDATE recorders
+                SET name = ?, host = ?, rtsp_port = ?, username = ?, password = ?,
+                    vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?,
+                    archive_support = ?, archive_driver = ?, archive_note = ?, show_clock = ?
+                WHERE id = ?
+                """,
+                (
+                    body.name.strip(),
+                    clean_host,
+                    body.rtsp_port,
+                    body.username,
+                    enc_pass,
+                    body.vendor_preset,
+                    clean_main_tpl,
+                    clean_sub_tpl,
+                    probe["archive_support"],
+                    probe["archive_driver"],
+                    probe["archive_note"],
+                    sc_val,
+                    recorder_id,
+                ),
+            )
+            conn.execute("UPDATE cameras SET show_clock = ? WHERE recorder_id = ?", (sc_val, recorder_id))
+        else:
+            conn.execute(
+                """
+                UPDATE recorders
+                SET name = ?, host = ?, rtsp_port = ?, username = ?, password = ?,
+                    vendor_preset = ?, custom_main_tpl = ?, custom_sub_tpl = ?,
+                    archive_support = ?, archive_driver = ?, archive_note = ?
+                WHERE id = ?
+                """,
+                (
+                    body.name.strip(),
+                    clean_host,
+                    body.rtsp_port,
+                    body.username,
+                    enc_pass,
+                    body.vendor_preset,
+                    clean_main_tpl,
+                    clean_sub_tpl,
+                    probe["archive_support"],
+                    probe["archive_driver"],
+                    probe["archive_note"],
+                    recorder_id,
+                ),
+            )
 
         if rebuild_urls:
             cams = conn.execute(
@@ -2514,10 +2654,10 @@ async def generate_channels(recorder_id: int, body: GenerateChannelsRequest, _=D
                 continue
             conn.execute(
                 """
-                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, show_clock, sort_order)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (recorder_id, f"Канал {ch}", ch, encrypt_secret(main_u), encrypt_secret(sub_u), ch),
+                (recorder_id, f"Канал {ch}", ch, encrypt_secret(main_u), encrypt_secret(sub_u), int(rec["show_clock"] or 0), ch),
             )
             created += 1
 
@@ -2777,10 +2917,10 @@ async def auto_detect_channels(
             cname = devline_names.get(ch, f"Канал {ch}")
             conn.execute(
                 """
-                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, sort_order)
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO cameras (recorder_id, name, channel, rtsp_url, rtsp_sub_url, enabled, show_clock, sort_order)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (recorder_id, cname, ch, encrypt_secret(main_u), encrypt_secret(sub_u), ch),
+                (recorder_id, cname, ch, encrypt_secret(main_u), encrypt_secret(sub_u), int(rec_dict.get("show_clock") or 0), ch),
             )
             created += 1
 
@@ -3617,9 +3757,9 @@ async def _perform_backup_import(body: BackupImportPayload):
                 """
                 INSERT INTO recorders (
                     name, host, rtsp_port, username, password, vendor_preset,
-                    custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note
+                    custom_main_tpl, custom_sub_tpl, archive_support, archive_driver, archive_note, show_clock
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(r.get("name", "Регистратор"))[:128],
@@ -3633,6 +3773,7 @@ async def _perform_backup_import(body: BackupImportPayload):
                     str(r.get("archive_support", "unknown"))[:32],
                     str(r.get("archive_driver", ""))[:32],
                     str(r.get("archive_note", ""))[:256],
+                    1 if r.get("show_clock", 0) else 0,
                 ),
             )
             if r.get("id") is not None:

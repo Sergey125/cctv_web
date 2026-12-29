@@ -1144,7 +1144,7 @@ async def _transcode_mp4_stream(
                         break
                     if chunk:
                         proc.stdin.write(chunk)
-                        await proc.stdin.drain()
+                        await asyncio.wait_for(proc.stdin.drain(), timeout=8.0)
             except (BrokenPipeError, ConnectionResetError, asyncio.CancelledError):
                 pass
             except Exception as exc:
@@ -1218,7 +1218,27 @@ async def _stream_devline_mp4(
                 check_video_hdr = (idx + 1 < len(streams_to_try)) or (st == "sub" and not allow_main_fallback)
                 head_buf = bytearray()
                 yielded = False
-                async for chunk in resp.aiter_bytes(chunk_size=32768):
+                aiter = resp.aiter_bytes(chunk_size=32768).__aiter__()
+                while True:
+                    if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
+                        return
+                    next_task = asyncio.create_task(aiter.__anext__())
+                    if cancel_ev is not None:
+                        cancel_task = asyncio.create_task(cancel_ev.wait())
+                        done, pending = await asyncio.wait(
+                            {next_task, cancel_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if cancel_task in done or cancel_ev.is_set():
+                            return
+                    try:
+                        chunk = await next_task
+                    except StopAsyncIteration:
+                        break
                     if (cancel_ev and cancel_ev.is_set()) or (request and await request.is_disconnected()):
                         return
                     if not chunk:
@@ -1471,7 +1491,7 @@ async def _stream_altcam_mp4(
             try:
                 assert proc is not None and proc.stdin is not None
                 proc.stdin.write(first_payload)
-                await proc.stdin.drain()
+                await asyncio.wait_for(proc.stdin.drain(), timeout=8.0)
                 while not (cancel_ev and cancel_ev.is_set()):
                     try:
                         msg = await asyncio.wait_for(ws_conn.recv(), timeout=2.0)
@@ -1485,7 +1505,7 @@ async def _stream_altcam_mp4(
                         pl = msg[36:]
                         if pl[:4] == b"\x00\x00\x00\x01" or pl[:3] == b"\x00\x00\x01":
                             proc.stdin.write(pl)
-                            await proc.stdin.drain()
+                            await asyncio.wait_for(proc.stdin.drain(), timeout=8.0)
                     elif isinstance(msg, str):
                         if "stop" in msg.lower() or "end" in msg.lower():
                             break
@@ -1791,7 +1811,7 @@ async def _stream_tantos_qv_mp4(
                         payload = fb[20 : 20 + sub_len]
                         if payload:
                             proc.stdin.write(payload)
-                            await proc.stdin.drain()
+                            await asyncio.wait_for(proc.stdin.drain(), timeout=8.0)
                             frames_written += 1
                         if ts_packed >= end_packed and frames_written > 10:
                             break
@@ -1918,15 +1938,16 @@ def build_archive_stream_response(
 
     # For interactive playback (not download), cancel any previous playback stream for this user on this NVR
     cancel_ev: Optional[asyncio.Event] = None
+    cancel_key: Optional[Tuple[str, int]] = None
     if not download:
-        key = (host, int(user_id))
-        prev = _ACTIVE_STREAM_CANCELS.get(key)
+        cancel_key = (host, int(user_id))
+        prev = _ACTIVE_STREAM_CANCELS.get(cancel_key)
         if prev is not None:
             prev.set()
         cancel_ev = asyncio.Event()
-        _ACTIVE_STREAM_CANCELS[key] = cancel_ev
+        _ACTIVE_STREAM_CANCELS[cancel_key] = cancel_ev
 
-    gen = _build_driver_generator(
+    raw_gen = _build_driver_generator(
         rec,
         plain_pass,
         channel,
@@ -1937,6 +1958,20 @@ def build_archive_stream_response(
         request=request,
         cancel_ev=cancel_ev,
     )
+
+    async def _managed_gen() -> AsyncGenerator[bytes, None]:
+        try:
+            async for chunk in raw_gen:
+                yield chunk
+        finally:
+            try:
+                await raw_gen.aclose()
+            except Exception:
+                pass
+            if cancel_key is not None and _ACTIVE_STREAM_CANCELS.get(cancel_key) is cancel_ev:
+                _ACTIVE_STREAM_CANCELS.pop(cancel_key, None)
+
+    gen = _managed_gen()
 
     headers: Dict[str, str] = {"Cache-Control": "no-store"}
     if download:

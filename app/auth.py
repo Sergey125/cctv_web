@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -19,6 +20,31 @@ _SEEN_DB_INTERVAL_SEC = 60.0
 _USER_LAST_SEEN: Dict[int, float] = {}
 _USER_LAST_DB_SEEN: Dict[int, float] = {}
 _USER_LOGGED_OUT: Dict[int, float] = {}
+# Exact revoked session tokens (sha256(token) -> exp_unix) so logout invalidates the cookie
+# immediately on the server without kicking the user's other logged-in devices.
+_REVOKED_TOKENS: Dict[str, int] = {}
+
+
+def revoke_single_token(token: Optional[str]) -> None:
+    if not token:
+        return
+    payload = _verify_session_payload(token)
+    if not payload:
+        return
+    now_i = int(time.time())
+    exp_i = int(payload.get("exp", now_i + 60))
+    if exp_i <= now_i:
+        return
+    tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    _REVOKED_TOKENS[tok_hash] = exp_i
+    if len(_REVOKED_TOKENS) > 4096:
+        prune_revoked_tokens()
+
+
+def prune_revoked_tokens() -> None:
+    now_i = int(time.time())
+    for k in [k for k, exp_i in _REVOKED_TOKENS.items() if exp_i <= now_i]:
+        _REVOKED_TOKENS.pop(k, None)
 
 
 def touch_user_seen(user_id: int) -> None:
@@ -116,6 +142,7 @@ def create_session_token(
         "exp": now_i + ttl,
         "pw": _password_fingerprint(password_hash),
         "tv": int(token_version),
+        "jti": secrets.token_hex(8),
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
     sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
@@ -154,6 +181,12 @@ def _verify_session_payload(token: Optional[str]) -> Optional[Dict[str, Any]]:
     if not token or "." not in token:
         return None
     try:
+        tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        rev_exp = _REVOKED_TOKENS.get(tok_hash)
+        if rev_exp is not None:
+            if rev_exp > int(time.time()):
+                return None
+            _REVOKED_TOKENS.pop(tok_hash, None)
         raw, sig = token.rsplit(".", 1)
         expected_sig = hmac.new(SECRET_KEY.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected_sig):

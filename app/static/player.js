@@ -187,8 +187,24 @@ class CCTVPlayer {
     ws.onclose = (ev) => {
       if (this.destroyed || this.suspended || this.pausedByUser || this.ws !== ws) return;
       this._stopWatchdog();
-      if (ev && ev.code === 4401) {
+      const code = ev ? ev.code : 0;
+      if (code === 4401) {
         this.onStatus("error", window.CctvI18n.t("Сессия завершена — войдите снова", "Session ended — please sign in again"));
+        return;
+      }
+      if (code === 4403) {
+        this.onStatus("error", window.CctvI18n.t("Нет доступа к камере", "No access to this camera"));
+        return;
+      }
+      if (code === 4404) {
+        this.onStatus("error", window.CctvI18n.t("Камера отключена или удалена", "Camera disabled or removed"));
+        return;
+      }
+      if (code === 4429) {
+        this.reconnectDelay = Math.max(this.reconnectDelay, 6000);
+        this.captureFrozenFrame();
+        this.onStatus("error", window.CctvI18n.t("Слишком много открытых потоков — ожидание...", "Too many open streams — waiting..."));
+        this.scheduleReconnect();
         return;
       }
       this.captureFrozenFrame();
@@ -330,6 +346,7 @@ class CCTVPlayer {
     this.video.src = this.objectUrl;
     this.video.muted = true;
     this.video.playsInline = true;
+    this.video.playbackRate = 1.0;
 
     if (this._onFirstPlay) {
       this.video.removeEventListener("playing", this._onFirstPlay);

@@ -314,6 +314,7 @@ def init_db():
                 archive_support TEXT NOT NULL DEFAULT 'unknown',
                 archive_driver TEXT NOT NULL DEFAULT '',
                 archive_note TEXT NOT NULL DEFAULT '',
+                show_clock INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -440,6 +441,8 @@ def init_db():
             conn.execute("ALTER TABLE recorders ADD COLUMN archive_driver TEXT NOT NULL DEFAULT ''")
         if "archive_note" not in rec_cols:
             conn.execute("ALTER TABLE recorders ADD COLUMN archive_note TEXT NOT NULL DEFAULT ''")
+        if "show_clock" not in rec_cols:
+            conn.execute("ALTER TABLE recorders ADD COLUMN show_clock INTEGER NOT NULL DEFAULT 0")
 
         rcp_cols = {r[1] for r in conn.execute("PRAGMA table_info(role_camera_permissions)").fetchall()}
         if "allow_archive" not in rcp_cols:

@@ -3,7 +3,8 @@ import ipaddress
 import logging
 import os
 import re
-from typing import Dict
+import socket
+from typing import Dict, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -14,8 +15,17 @@ logger = logging.getLogger("cctv.go2rtc")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 GO2RTC_URL = os.environ.get("GO2RTC_URL", "http://go2rtc:1984").rstrip("/")
+_SYNC_LOCK: Optional[asyncio.Lock] = None
+
+
+def _get_sync_lock() -> asyncio.Lock:
+    global _SYNC_LOCK
+    if _SYNC_LOCK is None:
+        _SYNC_LOCK = asyncio.Lock()
+    return _SYNC_LOCK
 
 _FORBIDDEN_GO2RTC_RE = re.compile(r"[\r\n\x00`|;$]|(^|[,\s])(exec|echo|expr|file|bubble):", re.I)
+_NUMERIC_OR_OCTAL_IP_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+|0[0-7]+\..*)$", re.I)
 _BLOCKED_INTERNAL_HOSTS = frozenset({
     "localhost",
     "go2rtc",
@@ -27,19 +37,47 @@ _BLOCKED_INTERNAL_HOSTS = frozenset({
 })
 
 
+def _is_blocked_ip_obj(ip: object) -> bool:
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped  # type: ignore[assignment]
+    return bool(
+        getattr(ip, "is_loopback", False)
+        or getattr(ip, "is_link_local", False)
+        or getattr(ip, "is_unspecified", False)
+        or getattr(ip, "is_multicast", False)
+    )
+
+
 def _is_blocked_ssrf_hostname(hostname: str) -> bool:
     h = (hostname or "").strip().strip("[]").rstrip(".").lower()
     if not h:
         return True
     if h in _BLOCKED_INTERNAL_HOSTS or h.endswith(".localhost"):
         return True
+    if _NUMERIC_OR_OCTAL_IP_RE.match(h):
+        return True
     try:
         ip = ipaddress.ip_address(h)
-        if getattr(ip, "ipv4_mapped", None) is not None:
-            ip = ip.ipv4_mapped  # type: ignore[assignment]
-        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-            return True
+        return _is_blocked_ip_obj(ip)
     except ValueError:
+        pass
+    # Defense-in-depth: also reject hostnames whose DNS resolves to loopback/link-local or go2rtc IP
+    try:
+        go2rtc_ips = set()
+        g_host = urlparse(GO2RTC_URL).hostname
+        if g_host:
+            for info in socket.getaddrinfo(g_host, None, type=socket.SOCK_STREAM):
+                go2rtc_ips.add(info[4][0])
+        for info in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
+            raw_ip = info[4][0]
+            if raw_ip in go2rtc_ips:
+                return True
+            try:
+                if _is_blocked_ip_obj(ipaddress.ip_address(raw_ip)):
+                    return True
+            except ValueError:
+                pass
+    except OSError:
         pass
     return False
 
@@ -90,9 +128,15 @@ def _existing_producer_urls(stream_info: object) -> list:
 async def sync_all_streams(retries: int = 1, force: bool = False) -> None:
     """Synchronize all enabled cameras from SQLite into go2rtc.
 
+    Serialized via _SYNC_LOCK so concurrent admin updates never race DELETE/PUT in go2rtc.
     By default (force=False), only added, removed, or changed streams are modified
     so active live viewers on untouched cameras are not disconnected.
     """
+    async with _get_sync_lock():
+        await _sync_all_streams_locked(retries=retries, force=force)
+
+
+async def _sync_all_streams_locked(retries: int = 1, force: bool = False) -> None:
     with get_db() as conn:
         rows = conn.execute(
             "SELECT id, rtsp_url, rtsp_sub_url FROM cameras WHERE enabled = 1"
