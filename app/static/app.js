@@ -318,6 +318,13 @@
     return Math.max(1, Math.ceil(minLen / perPage));
   }
 
+  function hasAnyPlayingSlots() {
+    for (const s of state.slots) {
+      if (s && s.playing && state.cameraMap.has(s.cameraId)) return true;
+    }
+    return false;
+  }
+
   function pageHasCameras(pageIdx) {
     const perPage = cellsPerPage();
     const start = pageIdx * perPage;
@@ -341,17 +348,43 @@
     return cnt;
   }
 
-  function getTourPages() {
-    const pages = totalPages();
+  // Pages shown in pagination and Tour:
+  // - When at least one stream is running: ONLY pages that have active streams (never show dead "Stream stopped" or blank pages!)
+  // - When all streams are stopped (initial open / after Stop All): pages that have placed cameras (skip completely empty pages)
+  function getNavigablePages() {
+    const rawTotal = totalPages();
+    const playingAny = hasAnyPlayingSlots();
     const list = [];
-    for (let p = 0; p < pages; p++) {
-      if (pageHasCameras(p)) list.push(p);
+    for (let p = 0; p < rawTotal; p++) {
+      if (playingAny ? pagePlayingCount(p) > 0 : pageHasCameras(p)) {
+        list.push(p);
+      }
     }
-    return list;
+    return list.length > 0 ? list : [0];
+  }
+
+  function normalizeCurrentPage() {
+    const navPages = getNavigablePages();
+    if (navPages.includes(state.page)) return state.page;
+    let best = navPages[0];
+    let bestDist = Math.abs(best - state.page);
+    for (const p of navPages) {
+      const d = Math.abs(p - state.page);
+      if (d < bestDist || (d === bestDist && p < best)) {
+        best = p;
+        bestDist = d;
+      }
+    }
+    state.page = best;
+    return state.page;
+  }
+
+  function getTourPages() {
+    return getNavigablePages();
   }
 
   function getTourNextPage(fromPage, step = 1) {
-    const list = getTourPages();
+    const list = getNavigablePages();
     if (list.length === 0) return 0;
     const idx = list.indexOf(fromPage);
     if (idx === -1) return list[0];
@@ -359,34 +392,31 @@
   }
 
   function getMountedPages() {
-    const total = totalPages();
-    const cur = Math.max(0, Math.min(total - 1, state.page));
+    const navPages = getNavigablePages();
+    const cur = normalizeCurrentPage();
     const result = [cur];
-    if (total <= 1) return result;
+    if (navPages.length <= 1) return result;
 
+    const pos = navPages.indexOf(cur);
+    const base = pos === -1 ? 0 : pos;
     let usedStreams = pagePlayingCount(cur);
     const seen = new Set([cur]);
     const candidates = [];
 
     if (state.tourRunning) {
-      const tourPages = getTourPages();
-      if (tourPages.length > 1) {
-        const pos = tourPages.indexOf(cur);
-        const base = pos === -1 ? 0 : pos;
-        // Tour priority: next page is #1, then prev (instant manual back), then +2 / -2
-        candidates.push(tourPages[(base + 1) % tourPages.length]);
-        candidates.push(tourPages[(base - 1 + tourPages.length) % tourPages.length]);
-        if (tourPages.length > 2) candidates.push(tourPages[(base + 2) % tourPages.length]);
-        if (tourPages.length > 3) candidates.push(tourPages[(base - 2 + tourPages.length) % tourPages.length]);
-      }
+      // Tour priority: next navigable page is #1, then prev (instant manual back), then +2 / -2
+      candidates.push(navPages[(base + 1) % navPages.length]);
+      candidates.push(navPages[(base - 1 + navPages.length) % navPages.length]);
+      if (navPages.length > 2) candidates.push(navPages[(base + 2) % navPages.length]);
+      if (navPages.length > 3) candidates.push(navPages[(base - 2 + navPages.length) % navPages.length]);
+    } else {
+      // Standard page navigation neighbors: next (+1), prev (-1), then +2 / -2 (wrap to 0 from last page)
+      if (base + 1 < navPages.length) candidates.push(navPages[base + 1]);
+      if (base - 1 >= 0) candidates.push(navPages[base - 1]);
+      if (base + 2 < navPages.length) candidates.push(navPages[base + 2]);
+      if (base - 2 >= 0) candidates.push(navPages[base - 2]);
+      if (base === navPages.length - 1 && navPages.length > 1) candidates.push(navPages[0]);
     }
-
-    // Standard page navigation neighbors: next (+1), prev (-1), then +2 / -2 (wrap to 0 only from last page)
-    if (cur + 1 < total) candidates.push(cur + 1);
-    if (cur - 1 >= 0) candidates.push(cur - 1);
-    if (cur + 2 < total) candidates.push(cur + 2);
-    if (cur - 2 >= 0) candidates.push(cur - 2);
-    if (cur === total - 1 && total > 1) candidates.push(0);
 
     const maxBgPages =
       state.gridSize === 1 ? 4 :
@@ -396,9 +426,9 @@
 
     for (const p of candidates) {
       if (result.length - 1 >= maxBgPages) break;
-      if (p < 0 || p >= total || seen.has(p)) continue;
+      if (p < 0 || seen.has(p)) continue;
       const pStreams = pagePlayingCount(p);
-      if (pStreams === 0) continue; // Empty/stopped pages render in <1ms without preloading
+      if (pStreams === 0) continue; // Stopped/empty pages render in <1ms without preloading
       // For 3x3 keep a 3rd background page when total stays <= 36 streams (e.g. <=36 cams across 4 pages -> all instant)
       const budget = (state.gridSize === 3 && result.length >= 3) ? 36 : PRELOAD_STREAM_BUDGET;
       if (usedStreams + pStreams > budget) continue;
@@ -416,8 +446,7 @@
     while (state.slots.length > needed && state.slots[state.slots.length - 1] === null) {
       state.slots.pop();
     }
-    if (state.page >= totalPages()) state.page = totalPages() - 1;
-    if (state.page < 0) state.page = 0;
+    normalizeCurrentPage();
   }
 
   // ---------- Auth & Init ----------
@@ -1411,10 +1440,16 @@
     const perPage = cellsPerPage();
     const pageStart = state.page * perPage;
     const pageEnd = pageStart + perPage;
-    const activeSlots = Array.from(state.cellMap.entries())
-      .filter(([idx, e]) => idx >= pageStart && idx < pageEnd && e && e.camId !== null)
+    const playingSlotsOnPage = Array.from(state.cellMap.entries())
+      .filter(([idx, e]) => idx >= pageStart && idx < pageEnd && e && e.camId !== null && state.slots[idx] && state.slots[idx].playing)
       .map(([idx]) => idx)
       .sort((a, b) => a - b);
+    const activeSlots = playingSlotsOnPage.length > 1
+      ? playingSlotsOnPage
+      : Array.from(state.cellMap.entries())
+          .filter(([idx, e]) => idx >= pageStart && idx < pageEnd && e && e.camId !== null)
+          .map(([idx]) => idx)
+          .sort((a, b) => a - b);
     if (activeSlots.length <= 1) return;
     const curPos = activeSlots.indexOf(state.fsSlotIdx);
     const nextIdx = activeSlots[(curPos + delta + activeSlots.length) % activeSlots.length];
@@ -1450,14 +1485,9 @@
       e.preventDefault();
       stepDesktopFullscreen(e.key === "ArrowRight" ? 1 : -1);
     } else if (state.fsSlotIdx === null && !inField && (e.key === "PageDown" || e.key === "PageUp")) {
-      const pages = totalPages();
-      if (pages <= 1) return;
+      if (getNavigablePages().length <= 1) return;
       e.preventDefault();
-      if (e.key === "PageDown" && state.page < pages - 1) {
-        switchToPage(state.page + 1, { resetTour: true });
-      } else if (e.key === "PageUp" && state.page > 0) {
-        switchToPage(state.page - 1, { resetTour: true });
-      }
+      stepNavigablePage(e.key === "PageDown" ? 1 : -1, { resetTour: true });
     }
   });
 
@@ -2948,9 +2978,12 @@
 
   // ---------- Instant Page Switch & Carousel / Tour Mode ----------
   function switchToPage(targetPage, opts = {}) {
-    const pages = totalPages();
-    const clamped = Math.max(0, Math.min(pages - 1, Number(targetPage) || 0));
-    if (clamped === state.page) return;
+    const navPages = getNavigablePages();
+    const requested = Number(targetPage) || 0;
+    const resolved = navPages.includes(requested)
+      ? requested
+      : Math.max(0, Math.min(totalPages() - 1, requested));
+    if (resolved === state.page) return;
     if (!opts.keepFullscreen && state.fsSlotIdx !== null) {
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       document.querySelectorAll(".cell-video-wrap.is-pseudo-fs").forEach((el) => {
@@ -2958,7 +2991,7 @@
       });
       syncLiveFullscreenState();
     }
-    state.page = clamped;
+    state.page = resolved;
     renderGrid();
     updateGridBar();
     tickLiveOsdClocks();
@@ -2975,6 +3008,19 @@
     }
     if (opts.resetTour && state.tourRunning) {
       restartTourInterval();
+    }
+  }
+
+  function stepNavigablePage(delta, opts = {}) {
+    const navPages = getNavigablePages();
+    if (navPages.length <= 1) return;
+    const pos = navPages.indexOf(state.page);
+    const curPos = pos === -1 ? 0 : pos;
+    const nextPos = opts.wrap
+      ? (curPos + delta + navPages.length * 10) % navPages.length
+      : Math.max(0, Math.min(navPages.length - 1, curPos + delta));
+    if (navPages[nextPos] !== state.page) {
+      switchToPage(navPages[nextPos], opts);
     }
   }
 
@@ -3001,44 +3047,47 @@
       // Never yank the user out of fullscreen or churn pages while browser tab is hidden
       if (document.hidden || state.bgSuspended || state.activeView !== "live") return;
       if (state.fsSlotIdx !== null || document.fullscreenElement) return;
-      const tourPages = getTourPages();
+      const tourPages = getNavigablePages();
       if (tourPages.length <= 1) {
         stopTour();
         return;
       }
-      const nextPage = getTourNextPage(state.page, 1);
-      switchToPage(nextPage);
+      stepNavigablePage(1, { wrap: true });
     }, sec * 1000);
   }
 
   function startTour() {
     stopTour();
-    const tourPages = getTourPages();
+    const playingAny = hasAnyPlayingSlots();
+    const tourPages = getNavigablePages();
     if (tourPages.length <= 1) {
-      showToast(window.CctvI18n.t("Для тура нужно больше 1 страницы с камерами (уменьшите сетку, например 2×2 или 3×3)", "A tour requires more than one page with cameras. Try a smaller grid, such as 2×2 or 3×3."));
+      showToast(
+        playingAny
+          ? window.CctvI18n.t("Для тура нужно больше 1 активной страницы (запустите камеры или уменьшите сетку, например 2×2 / 3×3)", "A tour requires more than one active page. Start more cameras or try a smaller grid such as 2×2 / 3×3.")
+          : window.CctvI18n.t("Для тура нужно больше 1 страницы с камерами (уменьшите сетку, например 2×2 или 3×3)", "A tour requires more than one page with cameras. Try a smaller grid, such as 2×2 or 3×3.")
+      );
       return;
     }
 
-    // Ensure every tour page has live playback enabled if all its cameras were stopped
-    // (respects individual manually stopped cameras on pages where at least 1 camera is already playing)
-    const perPage = cellsPerPage();
+    // If nothing is started yet at all, auto-start placed cameras across tour pages so Tour plays live right away.
+    // If specific cameras/recorders are already running, respect the user's selection and tour ONLY those active pages!
     let autoStartedAny = false;
-    for (const p of tourPages) {
-      if (pagePlayingCount(p) > 0) continue;
-      const start = p * perPage;
-      const end = Math.min(state.slots.length, start + perPage);
-      for (let i = start; i < end; i++) {
-        const s = state.slots[i];
-        if (s && state.cameraMap.has(s.cameraId)) {
-          s.playing = true;
-          autoStartedAny = true;
+    if (!playingAny) {
+      const perPage = cellsPerPage();
+      for (const p of tourPages) {
+        const start = p * perPage;
+        const end = Math.min(state.slots.length, start + perPage);
+        for (let i = start; i < end; i++) {
+          const s = state.slots[i];
+          if (s && state.cameraMap.has(s.cameraId)) {
+            s.playing = true;
+            autoStartedAny = true;
+          }
         }
       }
     }
 
-    if (!tourPages.includes(state.page)) {
-      state.page = tourPages[0];
-    }
+    normalizeCurrentPage();
 
     const sec = Number($("#tour-interval").value) || 20;
     state.tourRunning = true;
@@ -3143,18 +3192,15 @@
   });
 
   $("#btn-page-prev").addEventListener("click", () => {
-    if (state.page > 0) {
-      switchToPage(state.page - 1, { resetTour: true });
-    }
+    stepNavigablePage(-1, { resetTour: true });
   });
 
   $("#btn-page-next").addEventListener("click", () => {
-    if (state.page < totalPages() - 1) {
-      switchToPage(state.page + 1, { resetTour: true });
-    }
+    stepNavigablePage(1, { resetTour: true });
   });
 
   $("#btn-clear-grid").addEventListener("click", () => {
+    stopTour();
     destroyAllPlayers();
     state.slots = state.slots.map(() => null);
     state.camStatuses.clear();
@@ -3229,6 +3275,7 @@
   });
 
   $("#btn-stop-all").addEventListener("click", () => {
+    stopTour();
     for (const s of state.slots) {
       if (s) s.playing = false;
     }
@@ -3295,6 +3342,10 @@
       renderMobileLiveFeed();
       return;
     }
+    normalizeCurrentPage();
+    if (state.tourRunning && getNavigablePages().length <= 1) {
+      stopTour();
+    }
     updateGridBar();
     renderSidebar();
     renderGrid();
@@ -3304,10 +3355,11 @@
     $$("#grid-selector .btn").forEach((b) =>
       b.classList.toggle("active", Number(b.dataset.size) === state.gridSize)
     );
-    const pages = totalPages();
-    $("#page-indicator").textContent = `${window.CctvI18n.t("Стр.", "Page")} ${state.page + 1} / ${pages}`;
-    $("#btn-page-prev").disabled = state.page <= 0;
-    $("#btn-page-next").disabled = state.page >= pages - 1;
+    const navPages = getNavigablePages();
+    const pos = Math.max(0, navPages.indexOf(state.page));
+    $("#page-indicator").textContent = `${window.CctvI18n.t("Стр.", "Page")} ${pos + 1} / ${navPages.length}`;
+    $("#btn-page-prev").disabled = pos <= 0;
+    $("#btn-page-next").disabled = pos >= navPages.length - 1;
 
     const playingCount = state.slots.filter((s) => s && s.playing).length;
     const activeTxt = `${window.CctvI18n.t("Активно:", "Active:")} ${playingCount}`;
@@ -3627,6 +3679,7 @@
     const grid = $("#camera-grid");
     grid.dataset.gridSize = String(state.gridSize);
 
+    normalizeCurrentPage();
     const perPage = cellsPerPage();
     const mountedPages = getMountedPages(); // mountedPages[0] === state.page (active), rest are background-preloaded
     state.mountedPages = new Set(mountedPages);
