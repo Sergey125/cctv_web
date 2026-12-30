@@ -348,17 +348,23 @@
     return cnt;
   }
 
-  // Pages shown in pagination and Tour:
-  // - When at least one stream is running: ONLY pages that have active streams (never show dead "Stream stopped" or blank pages!)
-  // - When all streams are stopped (initial open / after Stop All): pages that have placed cameras (skip completely empty pages)
-  function getNavigablePages() {
+  function getPlacedPages() {
     const rawTotal = totalPages();
-    const playingAny = hasAnyPlayingSlots();
     const list = [];
     for (let p = 0; p < rawTotal; p++) {
-      if (playingAny ? pagePlayingCount(p) > 0 : pageHasCameras(p)) {
-        list.push(p);
-      }
+      if (pageHasCameras(p)) list.push(p);
+    }
+    return list.length > 0 ? list : [0];
+  }
+
+  // Pages shown in pagination and Tour:
+  // ALWAYS show ONLY pages that have active streams (and strictly 1 page [0] when nothing is playing),
+  // so stopping the last stream never makes extra dead "Stream stopped" pages pop into existence!
+  function getNavigablePages() {
+    const rawTotal = totalPages();
+    const list = [];
+    for (let p = 0; p < rawTotal; p++) {
+      if (pagePlayingCount(p) > 0) list.push(p);
     }
     return list.length > 0 ? list : [0];
   }
@@ -3059,7 +3065,7 @@
   function startTour() {
     stopTour();
     const playingAny = hasAnyPlayingSlots();
-    const tourPages = getNavigablePages();
+    const tourPages = playingAny ? getNavigablePages() : getPlacedPages();
     if (tourPages.length <= 1) {
       showToast(
         playingAny
